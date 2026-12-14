@@ -1,0 +1,789 @@
+import path from "node:path";
+import { Terminal, type ITerminalAddon } from "@xterm/headless";
+import { SerializeAddon } from "@xterm/addon-serialize";
+import {
+  MAX_OUT_CHUNK_BYTES,
+  keyToSessionId,
+  type Artifact,
+  type HarnessDescriptor,
+  type LocalRepoDescriptor,
+  type PageContext,
+  type PendingApproval,
+  type PrThread,
+  type ServerMessage,
+  type SessionInfo,
+  type WorkstreamInfo,
+  type WorktreeInfo,
+} from "@clip/shared";
+import { decideApproval, loadApprovals } from "./approvals.ts";
+import {
+  loadHarnessCatalog,
+  resolveShellEnv,
+  type HarnessCatalog,
+  type HarnessConfig,
+} from "./config.ts";
+import { writeArtifactContext } from "./context.ts";
+import { fetchPrThreads } from "./github.ts";
+import { ensureCliLauncher } from "./install-host.ts";
+import { recordVisitAndComputeDelta } from "./memory.ts";
+import { binDir, ensureDir, prWorktreePath, workspaceDir } from "./paths.ts";
+import { getPinnedRepo, setPinnedRepo } from "./pins.ts";
+import { listLocalRepos, matchLocalRepo } from "./repo-match.ts";
+import {
+  getWorkstreamForArtifact,
+  linkArtifactToWorkstream,
+  listWorkstreams as listWorkstreamsStore,
+} from "./workstreams.ts";
+import { ensurePrWorktree, getWorktreeStatus, removePrWorktree } from "./worktrees.ts";
+
+export type ClientSink = (msg: ServerMessage) => void;
+
+export interface AttachOptions {
+  key: string;
+  cols: number;
+  rows: number;
+  cwd?: string;
+  harness?: string;
+  artifact?: Artifact;
+  context?: PageContext;
+}
+
+interface ManagedSession {
+  key: string;
+  sessionId: string;
+  harness: string;
+  cwd: string;
+  repoRoot?: string;
+  worktreePath?: string;
+  contextFile?: string;
+  memoryFile?: string;
+  deltaFile?: string;
+  workstream?: string;
+  artifact?: Artifact;
+  context?: PageContext;
+  cols: number;
+  rows: number;
+  createdAt: number;
+  proc: Bun.Subprocess;
+  pid: number | null;
+  alive: boolean;
+  exitCode: number | null;
+  headless: Terminal;
+  serializeAddon: SerializeAddon;
+  decoder: TextDecoder;
+  sinks: Set<ClientSink>;
+  disposed: boolean;
+}
+
+function clampCols(cols: number): number {
+  const n = Number.isFinite(cols) ? Math.floor(cols) : 80;
+  return Math.max(20, Math.min(500, n));
+}
+
+function clampRows(rows: number): number {
+  const n = Number.isFinite(rows) ? Math.floor(rows) : 24;
+  return Math.max(5, Math.min(200, n));
+}
+
+function safeSend(sink: ClientSink, msg: ServerMessage): void {
+  try {
+    sink(msg);
+  } catch {
+    // Ignore sink errors; socket close/error cleanup will detach the sink.
+  }
+}
+
+/**
+ * Split a UTF-16 string into chunks whose UTF-8 byte length is <= maxBytes,
+ * never splitting a UTF-16 surrogate pair.
+ */
+export function chunkUtf8(str: string, maxBytes: number): string[] {
+  if (str.length === 0) return [];
+  const chunks: string[] = [];
+  let start = 0;
+  let bytes = 0;
+  let i = 0;
+
+  while (i < str.length) {
+    const cp = str.codePointAt(i)!;
+    const step = cp > 0xffff ? 2 : 1;
+    const cpBytes = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+
+    if (bytes + cpBytes > maxBytes && i > start) {
+      chunks.push(str.slice(start, i));
+      start = i;
+      bytes = 0;
+    }
+
+    bytes += cpBytes;
+    i += step;
+  }
+
+  if (start < str.length) {
+    chunks.push(str.slice(start));
+  }
+  return chunks;
+}
+
+export class SessionManager {
+  private readonly stateDir: string;
+  private readonly catalog: HarnessCatalog;
+  private readonly sessions = new Map<string, ManagedSession>();
+  private readonly prHeadRefs = new Map<string, string>();
+
+  constructor(stateDir: string, harness?: HarnessConfig) {
+    this.stateDir = stateDir;
+    this.catalog = harness
+      ? { defaultHarness: harness.id, harnesses: [harness] }
+      : loadHarnessCatalog(stateDir, resolveShellEnv());
+    try {
+      ensureCliLauncher(stateDir);
+    } catch {
+      // Ignore launcher creation errors in read-only test dirs.
+    }
+  }
+
+  listHarnesses(): { harnesses: HarnessDescriptor[]; defaultHarness: string } {
+    return {
+      harnesses: this.catalog.harnesses.map((h) => ({ id: h.id, label: h.label })),
+      defaultHarness: this.catalog.defaultHarness,
+    };
+  }
+
+  listRepos(): LocalRepoDescriptor[] {
+    return listLocalRepos(this.stateDir);
+  }
+
+  listWorkstreams(): WorkstreamInfo[] {
+    return listWorkstreamsStore(this.stateDir);
+  }
+
+  linkWorkstream(
+    key: string,
+    workstreamName: string | null,
+    artifact?: Artifact,
+  ): WorkstreamInfo[] {
+    const sessionId = keyToSessionId(key);
+    const existing = this.sessions.get(key);
+    const resolvedArtifact = artifact ?? existing?.artifact;
+    const { affectedKeys } = linkArtifactToWorkstream(
+      this.stateDir,
+      {
+        key,
+        sessionId,
+        label: resolvedArtifact?.label ?? key,
+        kind: resolvedArtifact?.kind ?? "scratch",
+        url: existing?.context?.url ?? resolvedArtifact?.url,
+        repoRoot: existing?.repoRoot ?? getPinnedRepo(this.stateDir, key),
+      },
+      workstreamName,
+    );
+
+    // Refresh context.md and prompt.txt for every live session touched by this workstream change.
+    for (const affectedKey of affectedKeys) {
+      const live = this.sessions.get(affectedKey);
+      if (!live) continue;
+      const ws = getWorkstreamForArtifact(this.stateDir, affectedKey);
+      live.workstream = ws?.id;
+      const { contextFile } = writeArtifactContext(this.stateDir, live.sessionId, {
+        key: affectedKey,
+        artifact: live.artifact,
+        context: live.context,
+        repoRoot: live.repoRoot,
+        memoryFile: live.memoryFile,
+        deltaFile: live.deltaFile,
+        workstream: ws,
+      });
+      live.contextFile = contextFile;
+    }
+
+    return listWorkstreamsStore(this.stateDir);
+  }
+
+  private resolveHarness(id?: string): HarnessConfig {
+    if (id) {
+      const found = this.catalog.harnesses.find((h) => h.id === id);
+      if (!found) {
+        throw new Error(`Unknown harness "${id}"`);
+      }
+      return found;
+    }
+    const def =
+      this.catalog.harnesses.find((h) => h.id === this.catalog.defaultHarness) ??
+      this.catalog.harnesses[0];
+    if (!def) {
+      throw new Error("No harnesses configured");
+    }
+    return def;
+  }
+
+  private toInfo(session: ManagedSession): SessionInfo {
+    return {
+      key: session.key,
+      sessionId: session.sessionId,
+      harness: session.harness,
+      cwd: session.cwd,
+      repoRoot: session.repoRoot,
+      worktreePath: session.worktreePath,
+      contextFile: session.contextFile,
+      memoryFile: session.memoryFile,
+      deltaFile: session.deltaFile,
+      workstream: session.workstream,
+      pid: session.pid,
+      alive: session.alive,
+      exitCode: session.exitCode,
+      createdAt: session.createdAt,
+    };
+  }
+
+  getPrThreads(
+    key: string,
+    artifact: Artifact,
+  ): { threads: PrThread[]; worktree?: WorktreeInfo } {
+    if (artifact.kind !== "github-pr" || !artifact.repo || !artifact.number) {
+      throw new Error("Current page is not a GitHub pull request");
+    }
+    const env = resolveShellEnv();
+    const res = fetchPrThreads(artifact.repo, artifact.number, env);
+    if (res.pr.headRefName) {
+      this.prHeadRefs.set(key, res.pr.headRefName);
+    }
+    const sessionId = keyToSessionId(key);
+    const worktree = getWorktreeStatus(prWorktreePath(sessionId, this.stateDir), env);
+    return { threads: res.threads, worktree };
+  }
+
+  listApprovals(key: string): PendingApproval[] {
+    return loadApprovals(this.stateDir, key);
+  }
+
+  broadcastApprovals(key: string): void {
+    const approvals = loadApprovals(this.stateDir, key);
+    const session = this.sessions.get(key);
+    if (!session || session.disposed) return;
+    const msg: ServerMessage = { type: "approvals", key, approvals };
+    for (const subscriber of session.sinks) {
+      safeSend(subscriber, msg);
+    }
+  }
+
+  decideApproval(
+    key: string,
+    id: string,
+    decision: "approve" | "reject",
+  ): PendingApproval[] {
+    const approvals = decideApproval(this.stateDir, key, id, decision, {
+      env: resolveShellEnv(),
+    });
+    this.broadcastApprovals(key);
+    return approvals;
+  }
+
+  async addressThread(
+    sink: ClientSink,
+    opts: AttachOptions & { artifact: Artifact; thread: PrThread },
+  ): Promise<void> {
+    const { key, artifact, thread } = opts;
+    if (artifact.kind !== "github-pr" || !artifact.repo || !artifact.number) {
+      throw new Error("Address thread is only available on GitHub pull requests");
+    }
+
+    const env = resolveShellEnv();
+    const repoRoot =
+      getPinnedRepo(this.stateDir, key) ?? matchLocalRepo(artifact.repo, this.stateDir);
+    if (!repoRoot) {
+      throw new Error(
+        `No local git checkout found for ${artifact.repo.owner}/${artifact.repo.repo}`,
+      );
+    }
+
+    const sessionId = keyToSessionId(key);
+    let headRef = this.prHeadRefs.get(key);
+    if (!headRef) {
+      try {
+        const fetched = fetchPrThreads(artifact.repo, artifact.number, env);
+        headRef = fetched.pr.headRefName;
+        if (headRef) this.prHeadRefs.set(key, headRef);
+      } catch {
+        // Fall back to pull/<num>/head fetch inside ensurePrWorktree.
+      }
+    }
+
+    const wt = ensurePrWorktree({
+      stateDir: this.stateDir,
+      sessionId,
+      repoRoot,
+      prNumber: artifact.number,
+      headRef,
+      env,
+    });
+
+    const existing = this.sessions.get(key);
+    const alreadyInWorktree =
+      Boolean(existing && existing.alive && !existing.disposed && existing.cwd === wt.path);
+
+    if (!alreadyInWorktree) {
+      await this.restart(sink, {
+        key,
+        cols: opts.cols,
+        rows: opts.rows,
+        cwd: wt.path,
+        harness: opts.harness ?? existing?.harness,
+        artifact,
+        context: opts.context ?? existing?.context,
+      });
+    }
+
+    const latest = thread.comments[thread.comments.length - 1] ?? thread.comments[0];
+    const loc = thread.line ? `${thread.path}:${thread.line}` : thread.path;
+    const excerpt = (latest?.body ?? "").replace(/\s+/g, " ").trim().slice(0, 320);
+    const prompt = `Address PR #${artifact.number} review thread on ${loc} (@${latest?.author ?? "reviewer"}): "${excerpt}" (commentId=${thread.commentId}, threadId=${thread.id}). Make the fix in this worktree, run relevant tests, then draft a push (\`clip draft push\`) and a reply (\`clip draft reply --comment-id ${thread.commentId} --thread-id ${thread.id} --resolve --body "..."\`) for my approval.\r`;
+
+    const delayMs = alreadyInWorktree ? 50 : 1200;
+    const timer = setTimeout(() => {
+      this.input(key, prompt);
+    }, delayMs);
+    timer.unref();
+  }
+
+  async removePrWorktree(
+    sink: ClientSink,
+    opts: AttachOptions & { force?: boolean },
+  ): Promise<void> {
+    const { key } = opts;
+    const sessionId = keyToSessionId(key);
+    const prev = this.sessions.get(key);
+    const artifact = opts.artifact ?? prev?.artifact;
+    const repoRoot =
+      prev?.repoRoot ??
+      getPinnedRepo(this.stateDir, key) ??
+      (artifact?.repo ? matchLocalRepo(artifact.repo, this.stateDir) : undefined);
+
+    if (!repoRoot) {
+      throw new Error("Cannot locate primary git repository for this worktree");
+    }
+
+    const wtPath = prWorktreePath(sessionId, this.stateDir);
+    if (prev && prev.cwd === wtPath) {
+      this.kill(key);
+    }
+    removePrWorktree(repoRoot, wtPath, { force: opts.force, env: resolveShellEnv() });
+    await this.attach(sink, {
+      key,
+      cols: opts.cols,
+      rows: opts.rows,
+      cwd: repoRoot,
+      harness: opts.harness ?? prev?.harness,
+      artifact,
+      context: opts.context ?? prev?.context,
+    });
+  }
+
+  updateContext(key: string, artifact: Artifact | undefined, context: PageContext): void {
+    const sessionId = keyToSessionId(key);
+    const existing = this.sessions.get(key);
+    const mergedArtifact = artifact ?? existing?.artifact;
+    if (existing) {
+      existing.artifact = mergedArtifact;
+      existing.context = context;
+    }
+    const visit = recordVisitAndComputeDelta(this.stateDir, sessionId, {
+      key,
+      artifact: mergedArtifact,
+      context,
+      repoRoot: existing?.repoRoot,
+      countVisit: false,
+    });
+    const ws = getWorkstreamForArtifact(this.stateDir, key);
+    const { contextFile } = writeArtifactContext(this.stateDir, sessionId, {
+      key,
+      artifact: mergedArtifact,
+      context,
+      repoRoot: existing?.repoRoot,
+      memoryFile: visit.memoryFile,
+      deltaFile: visit.deltaFile,
+      workstream: ws,
+    });
+    if (existing) {
+      existing.contextFile = contextFile;
+      existing.memoryFile = visit.memoryFile;
+      existing.deltaFile = visit.deltaFile;
+      existing.workstream = ws?.id;
+    }
+  }
+
+  async attach(sink: ClientSink, opts: AttachOptions): Promise<void> {
+    const key = opts.key;
+    const cols = clampCols(opts.cols);
+    const rows = clampRows(opts.rows);
+    const sessionId = keyToSessionId(key);
+
+    const existing = this.sessions.get(key);
+    if (existing && existing.alive && !existing.disposed) {
+      const ws = getWorkstreamForArtifact(this.stateDir, key);
+      existing.workstream = ws?.id;
+      if (opts.artifact || opts.context) {
+        if (opts.artifact) existing.artifact = opts.artifact;
+        if (opts.context) existing.context = opts.context;
+        const visit = recordVisitAndComputeDelta(this.stateDir, sessionId, {
+          key,
+          artifact: existing.artifact,
+          context: existing.context,
+          repoRoot: existing.repoRoot,
+          countVisit: true,
+        });
+        existing.memoryFile = visit.memoryFile;
+        existing.deltaFile = visit.deltaFile;
+        const { contextFile } = writeArtifactContext(this.stateDir, sessionId, {
+          key,
+          artifact: existing.artifact,
+          context: existing.context,
+          repoRoot: existing.repoRoot,
+          memoryFile: visit.memoryFile,
+          deltaFile: visit.deltaFile,
+          workstream: ws,
+        });
+        existing.contextFile = contextFile;
+      }
+
+      if (existing.cols !== cols || existing.rows !== rows) {
+        existing.cols = cols;
+        existing.rows = rows;
+        try {
+          existing.proc.terminal?.resize(cols, rows);
+        } catch {
+          // PTY may have closed concurrently.
+        }
+        existing.headless.resize(cols, rows);
+      }
+
+      const drain = Promise.withResolvers<void>();
+      existing.headless.write("", drain.resolve);
+      await drain.promise;
+
+      if (!existing.disposed && existing.alive && this.sessions.get(key) === existing) {
+        const replay = existing.serializeAddon.serialize({ scrollback: 2000 });
+        safeSend(sink, {
+          type: "attached",
+          session: this.toInfo(existing),
+          reattached: true,
+        });
+        for (const chunk of chunkUtf8(replay, MAX_OUT_CHUNK_BYTES)) {
+          safeSend(sink, {
+            type: "out",
+            key,
+            data: chunk,
+            replay: true,
+          });
+        }
+        existing.sinks.add(sink);
+        return;
+      }
+    }
+
+    if (existing) {
+      this.disposeSession(existing);
+      if (this.sessions.get(key) === existing) {
+        this.sessions.delete(key);
+      }
+    }
+
+    const harness = this.resolveHarness(opts.harness);
+    const pinnedRepo = getPinnedRepo(this.stateDir, key);
+    const repoRoot =
+      pinnedRepo ??
+      (opts.artifact?.repo ? matchLocalRepo(opts.artifact.repo, this.stateDir) : undefined);
+    const existingWt = getWorktreeStatus(prWorktreePath(sessionId, this.stateDir), resolveShellEnv());
+    const cwd = opts.cwd
+      ? path.resolve(opts.cwd)
+      : existingWt?.path ?? repoRoot ?? workspaceDir(sessionId, this.stateDir);
+    const activeWorktreePath = existingWt && cwd === existingWt.path ? existingWt.path : undefined;
+    ensureDir(cwd);
+
+    const visit = recordVisitAndComputeDelta(this.stateDir, sessionId, {
+      key,
+      artifact: opts.artifact,
+      context: opts.context,
+      repoRoot,
+      countVisit: true,
+    });
+    const ws = getWorkstreamForArtifact(this.stateDir, key);
+    const { contextFile, promptFile } = writeArtifactContext(this.stateDir, sessionId, {
+      key,
+      artifact: opts.artifact,
+      context: opts.context,
+      repoRoot,
+      memoryFile: visit.memoryFile,
+      deltaFile: visit.deltaFile,
+      workstream: ws,
+    });
+
+    const resolvedArgs = harness.args.map((arg) =>
+      arg
+        .replaceAll("{sessionId}", sessionId)
+        .replaceAll("{workspace}", cwd)
+        .replaceAll("{promptFile}", promptFile)
+        .replaceAll("{contextFile}", contextFile),
+    );
+    const baseEnv = resolveShellEnv();
+    const clipBin = binDir(this.stateDir);
+    const currentPath = baseEnv.PATH ?? process.env.PATH ?? "/usr/bin:/bin";
+    const mergedPath = currentPath.split(path.delimiter).includes(clipBin)
+      ? currentPath
+      : `${clipBin}${path.delimiter}${currentPath}`;
+
+    const env: Record<string, string> = {
+      ...baseEnv,
+      PATH: mergedPath,
+      TERM: "xterm-256color",
+      COLORTERM: "truecolor",
+      CLIP_STATE_DIR: this.stateDir,
+      CLIP_ARTIFACT_KEY: key,
+      CLIP_ARTIFACT_KIND: opts.artifact?.kind ?? "scratch",
+      CLIP_CONTEXT_FILE: contextFile,
+      CLIP_MEMORY_FILE: visit.memoryFile,
+    };
+    const pageUrl = opts.context?.url ?? opts.artifact?.url;
+    if (pageUrl) env.CLIP_PAGE_URL = pageUrl;
+    if (opts.context?.title) env.CLIP_PAGE_TITLE = opts.context.title;
+    if (repoRoot) env.CLIP_REPO_ROOT = repoRoot;
+    if (activeWorktreePath) env.CLIP_WORKTREE_PATH = activeWorktreePath;
+    if (opts.artifact?.kind === "github-pr" && opts.artifact.repo && opts.artifact.number) {
+      env.CLIP_PR_HOST = opts.artifact.repo.host;
+      env.CLIP_PR_OWNER = opts.artifact.repo.owner;
+      env.CLIP_PR_REPO = opts.artifact.repo.repo;
+      env.CLIP_PR_NUMBER = String(opts.artifact.number);
+    }
+    const cachedHeadRef = this.prHeadRefs.get(key);
+    if (cachedHeadRef) env.CLIP_PR_BRANCH = cachedHeadRef;
+    if (visit.deltaFile) env.CLIP_DELTA_FILE = visit.deltaFile;
+    if (ws) {
+      env.CLIP_WORKSTREAM = ws.id;
+      env.CLIP_WORKSTREAM_FILE = ws.memoryFile;
+    }
+
+    const headless = new Terminal({
+      cols,
+      rows,
+      scrollback: 5000,
+      allowProposedApi: true,
+    });
+    const serializeAddon = new SerializeAddon();
+    headless.loadAddon(serializeAddon as unknown as ITerminalAddon);
+
+    let session!: ManagedSession;
+
+    const proc = Bun.spawn([harness.command, ...resolvedArgs], {
+      cwd,
+      env,
+      terminal: {
+        cols,
+        rows,
+        data(_terminal, chunk) {
+          if (!session || session.disposed) return;
+          const text = session.decoder.decode(chunk, { stream: true });
+          if (text.length === 0) return;
+          session.headless.write(text);
+          for (const piece of chunkUtf8(text, MAX_OUT_CHUNK_BYTES)) {
+            const msg: ServerMessage = { type: "out", key, data: piece };
+            for (const subscriber of session.sinks) {
+              safeSend(subscriber, msg);
+            }
+          }
+        },
+      },
+    });
+
+    session = {
+      key,
+      sessionId,
+      harness: harness.id,
+      cwd,
+      repoRoot,
+      worktreePath: activeWorktreePath,
+      contextFile,
+      memoryFile: visit.memoryFile,
+      deltaFile: visit.deltaFile,
+      workstream: ws?.id,
+      artifact: opts.artifact,
+      context: opts.context,
+      cols,
+      rows,
+      createdAt: Date.now(),
+      proc,
+      pid: proc.pid,
+      alive: true,
+      exitCode: null,
+      headless,
+      serializeAddon,
+      decoder: new TextDecoder("utf-8"),
+      sinks: new Set<ClientSink>(),
+      disposed: false,
+    };
+
+    this.sessions.set(key, session);
+
+    proc.exited
+      .then((code) => {
+        if (!session.disposed) {
+          const tail = session.decoder.decode();
+          if (tail.length > 0) {
+            session.headless.write(tail);
+            for (const piece of chunkUtf8(tail, MAX_OUT_CHUNK_BYTES)) {
+              const msg: ServerMessage = { type: "out", key, data: piece };
+              for (const subscriber of session.sinks) {
+                safeSend(subscriber, msg);
+              }
+            }
+          }
+        }
+        session.alive = false;
+        session.pid = null;
+        session.exitCode = code;
+        try {
+          proc.terminal?.close();
+        } catch {
+          // Ignore close errors.
+        }
+        if (!session.disposed) {
+          const exitMsg: ServerMessage = { type: "exit", key, code };
+          for (const subscriber of session.sinks) {
+            safeSend(subscriber, exitMsg);
+          }
+        }
+      })
+      .catch(() => {
+        session.alive = false;
+        session.pid = null;
+      });
+
+    safeSend(sink, {
+      type: "attached",
+      session: this.toInfo(session),
+      reattached: false,
+    });
+    session.sinks.add(sink);
+  }
+
+  input(key: string, data: string): { ok: true } | { ok: false; error: string } {
+    const session = this.sessions.get(key);
+    if (!session || !session.alive || session.disposed || !session.proc.terminal) {
+      return { ok: false, error: `Session "${key}" is not running` };
+    }
+    session.proc.terminal.write(data);
+    return { ok: true };
+  }
+
+  resize(key: string, cols: number, rows: number): void {
+    const session = this.sessions.get(key);
+    if (!session || !session.alive || session.disposed) return;
+    const clampedCols = clampCols(cols);
+    const clampedRows = clampRows(rows);
+    if (session.cols === clampedCols && session.rows === clampedRows) return;
+    session.cols = clampedCols;
+    session.rows = clampedRows;
+    try {
+      session.proc.terminal?.resize(clampedCols, clampedRows);
+    } catch {
+      // Ignore if PTY exited concurrently.
+    }
+    session.headless.resize(clampedCols, clampedRows);
+  }
+
+  detach(sink: ClientSink, key: string): void {
+    this.sessions.get(key)?.sinks.delete(sink);
+  }
+
+  detachAll(sink: ClientSink): void {
+    for (const session of this.sessions.values()) {
+      session.sinks.delete(sink);
+    }
+  }
+
+  kill(key: string): void {
+    const session = this.sessions.get(key);
+    if (!session) return;
+    this.sessions.delete(key);
+    this.disposeSession(session);
+  }
+
+  async restart(sink: ClientSink, opts: AttachOptions): Promise<void> {
+    const prev = this.sessions.get(opts.key);
+    this.kill(opts.key);
+    await this.attach(sink, {
+      ...opts,
+      harness: opts.harness ?? prev?.harness,
+      artifact: opts.artifact ?? prev?.artifact,
+      context: opts.context ?? prev?.context,
+    });
+  }
+
+  async pinRepo(
+    sink: ClientSink,
+    opts: AttachOptions & { repoRoot: string | null },
+  ): Promise<void> {
+    setPinnedRepo(this.stateDir, opts.key, opts.repoRoot);
+    await this.restart(sink, opts);
+  }
+
+  list(): SessionInfo[] {
+    return Array.from(this.sessions.values(), (s) => this.toInfo(s));
+  }
+
+  shutdownAll(): void {
+    for (const key of Array.from(this.sessions.keys())) {
+      this.kill(key);
+    }
+  }
+
+  private disposeSession(session: ManagedSession): void {
+    if (session.disposed) return;
+    session.disposed = true;
+    const wasAlive = session.alive;
+    session.alive = false;
+    session.pid = null;
+    session.sinks.clear();
+
+    if (wasAlive) {
+      try {
+        session.proc.kill("SIGTERM");
+      } catch {
+        // Process may already have exited.
+      }
+      try {
+        session.proc.terminal?.close();
+      } catch {
+        // Ignore close errors.
+      }
+      try {
+        // Interactive shells ignore SIGTERM; SIGHUP ensures clean termination.
+        session.proc.kill("SIGHUP");
+      } catch {
+        // Ignore if already exited.
+      }
+      const killTimer = setTimeout(() => {
+        try {
+          session.proc.kill("SIGKILL");
+        } catch {
+          // Ignore if already exited.
+        }
+      }, 1500);
+      killTimer.unref();
+      session.proc.exited
+        .then(() => clearTimeout(killTimer))
+        .catch(() => clearTimeout(killTimer));
+    } else {
+      try {
+        session.proc.terminal?.close();
+      } catch {
+        // Ignore close errors.
+      }
+    }
+
+    try {
+      session.headless.dispose();
+    } catch {
+      // Ignore disposal errors.
+    }
+  }
+}

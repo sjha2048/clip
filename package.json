@@ -1,0 +1,14 @@
+{
+  "name": "clip",
+  "private": true,
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "typecheck": "bun run --filter '*' typecheck",
+    "test": "bun test packages/daemon",
+    "build:ext": "bun run --filter @clip/extension build",
+    "dev:ext": "bun run --filter @clip/extension dev",
+    "install:host": "bun run packages/daemon/src/install-host.ts"
+  }
+}

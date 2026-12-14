@@ -1,0 +1,22 @@
+import { defineConfig } from "wxt";
+import { APP_DISPLAY_NAME, EXTENSION_PUBLIC_KEY } from "@clip/shared";
+
+export default defineConfig({
+  manifestVersion: 3,
+  manifest: {
+    name: APP_DISPLAY_NAME,
+    description: "Artifact-bound coding agent harness in Chrome's side panel.",
+    key: EXTENSION_PUBLIC_KEY,
+    permissions: ["sidePanel", "nativeMessaging", "tabs", "scripting"],
+    host_permissions: ["http://*/*", "https://*/*"],
+    action: {
+      default_title: "Open clip",
+    },
+    icons: {
+      16: "icon/16.png",
+      32: "icon/32.png",
+      48: "icon/48.png",
+      128: "icon/128.png",
+    },
+  },
+});

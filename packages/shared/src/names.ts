@@ -1,0 +1,56 @@
+/**
+ * Central place for product naming and identifiers.
+ */
+export const APP_NAME = "clip";
+export const APP_DISPLAY_NAME = "clip";
+export const NATIVE_HOST_NAME = "dev.clip.host";
+export const STATE_DIR_NAME = ".clip";
+export const STATE_DIR_ENV = "CLIP_STATE_DIR";
+
+/**
+ * Fixed public key + derived unpacked Chrome extension ID so the native
+ * messaging host manifest always authorizes this extension without manual ID lookup.
+ */
+export const EXTENSION_PUBLIC_KEY =
+  "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAlbPsfi0zKflAQgRCR1jeV03g2EShDcR4Tqe8sYWTIoClLGf0Z2u/lI3lqNZ2Cp1I7j7NMyjDBKY1zddfqN9Z9DXquSlaf8YUuucoOwSnO5ii0I1IRhrt5BHP/tqoW7ztHcz6mCCt71gtipjYm7b6wCdUhVQPeTUcmUgbSWaTYHvBAfhzjPea2ZoqhGbQR16coJPINmykUDCNP4zhDuuTvj8qlpIjF+gdGLIORMA+rWGBMeEIyMF8ogtQ/7Thk8q31g8ZZCVzOLnNXIE+gzHCqXvm/z+g4d8ULTatXtgvd+Q5NvAPC2E11VOlcWrqWEfOD//kdB+FN9bq/eHxhK0GPQIDAQAB";
+export const EXTENSION_ID = "egbjahfhdaeflfhiebeonelbnbhkckhj";
+
+/**
+ * Default session key for Step 1 before URL/artifact binding lands in Step 2.
+ */
+export const DEFAULT_SESSION_KEY = "scratch";
+
+export interface HarnessPreset {
+  id: string;
+  label: string;
+  command: string;
+  args: readonly string[];
+}
+
+/**
+ * Built-in harness presets. The daemon filters this list to binaries actually
+ * present on the user's login-shell PATH (plus any custom entries in config.json).
+ */
+export const HARNESS_PRESETS: readonly HarnessPreset[] = [
+  {
+    id: "pi",
+    label: "pi",
+    command: "pi",
+    args: ["--session-id", "{sessionId}", "--append-system-prompt", "{promptFile}"],
+  },
+  { id: "fx", label: "fx", command: "fx", args: ["--continue"] },
+  { id: "omp", label: "omp", command: "omp", args: ["--append-system-prompt={promptFile}"] },
+  { id: "claude", label: "claude", command: "claude", args: [] },
+  { id: "codex", label: "codex", command: "codex", args: [] },
+  { id: "shell", label: "shell", command: "{shell}", args: ["-i"] },
+] as const;
+
+/**
+ * Default harness command: pi with durable per-key sessions (--session-id),
+ * inheriting the user's configured default model from ~/.pi/agent/settings.json.
+ */
+export const DEFAULT_HARNESS = {
+  name: "pi",
+  command: "pi",
+  args: ["--session-id", "{sessionId}", "--append-system-prompt", "{promptFile}"],
+} as const;
