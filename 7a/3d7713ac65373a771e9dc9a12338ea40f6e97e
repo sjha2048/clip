@@ -1,0 +1,98 @@
+.gitignore
+  h_5a0a1d6be5b4d2 1-6
+README.md
+  h_5a0a1d6be5b4d2 1-86
+bun.lock
+  h_5a0a1d6be5b4d2 1-422
+docs/adr/0001-architecture-and-continuity.md
+  h_5a0a1d6be5b4d2 1-43
+package.json
+  h_5a0a1d6be5b4d2 1-14
+packages/daemon/package.json
+  h_5a0a1d6be5b4d2 1-21
+packages/daemon/src/approvals.ts
+  h_5a0a1d6be5b4d2 1-147
+packages/daemon/src/cli.ts
+  h_5a0a1d6be5b4d2 1-551
+packages/daemon/src/config.ts
+  h_5a0a1d6be5b4d2 1-276
+packages/daemon/src/context.ts
+  h_5a0a1d6be5b4d2 1-215
+packages/daemon/src/daemon.ts
+  h_5a0a1d6be5b4d2 1-370
+packages/daemon/src/framing.ts
+  h_5a0a1d6be5b4d2 1-64
+packages/daemon/src/github.ts
+  h_5a0a1d6be5b4d2 1-281
+packages/daemon/src/host.ts
+  h_5a0a1d6be5b4d2 1-176
+packages/daemon/src/install-host.ts
+  h_5a0a1d6be5b4d2 1-158
+packages/daemon/src/memory.ts
+  h_5a0a1d6be5b4d2 1-361
+packages/daemon/src/paths.ts
+  h_5a0a1d6be5b4d2 1-102
+packages/daemon/src/pins.ts
+  h_5a0a1d6be5b4d2 1-57
+packages/daemon/src/repo-match.ts
+  h_5a0a1d6be5b4d2 1-370
+packages/daemon/src/sessions.ts
+  h_5a0a1d6be5b4d2 1-789
+packages/daemon/src/workstreams.ts
+  h_5a0a1d6be5b4d2 1-132
+packages/daemon/src/worktrees.ts
+  h_5a0a1d6be5b4d2 1-185
+packages/daemon/test/artifact.test.ts
+  h_5a0a1d6be5b4d2 1-190
+packages/daemon/test/author-loop.test.ts
+  h_5a0a1d6be5b4d2 1-152
+packages/daemon/test/daemon.test.ts
+  h_5a0a1d6be5b4d2 1-565
+packages/daemon/test/memory.test.ts
+  h_5a0a1d6be5b4d2 1-201
+packages/daemon/tsconfig.json
+  h_5a0a1d6be5b4d2 1-8
+packages/extension/entrypoints/background.ts
+  h_5a0a1d6be5b4d2 1-12
+packages/extension/entrypoints/sidepanel/index.html
+  h_5a0a1d6be5b4d2 1-87
+packages/extension/entrypoints/sidepanel/main.ts
+  h_5a0a1d6be5b4d2 1-1183
+packages/extension/entrypoints/sidepanel/native-client.ts
+  h_5a0a1d6be5b4d2 1-89
+packages/extension/entrypoints/sidepanel/page-context.ts
+  h_5a0a1d6be5b4d2 1-77
+packages/extension/entrypoints/sidepanel/style.css
+  h_5a0a1d6be5b4d2 1-543
+packages/extension/package.json
+  h_5a0a1d6be5b4d2 1-21
+packages/extension/tsconfig.json
+  h_5a0a1d6be5b4d2 1-9
+packages/extension/wxt.config.ts
+  h_5a0a1d6be5b4d2 1-22
+packages/shared/package.json
+  h_5a0a1d6be5b4d2 1-15
+packages/shared/src/artifact.ts
+  h_5a0a1d6be5b4d2 1-393
+packages/shared/src/index.ts
+  h_5a0a1d6be5b4d2 1-3
+packages/shared/src/names.ts
+  h_5a0a1d6be5b4d2 1-56
+packages/shared/src/protocol.ts
+  h_5a0a1d6be5b4d2 1-454
+packages/shared/tsconfig.json
+  h_5a0a1d6be5b4d2 1-4
+tsconfig.base.json
+  h_5a0a1d6be5b4d2 1-15
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "7a3d7713ac65373a771e9dc9a12338ea40f6e97e",
+  "prompts": {},
+  "humans": {
+    "h_5a0a1d6be5b4d2": {
+      "author": "sjha2048 <sjha200000@gmail.com>"
+    }
+  }
+}
