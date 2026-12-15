@@ -6,6 +6,8 @@
   "scripts": {
     "dev": "bun --bun wxt",
     "build": "bun --bun wxt build",
+    "zip": "bun --bun wxt zip",
+    "zip:cws": "CLIP_CWS=1 bun --bun wxt zip",
     "typecheck": "bun --bun wxt prepare && bun --bun tsc --noEmit"
   },
   "dependencies": {

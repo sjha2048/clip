@@ -8,6 +8,9 @@
     "typecheck": "bun run --filter '*' typecheck",
     "test": "bun test packages/daemon",
     "build:ext": "bun run --filter @clip/extension build",
+    "zip:ext": "bun run --filter @clip/extension zip",
+    "zip:ext:cws": "bun run --filter @clip/extension zip:cws",
+    "build:daemon": "bun run --filter @sjha2048/clip-daemon build",
     "dev:ext": "bun run --filter @clip/extension dev",
     "install:host": "bun run packages/daemon/src/install-host.ts"
   }

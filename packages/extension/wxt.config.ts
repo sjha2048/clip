@@ -1,12 +1,14 @@
 import { defineConfig } from "wxt";
 import { APP_DISPLAY_NAME, EXTENSION_PUBLIC_KEY } from "@clip/shared";
 
+const isCwsBuild = process.env.CLIP_CWS === "1";
+
 export default defineConfig({
   manifestVersion: 3,
   manifest: {
     name: APP_DISPLAY_NAME,
     description: "Artifact-bound coding agent harness in Chrome's side panel.",
-    key: EXTENSION_PUBLIC_KEY,
+    ...(isCwsBuild ? {} : { key: EXTENSION_PUBLIC_KEY }),
     permissions: ["sidePanel", "nativeMessaging", "tabs", "scripting"],
     host_permissions: ["http://*/*", "https://*/*"],
     action: {

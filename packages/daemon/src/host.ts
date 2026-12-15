@@ -26,7 +26,10 @@ export async function ensureDaemon(stateDir: string = getStateDir()): Promise<st
     return sock;
   }
 
-  const daemonEntryPath = path.join(import.meta.dir, "daemon.ts");
+  const jsDaemon = path.join(import.meta.dir, "daemon.js");
+  const daemonEntryPath = fs.existsSync(jsDaemon)
+    ? jsDaemon
+    : path.join(import.meta.dir, "daemon.ts");
   const logFd = fs.openSync(logPath(stateDir), "a", 0o600);
   try {
     const child = Bun.spawn([process.execPath, "run", daemonEntryPath], {

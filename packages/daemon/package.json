@@ -1,20 +1,31 @@
 {
-  "name": "@clip/daemon",
+  "name": "@sjha2048/clip-daemon",
   "version": "0.0.1",
-  "private": true,
+  "description": "Local PTY daemon and Chrome native messaging host for clip",
   "type": "module",
+  "bin": {
+    "clip": "dist/cli.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "bun": ">=1.2.0"
+  },
   "scripts": {
+    "build": "bun build src/cli.ts src/host.ts src/daemon.ts --outdir dist --target bun --external @xterm/headless --external @xterm/addon-serialize && chmod +x dist/cli.js",
+    "prepublishOnly": "bun run build",
     "typecheck": "bun --bun tsc --noEmit",
     "start": "bun run src/daemon.ts",
     "install-host": "bun run src/install-host.ts",
     "test": "bun test"
   },
   "dependencies": {
-    "@clip/shared": "workspace:*",
     "@xterm/addon-serialize": "0.14.0",
     "@xterm/headless": "6.0.0"
   },
   "devDependencies": {
+    "@clip/shared": "workspace:*",
     "@types/bun": "1.4.5",
     "typescript": "7.0.2"
   }

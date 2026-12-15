@@ -2,7 +2,7 @@
 
 **Your local coding agent, clipped to whatever page you are on.**
 
-Stop copying PR diffs, review comments, Jira tickets, and Notion specs back and forth between Chrome and your terminal. **clip** puts your real local harness (`pi`, `fx`, `omp`, `claude`, `codex`, or a shell) in Chrome's side panel, attached directly to the page in front of you and backed by your local checkouts.
+Stop copying PR diffs, review comments, Jira tickets, and Notion specs back and forth between Chrome and your terminal. **clip** puts your local `pi` harness in Chrome's side panel, attached directly to the page in front of you and backed by your local checkouts.
 
 ## Why clip
 
@@ -12,7 +12,7 @@ Stop copying PR diffs, review comments, Jira tickets, and Notion specs back and 
 - **Remembers across visits.** Every page keeps a plain, editable `memory.md` (decisions, dismissed review findings, open questions) and a summary of what changed on the page since you last opened it.
 - **Workstreams across tabs.** Link a Notion design doc, a Jira ticket, and multiple PRs across repos into one workstream so every tab knows about its siblings.
 - **PR author loop with approval gates.** Open **Threads** on any GitHub PR to see unresolved review comments, click **Address** to spin up a throwaway `git worktree` (leaving your primary checkout untouched), and approve drafted pushes and thread replies in the side panel before anything hits GitHub.
-- **Use the harness you already run.** Switch between `pi`, `fx`, `omp`, `claude`, `codex`, or a plain shell from the top bar. Everything runs locally with your existing logins, keys, and skills. No hosted proxy, no third-party account.
+- **Runs locally with `pi`.** Everything runs on your machine with your existing logins, keys, and skills. No hosted proxy, no third-party account.
 
 ## Supported surfaces
 

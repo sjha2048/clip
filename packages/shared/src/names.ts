@@ -16,6 +16,16 @@ export const EXTENSION_PUBLIC_KEY =
 export const EXTENSION_ID = "egbjahfhdaeflfhiebeonelbnbhkckhj";
 
 /**
+ * Chrome Web Store extension ID (assigned on first CWS upload; fill in once published).
+ */
+export const CWS_EXTENSION_ID = "";
+
+export const ALLOWED_EXTENSION_IDS: readonly string[] = [
+  EXTENSION_ID,
+  ...(CWS_EXTENSION_ID ? [CWS_EXTENSION_ID] : []),
+];
+
+/**
  * Default session key for Step 1 before URL/artifact binding lands in Step 2.
  */
 export const DEFAULT_SESSION_KEY = "scratch";
@@ -38,11 +48,6 @@ export const HARNESS_PRESETS: readonly HarnessPreset[] = [
     command: "pi",
     args: ["--session-id", "{sessionId}", "--append-system-prompt", "{promptFile}"],
   },
-  { id: "fx", label: "fx", command: "fx", args: ["--continue"] },
-  { id: "omp", label: "omp", command: "omp", args: ["--append-system-prompt={promptFile}"] },
-  { id: "claude", label: "claude", command: "claude", args: [] },
-  { id: "codex", label: "codex", command: "codex", args: [] },
-  { id: "shell", label: "shell", command: "{shell}", args: ["-i"] },
 ] as const;
 
 /**

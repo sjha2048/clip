@@ -30,11 +30,11 @@ const RESIZE_DEBOUNCE_MS = 50;
 const TAB_SYNC_DEBOUNCE_MS = 120;
 
 const DARK_THEME: ITheme = {
-  background: "#0f1115",
-  foreground: "#e6e8ec",
-  cursor: "#e6e8ec",
-  cursorAccent: "#0f1115",
-  selectionBackground: "rgba(230, 232, 236, 0.22)",
+  background: "#111217",
+  foreground: "#f4f5f7",
+  cursor: "#ffffff",
+  cursorAccent: "#111217",
+  selectionBackground: "rgba(255, 255, 255, 0.2)",
   black: "#1b1f27",
   red: "#f06868",
   green: "#4ec26b",
@@ -55,10 +55,10 @@ const DARK_THEME: ITheme = {
 
 const LIGHT_THEME: ITheme = {
   background: "#ffffff",
-  foreground: "#14161a",
-  cursor: "#14161a",
+  foreground: "#16171d",
+  cursor: "#16171d",
   cursorAccent: "#ffffff",
-  selectionBackground: "rgba(20, 22, 26, 0.16)",
+  selectionBackground: "rgba(22, 23, 29, 0.14)",
   black: "#24292f",
   red: "#cf222e",
   green: "#1a7f37",
@@ -119,7 +119,8 @@ const term = new Terminal({
   cursorBlink: true,
   macOptionIsMeta: true,
   fontFamily: '"JetBrains Mono", "SF Mono", Menlo, monospace',
-  fontSize: 13,
+  fontSize: 12.5,
+  lineHeight: 1.35,
   scrollback: 5000,
   theme: darkQuery.matches ? DARK_THEME : LIGHT_THEME,
 });
@@ -317,7 +318,7 @@ function renderThreadsList(): void {
   if (threadsLoading) {
     const empty = document.createElement("div");
     empty.className = "threads-empty";
-    empty.textContent = "Loading threads...";
+    empty.textContent = "Loading threads…";
     threadsListEl.replaceChildren(empty);
     return;
   }
@@ -365,7 +366,7 @@ function renderThreadsList(): void {
     content.append(meta, bodyEl);
 
     const actionBtn = document.createElement("button");
-    actionBtn.className = "btn thread-action";
+    actionBtn.className = "btn btn-secondary thread-action";
     actionBtn.type = "button";
     actionBtn.textContent = "Address";
     actionBtn.addEventListener("click", () => {
@@ -636,7 +637,7 @@ function showHostSetupBanner(): void {
   bannerBodyEl.replaceChildren(
     document.createTextNode("Local helper not registered. Run "),
     Object.assign(document.createElement("code"), {
-      textContent: "bun run install:host",
+      textContent: "bun add -g @sjha2048/clip-daemon && clip install-host",
     }),
     document.createTextNode(", then click Reconnect."),
   );
@@ -753,7 +754,13 @@ function handleServerMessage(msg: ServerMessage): void {
     }
 
     case "harnesses": {
-      renderHarnessOptions(msg.harnesses, activeHarness || msg.defaultHarness);
+      const valid = msg.harnesses.some((h) => h.id === activeHarness);
+      const selected = valid ? activeHarness : msg.defaultHarness;
+      if (!valid && selected) {
+        activeHarness = selected;
+        saveHarness(selected);
+      }
+      renderHarnessOptions(msg.harnesses, selected);
       return;
     }
 
@@ -828,7 +835,7 @@ function handleDisconnect(reason: string): void {
   if (delayMs !== undefined) {
     reconnectAttempt += 1;
     const seconds = (delayMs / 1000).toFixed(delayMs % 1000 === 0 ? 0 : 1);
-    showBannerText(`Connection lost. Retrying in ${seconds}s...`);
+    showBannerText(`Connection lost. Retrying in ${seconds}s…`);
     reconnectTimer = window.setTimeout(() => {
       reconnectTimer = null;
       void connect();

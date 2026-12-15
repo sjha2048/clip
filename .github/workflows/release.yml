@@ -1,0 +1,91 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck and test
+        run: |
+          bun run typecheck
+          bun run test
+
+      - name: Read version
+        id: meta
+        run: |
+          VERSION=$(bun -e 'console.log(require("./packages/extension/package.json").version)')
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Build unpacked zip (GitHub Release)
+        run: |
+          mkdir -p release-assets
+          bun run zip:ext
+          cp packages/extension/.output/*-chrome.zip "release-assets/clip-${{ steps.meta.outputs.version }}-chrome-unpacked.zip"
+
+      - name: Pack signed CRX
+        env:
+          EXTENSION_PRIVATE_KEY: ${{ secrets.EXTENSION_PRIVATE_KEY }}
+        run: |
+          if [ -z "$EXTENSION_PRIVATE_KEY" ]; then
+            echo "::notice::EXTENSION_PRIVATE_KEY secret is not set; skipping .crx packaging. Add the private PEM matching EXTENSION_PUBLIC_KEY to repository secrets to publish a signed .crx."
+            exit 0
+          fi
+          PEM_FILE=$(mktemp)
+          trap 'rm -f "$PEM_FILE"' EXIT
+          printf '%s\n' "$EXTENSION_PRIVATE_KEY" > "$PEM_FILE"
+          bunx crx3 packages/extension/.output/chrome-mv3 \
+            -p "$PEM_FILE" \
+            -o "release-assets/clip-${{ steps.meta.outputs.version }}-chrome.crx"
+
+      - name: Build Chrome Web Store zip (no manifest key)
+        run: |
+          bun run zip:ext:cws
+          cp packages/extension/.output/*-chrome.zip "release-assets/clip-${{ steps.meta.outputs.version }}-chrome-cws.zip"
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "clip $TAG" \
+              --generate-notes
+          fi
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: clip-${{ steps.meta.outputs.version }}-extension
+          path: release-assets/*
+
+      - name: Publish daemon to npm
+        if: startsWith(github.ref, 'refs/tags/v') && secrets.NPM_TOKEN != ''
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          bun run build:daemon
+          echo "//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}" > packages/daemon/.npmrc
+          cd packages/daemon && npm publish --access public

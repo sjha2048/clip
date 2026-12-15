@@ -100,7 +100,7 @@ export interface SessionInfo {
   key: string;
   /** Sanitized pi-compatible session ID (starts/ends alphanumeric; [A-Za-z0-9._-]). */
   sessionId: string;
-  /** Harness ID (e.g. "pi", "fx", "omp", "shell"). */
+  /** Harness ID (e.g. "pi"). */
   harness: string;
   /** Working directory of the PTY process (matched local checkout or artifact workspace). */
   cwd: string;

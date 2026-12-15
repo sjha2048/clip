@@ -1,6 +1,8 @@
+#!/usr/bin/env bun
 import fs from "node:fs";
 import { keyToSessionId, type ArtifactKind } from "@clip/shared";
 import { enqueueApproval, loadApprovals } from "./approvals.ts";
+import { installHost, parseInstallHostArgs } from "./install-host.ts";
 import { fetchPrThreads } from "./github.ts";
 import {
   appendMemoryEntry,
@@ -38,6 +40,8 @@ function printHelp(): void {
   console.log(`clip - artifact context, memory, and workstream CLI
 
 Usage:
+  clip install-host [--dir <path>] [--extension-id <id>]
+                                                   Register Chrome native messaging host
   clip status                                      Show active artifact, paths, and workstream
   clip context                                     Print current page snapshot (context.md)
   clip memory [show]                               Print artifact memory (memory.md)
@@ -149,6 +153,21 @@ async function main(): Promise<void> {
 
   if (!cmd || cmd === "-h" || cmd === "--help" || cmd === "help") {
     printHelp();
+    return;
+  }
+
+  if (cmd === "install-host") {
+    const { dirs, extensionIds } = parseInstallHostArgs(args.slice(1));
+    const result = installHost({ stateDir, dirs, extensionIds });
+    console.log(`Installed launcher: ${result.launcherPath}`);
+    console.log(`Installed CLI:      ${result.cliPath}`);
+    if (result.manifestPaths.length === 0) {
+      console.log("No browser data directories found. Pass --dir <path> to specify a target.");
+    } else {
+      for (const manifestPath of result.manifestPaths) {
+        console.log(`Installed manifest: ${manifestPath}`);
+      }
+    }
     return;
   }
 

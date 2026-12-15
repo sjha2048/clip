@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { EXTENSION_ID, NATIVE_HOST_NAME } from "@clip/shared";
+import { ALLOWED_EXTENSION_IDS, NATIVE_HOST_NAME } from "@clip/shared";
 import { binDir, cliLauncherPath, ensureDir, getStateDir, hostLauncherPath } from "./paths.ts";
 
 const MACOS_BROWSER_DIRS = [
@@ -19,26 +19,41 @@ function escapeDoubleQuoted(value: string): string {
   return value.replace(/["$`\\]/g, "\\$&");
 }
 
-function parseDirArgs(argv: string[]): string[] {
+function resolveSiblingEntry(name: string): string {
+  const jsPath = path.resolve(import.meta.dir, `${name}.js`);
+  if (fs.existsSync(jsPath)) return jsPath;
+  return path.resolve(import.meta.dir, `${name}.ts`);
+}
+
+export function parseInstallHostArgs(argv: string[]): {
+  dirs: string[];
+  extensionIds: string[];
+} {
   const dirs: string[] = [];
+  const extensionIds: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
     if (arg === "--dir") {
       const next = argv[i + 1];
-      if (!next) {
-        throw new Error("Missing value for --dir");
-      }
+      if (!next) throw new Error("Missing value for --dir");
       dirs.push(path.resolve(next));
       i++;
     } else if (arg.startsWith("--dir=")) {
       const val = arg.slice("--dir=".length);
-      if (!val) {
-        throw new Error("Missing value for --dir=");
-      }
+      if (!val) throw new Error("Missing value for --dir=");
       dirs.push(path.resolve(val));
+    } else if (arg === "--extension-id") {
+      const next = argv[i + 1];
+      if (!next) throw new Error("Missing value for --extension-id");
+      extensionIds.push(next.trim());
+      i++;
+    } else if (arg.startsWith("--extension-id=")) {
+      const val = arg.slice("--extension-id=".length).trim();
+      if (!val) throw new Error("Missing value for --extension-id=");
+      extensionIds.push(val);
     }
   }
-  return dirs;
+  return { dirs, extensionIds };
 }
 
 function resolveDefaultBrowserDirs(): string[] {
@@ -78,6 +93,7 @@ function resolveDefaultBrowserDirs(): string[] {
 export interface InstallHostOptions {
   stateDir?: string;
   dirs?: string[];
+  extensionIds?: string[];
 }
 
 export interface InstallHostResult {
@@ -91,7 +107,7 @@ export function ensureCliLauncher(stateDir: string = getStateDir()): string {
   ensureDir(binDir(stateDir));
   const launcher = cliLauncherPath(stateDir);
   const absBun = path.resolve(process.execPath);
-  const absCli = path.resolve(import.meta.dir, "cli.ts");
+  const absCli = resolveSiblingEntry("cli");
   const script = `#!/bin/sh\nexec "${escapeDoubleQuoted(absBun)}" run "${escapeDoubleQuoted(absCli)}" "$@"\n`;
   let existing = "";
   try {
@@ -114,17 +130,20 @@ export function installHost(opts: InstallHostOptions = {}): InstallHostResult {
   const cliPath = ensureCliLauncher(stateDir);
   const launcher = hostLauncherPath(stateDir);
   const absBun = path.resolve(process.execPath);
-  const absHost = path.resolve(import.meta.dir, "host.ts");
+  const absHost = resolveSiblingEntry("host");
   const script = `#!/bin/sh\nexec "${escapeDoubleQuoted(absBun)}" run "${escapeDoubleQuoted(absHost)}"\n`;
   fs.writeFileSync(launcher, script, { mode: 0o755 });
   fs.chmodSync(launcher, 0o755);
 
+  const allowedIds = Array.from(
+    new Set([...ALLOWED_EXTENSION_IDS, ...(opts.extensionIds ?? [])].filter(Boolean)),
+  );
   const manifest = {
     name: NATIVE_HOST_NAME,
     description: "clip local daemon bridge",
     path: launcher,
     type: "stdio",
-    allowed_origins: [`chrome-extension://${EXTENSION_ID}/`],
+    allowed_origins: allowedIds.map((id) => `chrome-extension://${id}/`),
   };
   const manifestJson = `${JSON.stringify(manifest, null, 2)}\n`;
 
@@ -144,8 +163,8 @@ export function installHost(opts: InstallHostOptions = {}): InstallHostResult {
 }
 
 if (import.meta.main) {
-  const dirs = parseDirArgs(process.argv.slice(2));
-  const result = installHost({ dirs });
+  const { dirs, extensionIds } = parseInstallHostArgs(process.argv.slice(2));
+  const result = installHost({ dirs, extensionIds });
   console.log(`Installed launcher: ${result.launcherPath}`);
   console.log(`Installed CLI:      ${result.cliPath}`);
   if (result.manifestPaths.length === 0) {
