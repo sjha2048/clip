@@ -1,8 +1,30 @@
+```text
+  ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣿⣿⠀⠀⠀⠀⠀⣿⣿⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
+  ⠀⠀⢠⣼⣿⡟⠛⢻⣧⡄⠀⢸⣿⡇⠀⠀⠀⠀⢠⣤⡄⠀⠀⢸⣿⡟⠛⠛⢻⣧⡄⠀      Local coding agent in Chrome's side panel.
+  ⠀⣾⣿⠁⠀⠀⠀⠀⠀⠀⠀⣾⣿⠁⠀⠀⠀⠀⣾⣿⠁⠀⠀⣾⣿⠁⠀⠀⠀⣾⣿⠁
+  ⢠⣿⡟⠀⠀⠀⠀⠀⠀⠀⢠⣿⡟⠀⠀⠀⠀⢠⣿⡟⠀⠀⢠⣿⣿⣤⣤⣤⡟⠛⠀⠀      bun add -g @sjha2048/clip-daemon && clip install-host
+  ⠀⠘⣻⣿⣧⣤⣼⠟⠃⠀⠘⣻⣧⣤⠄⠀⠀⣸⣿⠇⠀⠀⣸⣿⠇⠀⠀⠀⠀⠀⠀⠀
+  ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣿⣿⠀⠀⠀⠀⠀⠀⠀⠀      Bound to your active PR, ticket, or doc. Runs locally with pi.
+```
+
 # clip
 
-**Your local coding agent, clipped to whatever page you are on.**
-
 Stop copying PR diffs, review comments, Jira tickets, and Notion specs back and forth between Chrome and your terminal. **clip** puts your local `pi` harness in Chrome's side panel, attached directly to the page in front of you and backed by your local checkouts.
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/assets/pr-author-loop.png" alt="PR review threads and push approval gate in Chrome side panel" width="360" />
+      <br />
+      <sub><b>PR author loop:</b> unresolved threads, isolated worktrees, and push/reply approval gates.</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/assets/workstream-context.png" alt="Linked workstream, pinned repo, and page delta in Chrome side panel" width="360" />
+      <br />
+      <sub><b>Workstreams &amp; continuity:</b> pinned repo, cross-tab workstream, and live page delta.</sub>
+    </td>
+  </tr>
+</table>
 
 ## Why clip
 
@@ -24,26 +46,28 @@ Built-in artifact binding for:
 - **Figma** files and selected nodes
 - **Any web page** (falls back to clean URL-scoped sessions)
 
-## Quick start (macOS)
+## Quick start
 
-Requires [Bun](https://bun.sh) 1.2+, Chrome (or Chromium/Brave/Arc/Edge), and at least one supported CLI on your `PATH`.
+Requires [Bun](https://bun.sh) 1.2+, Chrome (or Chromium/Brave/Arc/Edge), and `pi` on your `PATH`.
 
-1. Install dependencies:
-   ```sh
-   bun install
-   ```
-2. Register the local bridge for Chrome:
-   ```sh
-   bun run install:host
-   ```
-3. Build the extension:
-   ```sh
-   bun run build:ext
-   ```
-4. Load it in Chrome:
-   - Open `chrome://extensions` and enable **Developer mode**.
-   - Click **Load unpacked** and select `packages/extension/.output/chrome-mv3` (in macOS Finder, press `Cmd + Shift + .` to show `.output`).
-   - Pin **clip** in your toolbar and click it on any GitHub PR, Notion doc, or Jira ticket.
+### 1. Install the local daemon
+
+```sh
+bun add -g @sjha2048/clip-daemon
+clip install-host
+```
+
+### 2. Install the Chrome extension
+
+- **From GitHub Releases:** download `clip-<version>-chrome-unpacked.zip` (or `.crx`), unzip, open `chrome://extensions`, enable **Developer mode**, and click **Load unpacked**.
+- **From source:**
+  ```sh
+  bun install
+  bun run build:ext
+  ```
+  Then load `packages/extension/.output/chrome-mv3` via **Load unpacked** (in macOS Finder, press `Cmd + Shift + .` to show `.output`).
+
+Pin **clip** in your toolbar and click it on any GitHub PR, Notion doc, or Jira ticket.
 
 ## Inside a session
 
