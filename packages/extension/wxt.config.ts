@@ -9,10 +9,19 @@ export default defineConfig({
     name: APP_DISPLAY_NAME,
     description: "Artifact-bound coding agent harness in Chrome's side panel.",
     ...(isCwsBuild ? {} : { key: EXTENSION_PUBLIC_KEY }),
-    permissions: ["sidePanel", "nativeMessaging", "tabs", "scripting"],
+    permissions: ["sidePanel", "nativeMessaging", "tabs", "scripting", "contextMenus", "storage"],
     host_permissions: ["http://*/*", "https://*/*"],
     action: {
       default_title: "Open clip",
+    },
+    commands: {
+      "send-selection-to-clip": {
+        suggested_key: {
+          default: "Ctrl+Shift+L",
+          mac: "Command+Shift+L",
+        },
+        description: "Send selected text to clip",
+      },
     },
     icons: {
       16: "icon/16.png",

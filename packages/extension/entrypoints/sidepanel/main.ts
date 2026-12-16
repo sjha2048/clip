@@ -159,8 +159,15 @@ term.attachCustomKeyEventHandler((event) => {
 
   const keyLower = event.key.toLowerCase();
 
-  // Native macOS Cmd+C / Cmd+V (or Ctrl+Shift+C / Ctrl+Shift+V): let browser handle copy/paste.
-  if (event.metaKey && (keyLower === "c" || keyLower === "v")) {
+  // Native macOS Cmd+C / Cmd+V (or Ctrl+Shift+C / Ctrl+Shift+V).
+  if (event.metaKey && keyLower === "c") {
+    if (term.hasSelection()) {
+      void navigator.clipboard?.writeText(term.getSelection()).catch(() => {});
+      event.preventDefault();
+    }
+    return false;
+  }
+  if (event.metaKey && keyLower === "v") {
     return false;
   }
   if (event.ctrlKey && event.shiftKey && !event.metaKey && !event.altKey) {
@@ -212,8 +219,24 @@ darkQuery.addEventListener("change", (event) => {
 });
 
 const HARNESS_STORAGE_KEY = "clip.harness";
+const PENDING_SELECTION_KEY = "clip.pendingSelection";
+const SELECTION_MAX_AGE_MS = 30_000;
+
+interface SelectionPayload {
+  id: string;
+  artifactKey: string;
+  text: string;
+  url: string;
+  title: string;
+  filePath?: string;
+  startLine?: number;
+  endLine?: number;
+  createdAt: number;
+}
 
 let panelWindowId: number | undefined;
+let pendingSelection: SelectionPayload | undefined;
+let lastInjectedSelectionId: string | undefined;
 let currentArtifact: Artifact = {
   key: DEFAULT_SESSION_KEY,
   kind: "scratch",
@@ -571,6 +594,77 @@ let resizeTimer: number | null = null;
 let lastSentCols = 0;
 let lastSentRows = 0;
 
+function formatSelectionForPrompt(payload: SelectionPayload): string {
+  let header: string;
+  if (payload.filePath) {
+    const linePart =
+      payload.startLine !== undefined
+        ? payload.endLine !== undefined && payload.endLine !== payload.startLine
+          ? `:${payload.startLine}-${payload.endLine}`
+          : `:${payload.startLine}`
+        : "";
+    header = `From ${payload.filePath}${linePart}:`;
+  } else if (payload.title) {
+    header = `From "${payload.title}" (${payload.url}):`;
+  } else {
+    header = `From ${payload.url}:`;
+  }
+  const fence = payload.text.includes("```") ? "````" : "```";
+  return `${header}\n${fence}\n${payload.text}\n${fence}\n`;
+}
+
+function tryFlushPendingSelection(): void {
+  const payload = pendingSelection;
+  if (!payload) return;
+  if (Date.now() - payload.createdAt > SELECTION_MAX_AGE_MS) {
+    pendingSelection = undefined;
+    return;
+  }
+  if (payload.id === lastInjectedSelectionId) {
+    pendingSelection = undefined;
+    return;
+  }
+  if (!client.connected || appEl.dataset.state !== "connected") {
+    return;
+  }
+  if (payload.artifactKey !== currentArtifact.key) {
+    scheduleTabSync(false);
+    return;
+  }
+
+  pendingSelection = undefined;
+  lastInjectedSelectionId = payload.id;
+  chrome.storage?.session?.remove(PENDING_SELECTION_KEY).catch(() => {});
+
+  const formatted = formatSelectionForPrompt(payload);
+  // Use bracketed paste so multi-line selections land in pi's input buffer without prematurely submitting.
+  client.send({
+    type: "input",
+    key: currentArtifact.key,
+    data: `\x1b[200~${formatted}\x1b[201~`,
+  });
+  term.focus();
+}
+
+function queueSelection(payload: SelectionPayload): void {
+  if (!payload?.text || payload.id === lastInjectedSelectionId) return;
+  if (Date.now() - payload.createdAt > SELECTION_MAX_AGE_MS) return;
+  pendingSelection = payload;
+  tryFlushPendingSelection();
+}
+
+async function consumeStoredSelection(): Promise<void> {
+  try {
+    const stored = await chrome.storage?.session?.get(PENDING_SELECTION_KEY);
+    const payload = stored?.[PENDING_SELECTION_KEY] as SelectionPayload | undefined;
+    if (payload) {
+      queueSelection(payload);
+    }
+  } catch {
+    // Ignore storage access errors.
+  }
+}
+
 function fitTerminal(): { cols: number; rows: number } {
   try {
     fitAddon.fit();
@@ -718,6 +812,8 @@ function handleServerMessage(msg: ServerMessage): void {
       const { cols, rows } = fitTerminal();
       sendResizeIfChanged(cols, rows);
       term.focus();
+      tryFlushPendingSelection();
+      void consumeStoredSelection();
       return;
     }
 
@@ -1003,6 +1099,46 @@ chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
 
 window.addEventListener("focus", () => {
   scheduleTabSync(true);
+});
+
+function isSelectionPayload(val: unknown): val is SelectionPayload {
+  return (
+    val !== null &&
+    typeof val === "object" &&
+    "id" in val &&
+    typeof val.id === "string" &&
+    "artifactKey" in val &&
+    typeof val.artifactKey === "string" &&
+    "text" in val &&
+    typeof val.text === "string" &&
+    "url" in val &&
+    typeof val.url === "string" &&
+    "title" in val &&
+    typeof val.title === "string" &&
+    "createdAt" in val &&
+    typeof val.createdAt === "number"
+  );
+}
+
+chrome.runtime.onMessage.addListener((msg: unknown) => {
+  if (
+    msg &&
+    typeof msg === "object" &&
+    "type" in msg &&
+    msg.type === "clip:send-selection" &&
+    "payload" in msg &&
+    isSelectionPayload(msg.payload)
+  ) {
+    queueSelection(msg.payload);
+  }
+});
+
+chrome.storage?.onChanged?.addListener((changes, areaName) => {
+  if (areaName !== "session") return;
+  const next = changes[PENDING_SELECTION_KEY]?.newValue;
+  if (isSelectionPayload(next)) {
+    queueSelection(next);
+  }
 });
 
 term.onData((data) => {
