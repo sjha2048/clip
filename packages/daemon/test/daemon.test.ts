@@ -303,7 +303,23 @@ describe("daemon Unix socket survival", () => {
       c2.send({ type: "input", key: DEFAULT_SESSION_KEY, data: "echo SECOND_OK\n" });
       await waitForOutputContaining(c2.queue, "SECOND_OK", { liveOnly: true });
 
+      // Verify DEC private modes dropped by SerializeAddon (notably ?1006h SGR mouse)
+      // are restored on reattach so fullscreen TUIs like pi remain scrollable.
+      c2.send({
+        type: "input",
+        key: DEFAULT_SESSION_KEY,
+        data: "printf '\\033[?1049h\\033[?1000h\\033[?1006hSGR_READY\\r\\n'\n",
+      });
+      await waitForOutputContaining(c2.queue, "SGR_READY", { liveOnly: true });
       await c2.close();
+
+      const c3 = await connectUnixClient(started.socketPath);
+      c3.send({ type: "attach", key: DEFAULT_SESSION_KEY, cols: 80, rows: 24 });
+      const attached3 = await c3.queue.waitFor((m) => m.type === "attached");
+      if (attached3.type !== "attached") throw new Error("unreachable");
+      expect(attached3.reattached).toBe(true);
+      await waitForOutputContaining(c3.queue, "\x1b[?1006h", { replayOnly: true });
+      await c3.close();
     } finally {
       stopDaemon?.();
       if (prevSkip === undefined) {

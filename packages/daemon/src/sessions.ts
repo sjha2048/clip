@@ -71,8 +71,44 @@ interface ManagedSession {
   headless: Terminal;
   serializeAddon: SerializeAddon;
   decoder: TextDecoder;
+  /** Tracks DEC private modes (e.g. ?1006h SGR mouse) that SerializeAddon drops. */
+  decPrivateModes: Set<number>;
+  escTail: string;
   sinks: Set<ClientSink>;
   disposed: boolean;
+}
+
+const REPLAYED_DEC_MODES = [1000, 1002, 1003, 1004, 1006, 1007, 2004] as const;
+
+function trackDecPrivateModes(session: ManagedSession, text: string): void {
+  const combined = session.escTail + text;
+  // Reset clears all private modes.
+  const resetIdx = combined.lastIndexOf("\x1bc");
+  const scan = resetIdx !== -1 ? (session.decPrivateModes.clear(), combined.slice(resetIdx + 2)) : combined;
+
+  const re = /\x1b\[\?([0-9;]+)([hl])/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(scan)) !== null) {
+    const enable = match[2] === "h";
+    for (const part of match[1]!.split(";")) {
+      const code = Number.parseInt(part, 10);
+      if (!Number.isFinite(code)) continue;
+      if (enable) session.decPrivateModes.add(code);
+      else session.decPrivateModes.delete(code);
+    }
+  }
+
+  // Keep a small trailing ESC sequence fragment in case a CSI spans chunks.
+  const lastEsc = scan.lastIndexOf("\x1b");
+  session.escTail = lastEsc !== -1 && scan.length - lastEsc <= 24 ? scan.slice(lastEsc) : "";
+}
+
+function buildModeRestoreSequence(modes: Set<number>): string {
+  const active: number[] = [];
+  for (const code of REPLAYED_DEC_MODES) {
+    if (modes.has(code)) active.push(code);
+  }
+  return active.length > 0 ? active.map((c) => `\x1b[?${c}h`).join("") : "";
 }
 
 function clampCols(cols: number): number {
@@ -462,7 +498,9 @@ export class SessionManager {
       await drain.promise;
 
       if (!existing.disposed && existing.alive && this.sessions.get(key) === existing) {
-        const replay = existing.serializeAddon.serialize({ scrollback: 2000 });
+        const replay =
+          existing.serializeAddon.serialize({ scrollback: 2000 }) +
+          buildModeRestoreSequence(existing.decPrivateModes);
         safeSend(sink, {
           type: "attached",
           session: this.toInfo(existing),
@@ -572,6 +610,7 @@ export class SessionManager {
     headless.loadAddon(serializeAddon as unknown as ITerminalAddon);
 
     let session!: ManagedSession;
+    const earlyChunks: string[] = [];
 
     const proc = Bun.spawn([harness.command, ...resolvedArgs], {
       cwd,
@@ -580,9 +619,15 @@ export class SessionManager {
         cols,
         rows,
         data(_terminal, chunk) {
-          if (!session || session.disposed) return;
+          if (!session) {
+            const early = new TextDecoder("utf-8").decode(chunk);
+            if (early.length > 0) earlyChunks.push(early);
+            return;
+          }
+          if (session.disposed) return;
           const text = session.decoder.decode(chunk, { stream: true });
           if (text.length === 0) return;
+          trackDecPrivateModes(session, text);
           session.headless.write(text);
           for (const piece of chunkUtf8(text, MAX_OUT_CHUNK_BYTES)) {
             const msg: ServerMessage = { type: "out", key, data: piece };
@@ -617,6 +662,8 @@ export class SessionManager {
       headless,
       serializeAddon,
       decoder: new TextDecoder("utf-8"),
+      decPrivateModes: new Set<number>(),
+      escTail: "",
       sinks: new Set<ClientSink>(),
       disposed: false,
     };
@@ -663,6 +710,13 @@ export class SessionManager {
       reattached: false,
     });
     session.sinks.add(sink);
+    for (const early of earlyChunks) {
+      trackDecPrivateModes(session, early);
+      session.headless.write(early);
+      for (const piece of chunkUtf8(early, MAX_OUT_CHUNK_BYTES)) {
+        safeSend(sink, { type: "out", key, data: piece });
+      }
+    }
   }
 
   input(key: string, data: string): { ok: true } | { ok: false; error: string } {
