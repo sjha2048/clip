@@ -12,6 +12,7 @@
     "zip:ext:cws": "bun run --filter @clip/extension zip:cws",
     "build:daemon": "bun run --filter @sjha2048/clip-daemon build",
     "dev:ext": "bun run --filter @clip/extension dev",
-    "install:host": "bun run packages/daemon/src/install-host.ts"
+    "install:host": "bun run packages/daemon/src/install-host.ts",
+    "release": "bun run scripts/release.ts"
   }
 }
