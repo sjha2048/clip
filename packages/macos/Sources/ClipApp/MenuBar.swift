@@ -62,7 +62,9 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             : Self.makeMonogramTemplateIcon(accessibilityDescription: label)
         image?.isTemplate = true
         item.button?.image = image
-        item.button?.title = waiting > 0 ? " \(waiting)" : ""
+        var title = ClipVariant.isDev ? " DEV" : ""
+        if waiting > 0 { title += " \(waiting)" }
+        item.button?.title = title
         item.button?.setAccessibilityLabel(label)
     }
 

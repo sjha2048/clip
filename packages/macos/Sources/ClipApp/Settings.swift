@@ -48,6 +48,7 @@ final class SettingsController: NSObject, NSWindowDelegate {
 
     /// The registration stores absolute paths: refresh it after the app is moved or updated.
     func repairCompanionIfMoved() {
+        guard !ClipVariant.isDev else { return }
         guard let registered = UserDefaults.standard.string(forKey: Self.companionKey),
               let bundled = Helpers.bundledDaemonPath, registered != bundled
         else { return }
@@ -99,9 +100,13 @@ final class SettingsController: NSObject, NSWindowDelegate {
         section.addArrangedSubview(Views.row([shortcutLabel, recordButton, resetButton]))
         Views.add(shortcutStatus, to: section, width: width)
         heading("Chrome extension")
-        note("Lets Clip read selected text and page content in Chrome. Without it, Clip sees only the page's "
-            + "title and address. Install the Clip extension in Chrome as well.")
-        section.addArrangedSubview(Views.row([installButton, removeButton]))
+        if ClipVariant.isDev {
+            note("The Chrome extension connects to the release Clip only. This build can't set it up or remove it.")
+        } else {
+            note("Lets Clip read selected text and page content in Chrome. Without it, Clip sees only the page's "
+                + "title and address. Install the Clip extension in Chrome as well.")
+            section.addArrangedSubview(Views.row([installButton, removeButton]))
+        }
         Views.add(companionStatus, to: section, width: width)
         heading("Harness")
         note("CLI coding harness launched in the overlay terminal, and local directories searched for matching git repositories.")
@@ -182,8 +187,13 @@ final class SettingsController: NSObject, NSWindowDelegate {
             shortcutStatus.stringValue = ""
         }
         shortcutStatus.isHidden = shortcutStatus.stringValue.isEmpty
-        installButton.isHidden = extensionSetUp
-        removeButton.isHidden = !extensionSetUp
+        if ClipVariant.isDev {
+            installButton.isHidden = true
+            removeButton.isHidden = true
+        } else {
+            installButton.isHidden = extensionSetUp
+            removeButton.isHidden = !extensionSetUp
+        }
         if let missing = Helpers.missingDaemonMessage { companionStatus.stringValue = missing }
         companionStatus.isHidden = companionStatus.stringValue.isEmpty
         if let window { fit(window) }
@@ -418,6 +428,7 @@ final class SettingsController: NSObject, NSWindowDelegate {
     }
 
     private func installCompanion() {
+        guard !ClipVariant.isDev else { return }
         let daemonPath = Helpers.bundledDaemonPath
         runCompanion(
             ["install-host"], progress: "Setting up…",
@@ -429,6 +440,7 @@ final class SettingsController: NSObject, NSWindowDelegate {
     }
 
     private func removeCompanion() {
+        guard !ClipVariant.isDev else { return }
         runCompanion(
             ["uninstall-host"], progress: "Removing…", done: "Removed.", failed: "Couldn't remove it. Try again."
         ) { ok in

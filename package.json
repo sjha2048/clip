@@ -13,6 +13,7 @@
     "build:daemon": "bun run --filter @sjha2048/clip-daemon build",
     "dev:ext": "bun run --filter @clip/extension dev",
     "install:host": "bun run packages/daemon/src/install-host.ts",
+    "dev": "bun run scripts/dev.ts",
     "package:mac": "bun run scripts/package-mac.ts",
     "release": "bun run scripts/release.ts"
   },

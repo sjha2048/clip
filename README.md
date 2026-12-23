@@ -201,9 +201,13 @@ Everything is stored in `~/.clip`: `clip.db` holds tasks and search index, `work
 bun install
 bun run typecheck
 bun run test
-bash packages/macos/build.sh   # development app in packages/macos/.build
+bun run dev                    # dev app + dev daemon, watching for rebuilds/restarts
+bash packages/macos/build.sh   # development app in packages/macos/.build/Clip.app
+bash packages/macos/build.sh --dev  # dev app in packages/macos/.build/dev/Clip.app
 bun run package:mac            # disk image, extension zip and checksums in release-assets/
 ```
+
+`bun run dev` builds the dev app and watches the checkout. It looks and behaves like Clip, keeps its own state in `~/.clip-dev`, and runs the daemon from this checkout without installing anything to Applications. If the release Clip is running, it quits only the app process so ⌥Space is free, and reopens it when you exit. Edits to the Swift app, `Info.plist` or `build.sh` rebuild and relaunch on success; `Resources/xterm` changes relaunch; daemon and shared-source changes restart the dev daemon when no terminal session or task is live, or stay pending until you press `r`. Press `q` or Ctrl-C to stop.
 
 `package:mac` signs ad hoc unless `CODESIGN_IDENTITY` (and `NOTARY_PROFILE`, for notarization) is set. It publishes nothing.
 
