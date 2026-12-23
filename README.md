@@ -76,7 +76,7 @@ Built-in artifact binding for:
 
 Requires an Apple Silicon Mac with macOS 14 or later, and at least one local harness (`omp`, `pi`, or `opencode`; defaults to `omp`). Bun is not needed.
 
-1. Download `Clip-<version>-arm64.dmg` from [GitHub Releases](https://github.com/sjha2048/clip/releases) (latest rolling build on `main-latest` or versioned `v*` tags) and drag **Clip** into Applications.
+1. Download `Clip-<version>-arm64.dmg` from [GitHub Releases](https://github.com/sjha2048/clip/releases) and drag **Clip** into Applications.
 2. Open Clip. It lives in the menu bar. Builds that are not notarized are blocked the first time; allow them under System Settings → Privacy & Security.
 3. On any page, press **⌥Space** (configurable in Settings). macOS asks once per browser for permission to read the active tab's address and title.
    - **New page -> Compact Mode:** 640px frosted quick-ask bar. Type a prompt and press Return (or press Return on empty input) to launch the harness.
