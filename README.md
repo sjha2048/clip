@@ -1,10 +1,20 @@
-<p align="left">
-  <img src="docs/assets/logo.svg" alt="Clip logo" width="64" height="64" />
-</p>
+<table>
+  <tr>
+    <td valign="middle" align="center" width="96">
+      <img src="docs/assets/logo.svg" alt="Clip logo" width="76" height="76" />
+    </td>
+    <td valign="middle">
+<pre>  ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣿⣿⠀⠀⠀⠀⠀⣿⣿⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
+  ⠀⠀⢠⣼⣿⡟⠛⢻⣧⡄⠀⢸⣿⡇⠀⠀⠀⠀⢠⣤⡄⠀⠀⢸⣿⡟⠛⠛⢻⣧⡄⠀      Page-aware embedded coding harness overlay.
+  ⠀⣾⣿⠁⠀⠀⠀⠀⠀⠀⠀⣾⣿⠁⠀⠀⠀⠀⣾⣿⠁⠀⠀⣾⣿⠁⠀⠀⠀⣾⣿⠁
+  ⢠⣿⡟⠀⠀⠀⠀⠀⠀⠀⢠⣿⡟⠀⠀⠀⠀⢠⣿⡟⠀⠀⢠⣿⣿⣤⣤⣤⡟⠛⠀⠀      omp (default) · pi · opencode
+  ⠀⠘⣻⣿⣧⣤⣼⠟⠃⠀⠘⣻⣧⣤⠄⠀⠀⣸⣿⠇⠀⠀⣸⣿⠇⠀⠀⠀⠀⠀⠀⠀
+  ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣿⣿⠀⠀⠀⠀⠀⠀⠀⠀      Bound to your active PR, ticket, or doc. Runs locally.</pre>
+    </td>
+  </tr>
+</table>
 
 # clip
-
-**Page-aware embedded coding harness overlay** (`omp` default · `pi` · `opencode`). Bound to your active PR, ticket, or doc. Runs locally.
 
 Stop copying PR diffs, review comments, Jira tickets, and Notion specs back and forth between Chrome and your terminal. **clip** is a page-aware OS context and session router that binds a live local coding harness (**`omp`** by default, or **`pi`** / **`opencode`**) directly to the page in front of you, backed by your local git checkouts.
 
