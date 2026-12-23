@@ -1,0 +1,269 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>useclip: Page-aware local coding harness</title>
+  <meta name="description" content="Press ⌥Space on any PR, ticket, or doc. Clip opens your local omp, pi, or opencode session in the matching git checkout.">
+  <link rel="icon" type="image/svg+xml" href="assets/logo.svg">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="wrap wrap-wide header-inner">
+      <a class="brand" href="#">
+        <img src="assets/logo.svg" alt="" width="24" height="24">
+        <span>useclip</span>
+      </a>
+      <nav class="site-nav" aria-label="Primary">
+        <a href="#mac-app">Mac app</a>
+        <a href="#chrome-panel">Chrome panel</a>
+        <a href="#install">Install</a>
+        <a href="https://github.com/sjha2048/clip" rel="noopener">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="wrap">
+        <div class="hero-copy">
+          <h1>Your coding harness, bound to the page.</h1>
+          <p class="lead">
+            Press <kbd>⌥Space</kbd> on a GitHub PR, Jira ticket, or Notion doc. Clip opens
+            <code>omp</code>, <code>pi</code>, or <code>opencode</code> in the matching local checkout.
+          </p>
+          <div class="actions">
+            <a class="btn btn-primary" href="https://github.com/sjha2048/clip/releases/latest" rel="noopener">Download for macOS</a>
+            <a class="btn btn-secondary" href="#install">Install Chrome panel</a>
+          </div>
+          <p class="meta-line">Apple Silicon · macOS 14+ · Runs your local harness · MIT</p>
+        </div>
+      </div>
+
+      <div class="wrap wrap-wide">
+        <figure class="stage stage-hero">
+          <div class="stage-frame" role="button" tabindex="0" data-lightbox="assets/macos-overlay.png" data-caption="ADE Overlay (macOS): live omp session bound to github.com/sjha2048/clip" aria-label="Expand ADE Overlay screenshot">
+            <img
+              src="assets/macos-overlay.png"
+              alt="Clip macOS overlay running omp bound to github.com/sjha2048/clip with the Agents session sidebar open"
+              width="2080"
+              height="1440"
+            >
+          </div>
+          <figcaption class="stage-bar">
+            <span><strong>ADE Overlay.</strong> Live TUI bound to the active URL with a collapsible Agents rail.</span>
+            <button type="button" class="expand-link" data-lightbox="assets/macos-overlay.png" data-caption="ADE Overlay (macOS): live omp session bound to github.com/sjha2048/clip">Full size</button>
+          </figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section class="section" id="mac-app">
+      <div class="wrap">
+        <div class="section-head">
+          <h2>Press <kbd>⌥Space</kbd> anywhere.</h2>
+          <p>
+            New pages open the quick-ask bar. Dismiss anytime without killing the session;
+            Clip notifies you when background work finishes.
+          </p>
+        </div>
+      </div>
+
+      <div class="wrap wrap-wide">
+        <figure class="stage stage-padded">
+          <div class="stage-frame" role="button" tabindex="0" data-lightbox="assets/macos-compact.png" data-caption="Compact Mode (macOS): 640px quick-ask bar on any new page" aria-label="Expand Compact Mode screenshot">
+            <img
+              src="assets/macos-compact.png"
+              alt="Clip Compact Mode quick-ask bar over a GitHub repository page"
+              width="1472"
+              height="452"
+            >
+          </div>
+          <figcaption class="stage-bar">
+            <span><strong>Compact Mode.</strong> Type a prompt or press <kbd>Return</kbd> to launch the full overlay.</span>
+            <button type="button" class="expand-link" data-lightbox="assets/macos-compact.png" data-caption="Compact Mode (macOS): 640px quick-ask bar on any new page">Full size</button>
+          </figcaption>
+        </figure>
+
+        <ul class="shortcut-strip" aria-label="Keyboard shortcuts">
+          <li><kbd>⌥Space</kbd> <span>Show / hide</span></li>
+          <li><kbd>⌘\</kbd> <span>Agents rail</span></li>
+          <li><kbd>⌘W</kbd> <span>Run in background</span></li>
+          <li><strong>Dock</strong> <span>Snap right edge</span></li>
+        </ul>
+      </div>
+    </section>
+
+    <section class="section" id="chrome-panel">
+      <div class="wrap">
+        <div class="section-head">
+          <h2>Review PRs and track specs in Chrome.</h2>
+          <p>
+            Unresolved threads, isolated git worktrees, push approval gates, and editable
+            <code>memory.md</code> per page.
+          </p>
+        </div>
+      </div>
+
+      <div class="wrap wrap-wide">
+        <div class="panel-grid">
+          <figure class="stage stage-panel">
+            <div class="stage-frame stage-frame-panel" role="button" tabindex="0" data-lightbox="assets/pr-author-loop.png" data-caption="PR author loop: review threads, isolated worktrees, and push/reply approval" aria-label="Expand PR author loop screenshot">
+              <img
+                src="assets/pr-author-loop.png"
+                alt="Chrome side panel showing unresolved PR review threads and a push approval gate"
+                width="606"
+                height="924"
+              >
+            </div>
+            <figcaption class="stage-bar">
+              <span><strong>PR author loop.</strong> Isolated worktrees and approval gates for pushes and replies.</span>
+              <button type="button" class="expand-link" data-lightbox="assets/pr-author-loop.png" data-caption="PR author loop: review threads, isolated worktrees, and push/reply approval">Full size</button>
+            </figcaption>
+          </figure>
+
+          <figure class="stage stage-panel">
+            <div class="stage-frame stage-frame-panel" role="button" tabindex="0" data-lightbox="assets/workstream-context.png" data-caption="Workstreams and page deltas: pinned repos, linked tabs, and changes since your last visit" aria-label="Expand workstream context screenshot">
+              <img
+                src="assets/workstream-context.png"
+                alt="Chrome side panel showing linked workstream, pinned repo, and page delta output"
+                width="606"
+                height="924"
+              >
+            </div>
+            <figcaption class="stage-bar">
+              <span><strong>Workstreams &amp; deltas.</strong> Linked tabs, pinned repos, and changes since your last visit.</span>
+              <button type="button" class="expand-link" data-lightbox="assets/workstream-context.png" data-caption="Workstreams and page deltas: pinned repos, linked tabs, and changes since your last visit">Full size</button>
+            </figcaption>
+          </figure>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section-compact">
+      <div class="wrap">
+        <dl class="facts-grid">
+          <div>
+            <dt>Harnesses</dt>
+            <dd><code>omp</code> (default), <code>pi</code>, <code>opencode</code>. Your own logins, keys, and skills; no Clip account.</dd>
+          </div>
+          <div>
+            <dt>Built-in binding</dt>
+            <dd>GitHub, Notion, Jira, Confluence, Slack, Figma, and any URL.</dd>
+          </div>
+          <div>
+            <dt>Local state</dt>
+            <dd>Stored in <code>~/.clip</code>. Opt-in per site; revoke any URL with <code>clip revoke</code>.</dd>
+          </div>
+        </dl>
+      </div>
+    </section>
+
+    <section class="section" id="install">
+      <div class="wrap">
+        <div class="section-head">
+          <h2>Install</h2>
+        </div>
+
+        <div class="install-grid">
+          <div class="install-col">
+            <h3>Mac app</h3>
+            <p>
+              Download <code>Clip-arm64.dmg</code> from
+              <a href="https://github.com/sjha2048/clip/releases/latest" rel="noopener">GitHub Releases</a>,
+              drag <strong>Clip</strong> to Applications, and press <kbd>⌥Space</kbd>.
+            </p>
+            <p class="note">Apple Silicon · macOS 14+ · Bun not required.</p>
+          </div>
+
+          <div class="install-col">
+            <h3>Chrome side panel</h3>
+            <div class="code-block">
+              <div class="code-bar">
+                <span>Daemon</span>
+                <button type="button" class="copy-btn" data-copy-target="install-daemon">Copy</button>
+              </div>
+              <pre><code id="install-daemon">bun add -g @sjha2048/clip-daemon
+clip install-host</code></pre>
+            </div>
+            <p class="note">
+              Then load the unpacked extension zip from
+              <a href="https://github.com/sjha2048/clip/releases/latest" rel="noopener">GitHub Releases</a>
+              in <code>chrome://extensions</code>.
+            </p>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap wrap-wide footer-inner">
+      <span>useclip · MIT License</span>
+      <nav aria-label="Footer">
+        <a href="https://github.com/sjha2048/clip" rel="noopener">GitHub</a>
+        <a href="https://github.com/sjha2048/clip/releases" rel="noopener">Releases</a>
+        <a href="https://github.com/sjha2048/clip#readme" rel="noopener">Docs</a>
+      </nav>
+    </div>
+  </footer>
+
+  <dialog class="lightbox" id="lightbox" aria-label="Screenshot viewer">
+    <div class="lightbox-head">
+      <span id="lightbox-caption"></span>
+      <button type="button" class="copy-btn" id="lightbox-close">Close</button>
+    </div>
+    <div class="lightbox-body">
+      <img id="lightbox-img" src="" alt="">
+    </div>
+  </dialog>
+
+  <script>
+    for (const btn of document.querySelectorAll('.copy-btn[data-copy-target]')) {
+      btn.addEventListener('click', async () => {
+        const target = document.getElementById(btn.dataset.copyTarget);
+        if (!target) return;
+        try {
+          await navigator.clipboard.writeText(target.textContent.trim());
+          const prev = btn.textContent;
+          btn.textContent = 'Copied';
+          setTimeout(() => { btn.textContent = prev; }, 1600);
+        } catch {
+          btn.textContent = 'Failed';
+          setTimeout(() => { btn.textContent = 'Copy'; }, 1600);
+        }
+      });
+    }
+
+    const dialog = document.getElementById('lightbox');
+    const lbImg = document.getElementById('lightbox-img');
+    const lbCap = document.getElementById('lightbox-caption');
+    const lbClose = document.getElementById('lightbox-close');
+
+    const openLightbox = (trigger) => {
+      lbImg.src = trigger.dataset.lightbox;
+      lbImg.alt = trigger.dataset.caption || '';
+      lbCap.textContent = trigger.dataset.caption || '';
+      dialog.showModal();
+    };
+
+    for (const trigger of document.querySelectorAll('[data-lightbox]')) {
+      trigger.addEventListener('click', () => openLightbox(trigger));
+      if (trigger.tagName !== 'BUTTON') {
+        trigger.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            openLightbox(trigger);
+          }
+        });
+      }
+    }
+
+    lbClose.addEventListener('click', () => dialog.close());
+    dialog.addEventListener('click', (e) => {
+      if (e.target === dialog) dialog.close();
+    });
+  </script>
+</body>
+</html>
