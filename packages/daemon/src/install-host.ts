@@ -2,7 +2,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { ALLOWED_EXTENSION_IDS, NATIVE_HOST_NAME } from "@clip/shared";
-import { binDir, cliLauncherPath, ensureDir, getStateDir, hostLauncherPath } from "./paths.ts";
+import {
+  binDir,
+  cliLauncherPath,
+  ensureDir,
+  getStateDir,
+  hostLauncherPath,
+  IS_COMPILED,
+} from "./paths.ts";
 
 const MACOS_BROWSER_DIRS = [
   "Google/Chrome",
@@ -102,13 +109,20 @@ export interface InstallHostResult {
   manifestPaths: string[];
 }
 
+export interface UninstallHostResult {
+  removedManifestPaths: string[];
+  removedLauncher: boolean;
+}
+
 export function ensureCliLauncher(stateDir: string = getStateDir()): string {
   ensureDir(stateDir);
   ensureDir(binDir(stateDir));
   const launcher = cliLauncherPath(stateDir);
   const absBun = path.resolve(process.execPath);
-  const absCli = resolveSiblingEntry("cli");
-  const script = `#!/bin/sh\nexec "${escapeDoubleQuoted(absBun)}" run "${escapeDoubleQuoted(absCli)}" "$@"\n`;
+  const command = IS_COMPILED
+    ? `"${escapeDoubleQuoted(absBun)}" cli`
+    : `"${escapeDoubleQuoted(absBun)}" run "${escapeDoubleQuoted(resolveSiblingEntry("cli"))}"`;
+  const script = `#!/bin/sh\nexec ${command} "$@"\n`;
   let existing = "";
   try {
     existing = fs.readFileSync(launcher, "utf8");
@@ -122,18 +136,29 @@ export function ensureCliLauncher(stateDir: string = getStateDir()): string {
   return launcher;
 }
 
+function writeHostLauncher(stateDir: string): string {
+  const launcher = hostLauncherPath(stateDir);
+  const executable = `"${escapeDoubleQuoted(path.resolve(process.execPath))}"`;
+  const command = IS_COMPILED
+    ? `${executable} host`
+    : `${executable} run "${escapeDoubleQuoted(resolveSiblingEntry("host"))}"`;
+  fs.writeFileSync(launcher, `#!/bin/sh\nexec ${command}\n`, { mode: 0o755 });
+  fs.chmodSync(launcher, 0o755);
+  return launcher;
+}
+
+/** Point an existing companion registration at this copy of the app after it was moved or updated. */
+export function refreshHostLauncher(stateDir: string): void {
+  if (IS_COMPILED && fs.existsSync(hostLauncherPath(stateDir))) writeHostLauncher(stateDir);
+}
+
 export function installHost(opts: InstallHostOptions = {}): InstallHostResult {
   const stateDir = getStateDir(opts.stateDir);
   ensureDir(stateDir);
   ensureDir(binDir(stateDir));
 
   const cliPath = ensureCliLauncher(stateDir);
-  const launcher = hostLauncherPath(stateDir);
-  const absBun = path.resolve(process.execPath);
-  const absHost = resolveSiblingEntry("host");
-  const script = `#!/bin/sh\nexec "${escapeDoubleQuoted(absBun)}" run "${escapeDoubleQuoted(absHost)}"\n`;
-  fs.writeFileSync(launcher, script, { mode: 0o755 });
-  fs.chmodSync(launcher, 0o755);
+  const launcher = writeHostLauncher(stateDir);
 
   const allowedIds = Array.from(
     new Set([...ALLOWED_EXTENSION_IDS, ...(opts.extensionIds ?? [])].filter(Boolean)),
@@ -160,6 +185,36 @@ export function installHost(opts: InstallHostOptions = {}): InstallHostResult {
   }
 
   return { launcherPath: launcher, cliPath, manifestPaths };
+}
+
+export function uninstallHost(opts: { stateDir?: string; dirs?: string[] } = {}): UninstallHostResult {
+  const stateDir = getStateDir(opts.stateDir);
+  const launcher = hostLauncherPath(stateDir);
+  let removedLauncher = false;
+  try {
+    if (fs.existsSync(launcher)) {
+      fs.unlinkSync(launcher);
+      removedLauncher = true;
+    }
+  } catch {
+    // Ignore launcher removal error.
+  }
+
+  const browserDirs =
+    opts.dirs && opts.dirs.length > 0 ? opts.dirs.map((d) => path.resolve(d)) : resolveDefaultBrowserDirs();
+  const removedManifestPaths: string[] = [];
+  for (const browserDir of browserDirs) {
+    const manifestPath = path.join(browserDir, "NativeMessagingHosts", `${NATIVE_HOST_NAME}.json`);
+    try {
+      if (fs.existsSync(manifestPath)) {
+        fs.unlinkSync(manifestPath);
+        removedManifestPaths.push(manifestPath);
+      }
+    } catch {
+      // Ignore missing/unremovable manifest.
+    }
+  }
+  return { removedManifestPaths, removedLauncher };
 }
 
 if (import.meta.main) {

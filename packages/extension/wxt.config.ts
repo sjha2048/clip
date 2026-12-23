@@ -9,8 +9,8 @@ export default defineConfig({
     name: APP_DISPLAY_NAME,
     description: "Artifact-bound coding agent harness in Chrome's side panel.",
     ...(isCwsBuild ? {} : { key: EXTENSION_PUBLIC_KEY }),
-    permissions: ["sidePanel", "nativeMessaging", "tabs", "scripting", "contextMenus", "storage"],
-    host_permissions: ["http://*/*", "https://*/*"],
+    permissions: ["sidePanel", "nativeMessaging", "tabs", "scripting", "contextMenus", "storage", "activeTab"],
+    optional_host_permissions: ["http://*/*", "https://*/*"],
     action: {
       default_title: "Open clip",
     },

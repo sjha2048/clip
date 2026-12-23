@@ -7,7 +7,28 @@
  * prefixed with a 4-byte little-endian uint32 byte length.
  */
 
-import type { Artifact, ArtifactKind, PageContext } from "./artifact.ts";
+import type { Artifact, ArtifactFocus, ArtifactKind, IdentityScope, PageContext } from "./artifact.ts";
+import type {
+  ClipNotification,
+  DurableTask,
+  InvocationResult,
+  MenuStatus,
+  RecallResultItem,
+  SourceSnapshot,
+  TaskRun,
+} from "./tasks.ts";
+
+/** What the browser companion read from one tab. */
+export type PageCapture = Pick<
+  SourceSnapshot,
+  "title" | "selection" | "text" | "focus" | "structured" | "coverage" | "accessState" | "revision" | "sourceLinks"
+> & { url: string };
+
+export type MemoryEntryInput =
+  | { kind: "decision"; text: string; rationale?: string; evidenceUrl?: string; evidenceExcerpt?: string }
+  | { kind: "failed-attempt"; text: string; reason: string; retryCondition?: string }
+  | { kind: "question"; text: string }
+  | { kind: "note"; section: "notes" | "dismissed"; text: string };
 
 export interface HarnessDescriptor {
   id: string;
@@ -64,7 +85,14 @@ export interface WorktreeInfo {
   dirty: boolean;
 }
 
-export type OutboundActionKind = "pr-reply" | "pr-comment" | "git-push" | "pr-resolve-thread";
+export type OutboundActionKind =
+  | "pr-reply"
+  | "pr-comment"
+  | "git-push"
+  | "pr-resolve-thread"
+  | "slack-reply"
+  | "jira-transition"
+  | "doc-edit";
 
 export interface OutboundActionPayload {
   host?: string;
@@ -85,6 +113,9 @@ export interface OutboundActionPayload {
 export interface PendingApproval {
   id: string;
   key: string;
+  /** Task and run that drafted the action, when it came from a background run. */
+  taskId?: string;
+  runId?: string;
   kind: OutboundActionKind;
   summary: string;
   payload: OutboundActionPayload;
@@ -248,8 +279,172 @@ export type ClientMessage =
       key: string;
     }
   | {
+      type: "invoke";
+      invocationId: string;
+      url?: string;
+      title?: string;
+      selection?: string;
+      text?: string;
+      focus?: ArtifactFocus;
+      scope?: IdentityScope;
+      structured?: Record<string, unknown>;
+      coverage?: SourceSnapshot["coverage"];
+      accessState?: SourceSnapshot["accessState"];
+      revision?: string;
+      sourceLinks?: SourceSnapshot["sourceLinks"];
+      /** Optional existing taskId to inspect directly (e.g. from notification or menu bar). */
+      taskId?: string;
+    }
+  | {
+      type: "refresh_source";
+      taskId: string;
+      /** Echoed in the `invoked` reply. */
+      invocationId: string;
+      snapshot: Partial<SourceSnapshot>;
+    }
+  | {
+      type: "acknowledge_changes";
+      taskId: string;
+    }
+  | {
+      /** Sent once by the browser companion so the daemon can ask it for captures. */
+      type: "companion_hello";
+      /** Random ID stored per browser profile. */
+      profile: string;
+    }
+  | {
+      type: "capture_result";
+      requestId: string;
+      /** Absent when this profile's active tab is not the requested page. */
+      capture?: PageCapture;
+    }
+  | {
+      type: "preview_brief";
+      taskId: string;
+    }
+  | {
+      type: "decide_decision";
+      taskId: string;
+      decisionId: string;
+      decision: "accept" | "reject" | "amend";
+      /** Replacement text, required for "amend". */
+      text?: string;
+    }
+  | {
+      /** Sent by the `clip` CLI from inside an authorized run. */
+      type: "record_memory";
+      taskId: string;
+      runId?: string;
+      entry: MemoryEntryInput;
+    }
+  | {
+      type: "revoke_source";
+      sourceKey: string;
+    }
+  | {
+      type: "restore_source";
+      sourceKey: string;
+    }
+  | {
+      type: "submit_prompt";
+      submissionId: string;
+      taskId: string;
+      prompt: string;
+      /** Optional override to continue an existing task or spawn a focus-scoped task. */
+      continueTaskId?: string;
+      harness?: string;
+      mode?: "rpc" | "pty";
+      /** Optional snapshot captured at invocation time so stale tab switches cannot leak. */
+      snapshot?: SourceSnapshot;
+    }
+  | {
+      type: "answer_request";
+      taskId: string;
+      runId: string;
+      requestId: string;
+      answer: string;
+    }
+  | {
+      type: "cancel_run";
+      taskId: string;
+      runId: string;
+    }
+  | {
+      type: "menu_status";
+    }
+  | {
+      type: "get_task";
+      taskId: string;
+    }
+  | {
+      type: "notification_open";
+      notificationId: string;
+    }
+  | {
+      type: "notification_dismiss";
+      notificationId: string;
+    }
+  | {
+      type: "recall_query";
+      query: string;
+      taskId?: string;
+      limit?: number;
+      /** Restrict results to the task and its explicitly linked sources (used by agents). */
+      linkedOnly?: boolean;
+    }
+  | {
+      type: "pty_attach";
+      taskId: string;
+      cols: number;
+      rows: number;
+      prompt?: string;
+      harness?: string;
+      cwd?: string;
+      url?: string;
+      title?: string;
+      clipboardText?: string;
+    }
+  | {
+      type: "pty_detach";
+      taskId: string;
+    }
+  | {
+      type: "pty_input";
+      taskId: string;
+      data: string;
+      encoding?: "utf8" | "base64";
+    }
+  | {
+      type: "pty_resize";
+      taskId: string;
+      cols: number;
+      rows: number;
+    }
+  | {
+      type: "pty_kill";
+      taskId: string;
+    }
+  | {
+      type: "pty_list";
+    }
+  | {
       type: "ping";
     };
+
+export type PtySessionState = "running" | "idle" | "exited";
+
+export interface PtySessionInfo {
+  taskId: string;
+  title: string;
+  url?: string;
+  harness: string;
+  cwd: string;
+  repoRoot?: string;
+  state: PtySessionState;
+  exitCode: number | null;
+  createdAt: number;
+  lastActivityAt: number;
+}
 
 export type ServerMessage =
   | {
@@ -303,6 +498,75 @@ export type ServerMessage =
       type: "error";
       message: string;
       key?: string;
+      /** Identify the request that failed, so a client never blames another one. */
+      invocationId?: string;
+      submissionId?: string;
+      taskId?: string;
+    }
+  | {
+      type: "capture_request";
+      requestId: string;
+      url: string;
+    }
+  | {
+      type: "brief_preview";
+      taskId: string;
+      brief: string;
+    }
+  | {
+      type: "invoked";
+      result: InvocationResult;
+    }
+  | {
+      type: "run_accepted";
+      submissionId: string;
+      taskId: string;
+      run: TaskRun;
+    }
+  | {
+      type: "run_updated";
+      taskId: string;
+      run: TaskRun;
+    }
+  | {
+      type: "menu_status";
+      status: MenuStatus;
+    }
+  | {
+      type: "task_detail";
+      task: DurableTask;
+      runs: TaskRun[];
+    }
+  | {
+      type: "notification";
+      notification: ClipNotification;
+    }
+  | {
+      type: "recall_results";
+      query: string;
+      results: RecallResultItem[];
+    }
+  | {
+      type: "pty_output";
+      taskId: string;
+      data: string;
+      replay?: boolean;
+    }
+  | {
+      type: "pty_status";
+      taskId: string;
+      state: PtySessionState;
+      exitCode?: number | null;
+      harness?: string;
+      cwd?: string;
+      repoRoot?: string;
+      title?: string;
+      url?: string;
+      lastActivityAt?: number;
+    }
+  | {
+      type: "pty_sessions";
+      sessions: PtySessionInfo[];
     }
   | {
       type: "pong";
@@ -411,6 +675,104 @@ export function isClientMessage(value: unknown): value is ClientMessage {
         v.id.length > 0 &&
         (v.decision === "approve" || v.decision === "reject")
       );
+    case "invoke":
+      return typeof v.invocationId === "string" && v.invocationId.length > 0;
+    case "refresh_source":
+      return (
+        typeof v.taskId === "string" &&
+        v.taskId.length > 0 &&
+        typeof v.invocationId === "string" &&
+        typeof v.snapshot === "object" &&
+        v.snapshot !== null
+      );
+    case "acknowledge_changes":
+    case "get_task":
+      return typeof v.taskId === "string" && v.taskId.length > 0;
+    case "submit_prompt":
+      return (
+        typeof v.submissionId === "string" &&
+        v.submissionId.length > 0 &&
+        typeof v.taskId === "string" &&
+        v.taskId.length > 0 &&
+        typeof v.prompt === "string"
+      );
+    case "answer_request":
+      return (
+        typeof v.taskId === "string" &&
+        typeof v.runId === "string" &&
+        typeof v.requestId === "string" &&
+        typeof v.answer === "string"
+      );
+    case "cancel_run":
+      return typeof v.taskId === "string" && typeof v.runId === "string";
+    case "companion_hello":
+      return typeof v.profile === "string" && v.profile.length > 0;
+    case "capture_result":
+      return (
+        typeof v.requestId === "string" &&
+        (v.capture === undefined ||
+          (typeof v.capture === "object" &&
+            v.capture !== null &&
+            typeof (v.capture as Record<string, unknown>).url === "string"))
+      );
+    case "preview_brief":
+      return typeof v.taskId === "string" && v.taskId.length > 0;
+    case "decide_decision":
+      return (
+        typeof v.taskId === "string" &&
+        typeof v.decisionId === "string" &&
+        (v.decision === "accept" ||
+          v.decision === "reject" ||
+          (v.decision === "amend" && typeof v.text === "string" && v.text.trim().length > 0))
+      );
+    case "record_memory": {
+      const entry = v.entry as Record<string, unknown> | null | undefined;
+      return (
+        typeof v.taskId === "string" &&
+        typeof entry === "object" &&
+        entry !== null &&
+        typeof entry.text === "string" &&
+        entry.text.trim().length > 0 &&
+        (entry.kind === "decision" ||
+          entry.kind === "question" ||
+          (entry.kind === "note" && (entry.section === "notes" || entry.section === "dismissed")) ||
+          (entry.kind === "failed-attempt" && typeof entry.reason === "string"))
+      );
+    }
+    case "revoke_source":
+    case "restore_source":
+      return typeof v.sourceKey === "string" && v.sourceKey.length > 0;
+    case "notification_open":
+    case "notification_dismiss":
+      return typeof v.notificationId === "string" && v.notificationId.length > 0;
+    case "recall_query":
+      return typeof v.query === "string";
+    case "pty_attach":
+      return (
+        typeof v.taskId === "string" &&
+        v.taskId.length > 0 &&
+        typeof v.cols === "number" &&
+        typeof v.rows === "number"
+      );
+    case "pty_detach":
+    case "pty_kill":
+      return typeof v.taskId === "string" && v.taskId.length > 0;
+    case "pty_input":
+      return (
+        typeof v.taskId === "string" &&
+        v.taskId.length > 0 &&
+        typeof v.data === "string" &&
+        (v.encoding === undefined || v.encoding === "utf8" || v.encoding === "base64")
+      );
+    case "pty_resize":
+      return (
+        typeof v.taskId === "string" &&
+        v.taskId.length > 0 &&
+        typeof v.cols === "number" &&
+        typeof v.rows === "number"
+      );
+    case "menu_status":
+    case "pty_list":
     case "list":
     case "harnesses":
     case "repos":
@@ -440,10 +802,37 @@ export function isServerMessage(value: unknown): value is ServerMessage {
       return Array.isArray(v.repos);
     case "workstreams":
       return Array.isArray(v.workstreams);
+    case "invoked":
+      return typeof v.result === "object" && v.result !== null;
+    case "run_accepted":
+      return typeof v.submissionId === "string" && typeof v.taskId === "string" && typeof v.run === "object" && v.run !== null;
+    case "run_updated":
+      return typeof v.taskId === "string" && typeof v.run === "object" && v.run !== null;
+    case "menu_status":
+      return typeof v.status === "object" && v.status !== null;
+    case "task_detail":
+      return typeof v.task === "object" && v.task !== null && Array.isArray(v.runs);
+    case "notification":
+      return typeof v.notification === "object" && v.notification !== null;
+    case "recall_results":
+      return typeof v.query === "string" && Array.isArray(v.results);
+    case "capture_request":
+      return typeof v.requestId === "string" && typeof v.url === "string";
+    case "brief_preview":
+      return typeof v.taskId === "string" && typeof v.brief === "string";
     case "pr_threads":
       return typeof v.key === "string" && Array.isArray(v.threads);
     case "approvals":
       return typeof v.key === "string" && Array.isArray(v.approvals);
+    case "pty_output":
+      return typeof v.taskId === "string" && typeof v.data === "string";
+    case "pty_status":
+      return (
+        typeof v.taskId === "string" &&
+        (v.state === "running" || v.state === "idle" || v.state === "exited")
+      );
+    case "pty_sessions":
+      return Array.isArray(v.sessions);
     case "error":
       return typeof v.message === "string";
     case "pong":

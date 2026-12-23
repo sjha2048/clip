@@ -17,6 +17,22 @@ export interface RepoRef {
   repo: string;
 }
 
+export interface IdentityScope {
+  /** Browser profile name or ID (e.g. "Default", "Profile 1"). */
+  profile?: string;
+  /** Tenant / workspace / host identifier (e.g. "acme.atlassian.net", "T0123"). */
+  tenant?: string;
+  /** Account identifier (email or user handle) when known. */
+  account?: string;
+}
+
+export interface ArtifactFocus {
+  kind: "block" | "heading" | "node" | "thread" | "lines" | "selection" | "modal";
+  id?: string;
+  label?: string;
+  excerpt?: string;
+}
+
 export interface Artifact {
   /** Canonical stable artifact key (e.g. "gh:acme/web-app#42"). */
   key: string;
@@ -31,8 +47,16 @@ export interface Artifact {
   number?: number;
   /** CI run ID when applicable. */
   runId?: string;
-  /** External ID (Jira issue key or Notion 32-hex page ID). */
+  /** External ID (Jira issue key, Notion 32-hex page ID, Confluence content ID, etc.). */
   externalId?: string;
+  /** Account, tenant, and browser profile scoping for isolation. */
+  scope?: IdentityScope;
+  /** Stable tenant/profile-scoped key when disambiguation is required. */
+  scopedKey?: string;
+  /** Focus sub-location within the artifact (Notion block, Figma node, Confluence heading, etc.). */
+  focus?: ArtifactFocus;
+  /** Known aliases (e.g. Jira issue key aliases or legacy unscoped key). */
+  aliases?: string[];
 }
 
 export interface PageContext {
@@ -154,23 +178,115 @@ function extractConfluencePageId(url: URL): string | null {
   return match ? match[1]! : null;
 }
 
-function extractSlackArtifact(url: URL): { channel: string; ts?: string } | null {
+function normalizeSlackTs(raw?: string | null): string | undefined {
+  if (!raw) return undefined;
+  const cleaned = raw.trim().replace(/^p/i, "").replace(/\./g, "");
+  return /^\d{10,20}$/.test(cleaned) ? cleaned : undefined;
+}
+
+function extractSlackArtifact(url: URL): { workspace?: string; channel: string; ts?: string; replyTs?: string } | null {
   const host = url.hostname.toLowerCase();
   if (!host.endsWith(".slack.com") && host !== "app.slack.com") return null;
 
-  // https://<ws>.slack.com/archives/<CH>/p<TS> or /archives/<CH>
+  const threadParam = normalizeSlackTs(url.searchParams.get("thread_ts"));
+
+  // https://<ws>.slack.com/archives/<CH>/p<TS>?thread_ts=<ROOT_TS>
   const archive = url.pathname.match(/^\/archives\/([A-Z0-9]+)(?:\/p(\d+))?/i);
   if (archive) {
-    return { channel: archive[1]!, ts: archive[2] };
+    const workspace = host !== "app.slack.com" ? host.replace(/\.slack\.com$/, "") : undefined;
+    const msgTs = normalizeSlackTs(archive[2]);
+    // Reply permalinks carry ?thread_ts=<root>; always resolve to the root thread ID.
+    const rootTs = threadParam ?? msgTs;
+    return {
+      workspace,
+      channel: archive[1]!,
+      ts: rootTs,
+      replyTs: threadParam && msgTs && threadParam !== msgTs ? msgTs : undefined,
+    };
   }
 
   // https://app.slack.com/client/<TEAM>/<CH>/thread/<CH>-<TS>
-  const client = url.pathname.match(/^\/client\/[A-Z0-9]+\/([A-Z0-9]+)(?:\/thread\/[^/]+-([0-9.]+))?/i);
+  const client = url.pathname.match(/^\/client\/([A-Z0-9]+)\/([A-Z0-9]+)(?:\/thread\/[^/]+-([0-9.]+))?/i);
   if (client) {
-    return { channel: client[1]!, ts: client[2]?.replace(/\./g, "") };
+    const rootTs = threadParam ?? normalizeSlackTs(client[3]);
+    return {
+      workspace: client[1]!,
+      channel: client[2]!,
+      ts: rootTs,
+    };
   }
 
   return null;
+}
+
+const TRACKING_PARAM_PREFIXES = ["utm_", "mc_", "hsa_", "oly_", "_hs", "ga_", "pk_", "mtm_"];
+const TRACKING_PARAM_EXACT = new Set([
+  "fbclid",
+  "gclid",
+  "dclid",
+  "msclkid",
+  "twclid",
+  "igshid",
+  "ref",
+  "ref_src",
+  "ref_url",
+  "source",
+  "si",
+  "s",
+  "spm",
+  "yclid",
+  "vero_id",
+  "_ga",
+  "_gl",
+]);
+const SECRET_PARAM_EXACT = new Set([
+  "token",
+  "access_token",
+  "id_token",
+  "refresh_token",
+  "api_key",
+  "apikey",
+  "key",
+  "sig",
+  "signature",
+  "code",
+  "auth",
+  "authorization",
+  "password",
+  "passwd",
+  "secret",
+  "session",
+  "session_id",
+  "jwt",
+  "x-amz-signature",
+  "x-amz-security-token",
+  "x-amz-credential",
+]);
+
+export function canonicalizeGenericUrl(url: URL): { canonicalUrl: string; keyPart: string } {
+  const cleanPath = url.pathname.replace(/\/+$/, "");
+  const kept: Array<[string, string]> = [];
+  for (const [rawKey, val] of url.searchParams.entries()) {
+    const lower = rawKey.toLowerCase();
+    if (SECRET_PARAM_EXACT.has(lower)) continue;
+    if (TRACKING_PARAM_EXACT.has(lower)) continue;
+    if (TRACKING_PARAM_PREFIXES.some((p) => lower.startsWith(p))) continue;
+    if (val.length > 128) continue;
+    kept.push([rawKey, val]);
+  }
+  kept.sort((a, b) => (a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0])));
+  const qs = kept.length > 0 ? `?${new URLSearchParams(kept).toString()}` : "";
+  // `url.host` keeps a non-default port, which is a different origin.
+  const canonicalUrl = `${url.protocol}//${url.host}${cleanPath || "/"}${qs}`;
+  const keyPart = `${url.host}${cleanPath}${qs}`;
+  return { canonicalUrl, keyPart };
+}
+
+/** The key earlier versions gave a generic page: no query and no port. */
+export function legacyPageKey(rawUrl: string): string {
+  const url = new URL(rawUrl);
+  const raw = `${url.hostname.toLowerCase()}${url.pathname.replace(/\/+$/, "")}`;
+  return raw.length <= 64 ? `page:${raw}` : `page:${raw.slice(0, 52)}-${shortHash(raw)}`;
 }
 
 function extractFigmaArtifact(url: URL): { fileKey: string; nodeId?: string } | null {
@@ -375,19 +491,135 @@ export function parseArtifact(rawUrl?: string | null, title?: string): Artifact 
     };
   }
 
-  // 4. Generic web page
-  const cleanPath = url.pathname.replace(/\/+$/, "");
-  const rawKey = `${host}${cleanPath}`;
+  // 7. Generic web page (preserve meaningful route params, strip tracking & secrets)
+  const { canonicalUrl, keyPart } = canonicalizeGenericUrl(url);
   const key =
-    rawKey.length <= 64
-      ? `page:${rawKey}`
-      : `page:${rawKey.slice(0, 52)}-${shortHash(rawKey)}`;
+    keyPart.length <= 64
+      ? `page:${keyPart}`
+      : `page:${keyPart.slice(0, 52)}-${shortHash(keyPart)}`;
   const cleanLabel = host.replace(/^www\./, "");
 
   return {
     key,
     kind: "page",
     label: cleanLabel,
-    url: url.href,
+    url: canonicalUrl,
+  };
+}
+
+export interface ScopedArtifactOptions {
+  scope?: IdentityScope;
+  focus?: ArtifactFocus;
+  /** Optional stable ID from an authorized integration (e.g. Jira numeric issue ID). */
+  stableId?: string;
+}
+
+function extractDefaultTenant(artifact: Artifact, url?: URL): string | undefined {
+  if (!url) return undefined;
+  const host = url.hostname.toLowerCase();
+  switch (artifact.kind) {
+    case "jira":
+    case "confluence":
+      return host;
+    case "slack": {
+      const s = extractSlackArtifact(url);
+      return s?.workspace ?? host;
+    }
+    case "notion": {
+      const segs = url.pathname.split("/").filter(Boolean);
+      if (host.endsWith(".notion.site")) return host;
+      if (segs.length >= 2 && segs[0] !== "p") return segs[0]!.toLowerCase();
+      if (segs[0] === "p" && segs[1]) return segs[1]!.toLowerCase();
+      return host;
+    }
+    case "github-pr":
+    case "github-issue":
+    case "github-run":
+    case "github-repo":
+      return artifact.repo?.host ?? host;
+    case "figma":
+      return "figma.com";
+    case "page":
+      return host;
+    default:
+      return undefined;
+  }
+}
+
+function extractDefaultFocus(artifact: Artifact, url?: URL): ArtifactFocus | undefined {
+  if (!url) return undefined;
+  if (artifact.kind === "notion" && url.hash.length > 1) {
+    const blockId = url.hash.slice(1).replace(/-/g, "").toLowerCase();
+    if (/^[0-9a-f]{32}$/.test(blockId)) {
+      return { kind: "block", id: blockId };
+    }
+  }
+  if (artifact.kind === "confluence" && url.hash.length > 1) {
+    return { kind: "heading", id: decodeURIComponent(url.hash.slice(1)) };
+  }
+  if (artifact.kind === "figma") {
+    const rawNode = url.searchParams.get("node-id")?.trim();
+    if (rawNode) return { kind: "node", id: rawNode.replace(/:/g, "-") };
+  }
+  if (artifact.kind === "jira" && url.searchParams.get("selectedIssue")) {
+    return { kind: "modal", id: url.searchParams.get("selectedIssue")! };
+  }
+  if (artifact.kind === "github-pr" && /^#(?:discussion_r|diff-|issuecomment-)/.test(url.hash)) {
+    return { kind: "lines", id: url.hash.slice(1) };
+  }
+  return undefined;
+}
+
+/**
+ * Parse an artifact with full account, tenant, browser profile, and focus scoping.
+ * Keeps `artifact.key` compatible with legacy keys while computing a globally
+ * isolated `scopedKey` so identical Jira keys on different tenants or profiles
+ * never collide.
+ */
+export function parseScopedArtifact(
+  rawUrl?: string | null,
+  title?: string,
+  opts: ScopedArtifactOptions = {},
+): Artifact {
+  const base = parseArtifact(rawUrl, title);
+  let url: URL | undefined;
+  if (rawUrl) {
+    try {
+      url = new URL(rawUrl);
+    } catch {
+      url = undefined;
+    }
+  }
+
+  const tenant = opts.scope?.tenant ?? extractDefaultTenant(base, url);
+  const profile = opts.scope?.profile?.trim() || undefined;
+  const account = opts.scope?.account?.trim().toLowerCase() || undefined;
+  const scope: IdentityScope | undefined =
+    tenant || profile || account ? { tenant, profile, account } : undefined;
+  const focus = opts.focus ?? extractDefaultFocus(base, url);
+
+  const scopePrefixParts: string[] = [];
+  if (profile && profile !== "Default") scopePrefixParts.push(`p=${profile}`);
+  if (account) scopePrefixParts.push(`a=${account}`);
+  // Jira keys and Confluence IDs repeat across sites. Notion page IDs and Slack channel IDs do
+  // not, and their URLs name the workspace inconsistently, so a tenant there would split one item.
+  if (url && (base.kind === "jira" || base.kind === "confluence")) {
+    scopePrefixParts.push(`t=${url.hostname.toLowerCase()}`);
+  }
+
+  const baseId = opts.stableId ? `${base.kind}:${opts.stableId}` : base.key;
+  const scopedKey =
+    scopePrefixParts.length > 0 ? `${scopePrefixParts.join(";")}|${baseId}` : baseId;
+
+  const aliases = new Set<string>([base.key]);
+  if (base.externalId) aliases.add(base.externalId);
+  if (opts.stableId) aliases.add(opts.stableId);
+
+  return {
+    ...base,
+    scope,
+    scopedKey,
+    focus,
+    aliases: Array.from(aliases),
   };
 }

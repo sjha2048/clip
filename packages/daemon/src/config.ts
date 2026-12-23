@@ -1,8 +1,10 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { DEFAULT_HARNESS, HARNESS_PRESETS } from "@clip/shared";
-import { configPath } from "./paths.ts";
+import { DEFAULT_HARNESS, DEFAULT_REPO_ROOTS, HARNESS_PRESETS } from "@clip/shared";
+import { configPath, ensureDir } from "./paths.ts";
+
+export { DEFAULT_REPO_ROOTS };
 
 export interface RepoMatchConfig {
   repoRoots?: string[];
@@ -23,7 +25,7 @@ export interface HarnessCatalog {
   harnesses: HarnessConfig[];
 }
 
-interface CustomHarnessEntry {
+export interface CustomHarnessEntry {
   id?: string;
   name?: string;
   label?: string;
@@ -31,12 +33,28 @@ interface CustomHarnessEntry {
   args?: string[];
 }
 
+export interface ClipUserConfig {
+  harness: string;
+  harnessCommand?: string;
+  harnessArgs?: string[];
+  repoRoots: string[];
+}
+
 interface ClipConfigFile {
   defaultHarness?: string;
-  harness?: CustomHarnessEntry;
+  harness?: string | CustomHarnessEntry;
+  harnessCommand?: string;
+  harnessArgs?: string[];
   harnesses?: CustomHarnessEntry[];
   repoRoots?: string[];
   repoOverrides?: Record<string, string>;
+  /** "terminal" runs background tasks in a terminal that `clip attach` can join. */
+  runMode?: "background" | "terminal";
+  [key: string]: unknown;
+}
+
+export function loadRunMode(stateDir: string): "rpc" | "pty" {
+  return readConfigFile(stateDir)?.runMode === "terminal" ? "pty" : "rpc";
 }
 
 function expandHome(raw: string): string {
@@ -72,10 +90,83 @@ function readConfigFile(stateDir: string): ClipConfigFile | null {
   try {
     const raw = fs.readFileSync(configPath(stateDir), "utf8");
     const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === "object" ? (parsed as ClipConfigFile) : null;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as ClipConfigFile)
+      : null;
   } catch {
     return null;
   }
+}
+
+export function readUserConfig(stateDir: string): ClipUserConfig {
+  const cfg = readConfigFile(stateDir);
+  let harness: string = DEFAULT_HARNESS.name;
+  if (typeof cfg?.harness === "string" && cfg.harness.trim().length > 0) {
+    harness = cfg.harness.trim();
+  } else if (cfg?.harness && typeof cfg.harness === "object") {
+    harness = cfg.harness.id || cfg.harness.name || DEFAULT_HARNESS.name;
+  } else if (typeof cfg?.defaultHarness === "string" && cfg.defaultHarness.trim().length > 0) {
+    harness = cfg.defaultHarness.trim();
+  }
+
+  const harnessCommand =
+    typeof cfg?.harnessCommand === "string" && cfg.harnessCommand.trim().length > 0
+      ? cfg.harnessCommand.trim()
+      : undefined;
+
+  const harnessArgs =
+    Array.isArray(cfg?.harnessArgs) && cfg.harnessArgs.every((a): a is string => typeof a === "string")
+      ? [...cfg.harnessArgs]
+      : undefined;
+
+  const configuredRoots = Array.isArray(cfg?.repoRoots)
+    ? cfg.repoRoots
+        .filter((r): r is string => typeof r === "string" && r.trim().length > 0)
+        .map((r) => r.trim())
+    : [];
+  const repoRoots = configuredRoots.length > 0 ? configuredRoots : [...DEFAULT_REPO_ROOTS];
+
+  return {
+    harness,
+    ...(harnessCommand ? { harnessCommand } : {}),
+    ...(harnessArgs ? { harnessArgs } : {}),
+    repoRoots,
+  };
+}
+
+export function writeUserConfig(
+  stateDir: string,
+  patch: Partial<ClipUserConfig>,
+): ClipUserConfig {
+  const existing = readConfigFile(stateDir) ?? {};
+  const next: ClipConfigFile = { ...existing };
+
+  if (patch.harness !== undefined) {
+    next.harness = patch.harness.trim() || DEFAULT_HARNESS.name;
+  }
+  if (patch.harnessCommand !== undefined) {
+    const trimmed = patch.harnessCommand.trim();
+    if (trimmed.length > 0) {
+      next.harnessCommand = trimmed;
+    } else {
+      delete next.harnessCommand;
+    }
+  }
+  if (patch.harnessArgs !== undefined) {
+    next.harnessArgs = [...patch.harnessArgs];
+  }
+  if (patch.repoRoots !== undefined) {
+    next.repoRoots = patch.repoRoots
+      .filter((r): r is string => typeof r === "string" && r.trim().length > 0)
+      .map((r) => r.trim());
+  }
+
+  ensureDir(stateDir);
+  fs.writeFileSync(configPath(stateDir), `${JSON.stringify(next, null, 2)}\n`, {
+    encoding: "utf8",
+    mode: 0o600,
+  });
+  return readUserConfig(stateDir);
 }
 
 function resolveCommand(command: string, shellEnv: Record<string, string>): string {
@@ -161,7 +252,21 @@ export function loadHarnessCatalog(
     }
   }
 
-  if (cfg?.harness && typeof cfg.harness === "object") {
+  const hasStringHarness = typeof cfg?.harness === "string" && cfg.harness.trim().length > 0;
+  if (hasStringHarness) {
+    const id = (cfg!.harness as string).trim();
+    defaultId = id;
+    if (!byId.has(id)) {
+      byId.set(id, {
+        id,
+        label: id,
+        name: id,
+        command: resolveCommand(id, shellEnv),
+        args: [],
+      });
+    }
+    explicitIds.add(id);
+  } else if (cfg?.harness && typeof cfg.harness === "object") {
     const fallback: HarnessConfig = {
       id: DEFAULT_HARNESS.name,
       label: DEFAULT_HARNESS.name,
@@ -178,8 +283,29 @@ export function loadHarnessCatalog(
     }
   }
 
-  if (typeof cfg?.defaultHarness === "string" && byId.has(cfg.defaultHarness)) {
+  if (!hasStringHarness && typeof cfg?.defaultHarness === "string" && byId.has(cfg.defaultHarness)) {
     defaultId = cfg.defaultHarness;
+  }
+
+  const commandOverride =
+    typeof cfg?.harnessCommand === "string" && cfg.harnessCommand.trim().length > 0
+      ? resolveCommand(cfg.harnessCommand.trim(), shellEnv)
+      : undefined;
+  const argsOverride =
+    Array.isArray(cfg?.harnessArgs) && cfg.harnessArgs.every((a): a is string => typeof a === "string")
+      ? [...cfg.harnessArgs]
+      : undefined;
+
+  if (commandOverride || argsOverride) {
+    const current = byId.get(defaultId);
+    if (current) {
+      byId.set(defaultId, {
+        ...current,
+        command: commandOverride ?? current.command,
+        args: argsOverride ?? current.args,
+      });
+      explicitIds.add(defaultId);
+    }
   }
 
   const available: HarnessConfig[] = [];

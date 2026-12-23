@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <link rel="stylesheet" href="./xterm.css" />
+  <style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: transparent !important;
+      -webkit-font-smoothing: antialiased;
+    }
+    #terminal {
+      width: 100%;
+      height: 100%;
+      padding: 6px 8px 6px 10px;
+      background: transparent !important;
+    }
+    .xterm,
+    .xterm-viewport,
+    .xterm-screen {
+      background-color: transparent !important;
+    }
+    .xterm-viewport::-webkit-scrollbar {
+      width: 6px;
+    }
+    .xterm-viewport::-webkit-scrollbar-thumb {
+      background: rgba(255, 255, 255, 0.2);
+    }
+    .xterm-viewport::-webkit-scrollbar-track {
+      background: transparent;
+    }
+  </style>
+</head>
+<body>
+  <div id="terminal"></div>
+  <script src="./xterm.js"></script>
+  <script src="./addon-fit.js"></script>
+  <script src="./addon-web-links.js"></script>
+  <script>
+    (() => {
+      const post = (name, payload) => {
+        try {
+          window.webkit?.messageHandlers?.[name]?.postMessage(payload);
+        } catch (_) {}
+      };
+
+      const TerminalCtor = window.Terminal;
+      const FitAddonCtor = window.FitAddon?.FitAddon || window.FitAddon;
+      const WebLinksAddonCtor = window.WebLinksAddon?.WebLinksAddon || window.WebLinksAddon;
+
+      const term = new TerminalCtor({
+        allowTransparency: true,
+        cursorBlink: true,
+        cursorStyle: "bar",
+        fontFamily: "'SF Mono', 'JetBrains Mono', Menlo, Monaco, 'Courier New', monospace",
+        fontSize: 13,
+        lineHeight: 1.25,
+        scrollback: 10000,
+        macOptionIsMeta: true,
+        rightClickSelectsWord: true,
+        linkHandler: {
+          activate: (_ev, uri) => post("openUrl", uri),
+        },
+        theme: {
+          background: "rgba(0, 0, 0, 0)",
+          foreground: "#f4f4f5",
+          cursor: "#ffffff",
+          cursorAccent: "#000000",
+          selectionBackground: "rgba(255, 255, 255, 0.22)",
+          black: "#18181b",
+          red: "#f87171",
+          green: "#4ade80",
+          yellow: "#facc15",
+          blue: "#60a5fa",
+          magenta: "#c084fc",
+          cyan: "#22d3ee",
+          white: "#e4e4e7",
+          brightBlack: "#71717a",
+          brightRed: "#fca5a5",
+          brightGreen: "#86efac",
+          brightYellow: "#fde047",
+          brightBlue: "#93c5fd",
+          brightMagenta: "#d8b4fe",
+          brightCyan: "#67e8f9",
+          brightWhite: "#ffffff",
+        },
+      });
+
+      const fitAddon = new FitAddonCtor();
+      term.loadAddon(fitAddon);
+
+      if (WebLinksAddonCtor) {
+        const webLinks = new WebLinksAddonCtor((event, uri) => {
+          event?.preventDefault?.();
+          post("openUrl", uri);
+        });
+        term.loadAddon(webLinks);
+      }
+
+      const container = document.getElementById("terminal");
+      term.open(container);
+
+      let lastCols = 0;
+      let lastRows = 0;
+      const emitSize = () => {
+        try {
+          fitAddon.fit();
+        } catch (_) {
+          return;
+        }
+        const cols = Math.max(20, term.cols || 80);
+        const rows = Math.max(5, term.rows || 24);
+        if (cols !== lastCols || rows !== lastRows) {
+          lastCols = cols;
+          lastRows = rows;
+          post("resize", { cols, rows });
+        }
+      };
+
+      // Selection copy on Cmd+C; let Cmd+V paste; let Cmd+W / Cmd+\ bubble to ClipPanel.
+      term.attachCustomKeyEventHandler((ev) => {
+        if (ev.type !== "keydown") return true;
+        if (ev.metaKey && !ev.ctrlKey && !ev.altKey) {
+          const key = ev.key.toLowerCase();
+          if (key === "c" && term.hasSelection()) {
+            const text = term.getSelection();
+            if (text) {
+              post("copy", text);
+              term.clearSelection();
+            }
+            return false;
+          }
+          if (key === "w" || key === "\\") {
+            return false;
+          }
+        }
+        return true;
+      });
+
+      term.onData((data) => {
+        post("input", data);
+      });
+
+      term.onBinary((data) => {
+        let bin = "";
+        for (let i = 0; i < data.length; i++) {
+          bin += String.fromCharCode(data.charCodeAt(i) & 0xff);
+        }
+        post("binaryInput", btoa(bin));
+      });
+
+      const ro = new ResizeObserver(() => emitSize());
+      ro.observe(container);
+      window.addEventListener("resize", () => emitSize());
+
+      let generation = 0;
+
+      window.clipTerminal = {
+        writeBase64(b64, gen) {
+          if (typeof gen === "number" && gen !== generation) return;
+          const bin = atob(b64);
+          const bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+          term.write(bytes);
+        },
+        writeText(text, gen) {
+          if (typeof gen === "number" && gen !== generation) return;
+          term.write(text);
+        },
+        paste(text) {
+          if (typeof text === "string" && text.length > 0) {
+            term.paste(text);
+          }
+        },
+        reset(gen) {
+          generation = typeof gen === "number" ? gen : generation + 1;
+          term.reset();
+          term.clear();
+          return generation;
+        },
+        focus() {
+          term.focus();
+        },
+        fit() {
+          emitSize();
+          return { cols: lastCols || term.cols || 80, rows: lastRows || term.rows || 24 };
+        },
+        getSize() {
+          return { cols: term.cols || 80, rows: term.rows || 24 };
+        },
+        copySelection() {
+          const text = term.getSelection();
+          if (text) {
+            post("copy", text);
+            return true;
+          }
+          return false;
+        },
+      };
+
+      requestAnimationFrame(() => {
+        emitSize();
+        post("ready", { cols: lastCols || term.cols || 80, rows: lastRows || term.rows || 24 });
+      });
+    })();
+  </script>
+</body>
+</html>

@@ -43,19 +43,32 @@ export interface HarnessPreset {
  */
 export const HARNESS_PRESETS: readonly HarnessPreset[] = [
   {
+    id: "omp",
+    label: "omp",
+    command: "omp",
+    args: ["--session-id", "{sessionUuid}", "--append-system-prompt", "{promptFile}"],
+  },
+  {
     id: "pi",
     label: "pi",
     command: "pi",
     args: ["--session-id", "{sessionId}", "--append-system-prompt", "{promptFile}"],
   },
+  {
+    id: "opencode",
+    label: "opencode",
+    command: "opencode",
+    args: ["--session", "{sessionId}"],
+  },
 ] as const;
 
 /**
- * Default harness command: pi with durable per-key sessions (--session-id),
- * inheriting the user's configured default model from ~/.pi/agent/settings.json.
+ * Default harness command: omp with durable per-session UUID (--session-id).
  */
 export const DEFAULT_HARNESS = {
-  name: "pi",
-  command: "pi",
-  args: ["--session-id", "{sessionId}", "--append-system-prompt", "{promptFile}"],
+  name: "omp",
+  command: "omp",
+  args: ["--session-id", "{sessionUuid}", "--append-system-prompt", "{promptFile}"],
 } as const;
+
+export const DEFAULT_REPO_ROOTS = ["~/Desktop", "~/code", "~/work"] as const;

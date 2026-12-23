@@ -4,7 +4,6 @@ import { FitAddon } from "@xterm/addon-fit";
 import {
   DEFAULT_HARNESS,
   DEFAULT_SESSION_KEY,
-  parseArtifact,
   type Artifact,
   type HarnessDescriptor,
   type LocalRepoDescriptor,
@@ -15,8 +14,11 @@ import {
   type WorkstreamInfo,
   type WorktreeInfo,
 } from "@clip/shared";
-import { NativeClient } from "./native-client";
-import { capturePageContext, getActiveTab } from "./page-context";
+import { COMPANION_ENABLED_KEY, companionProfile } from "../../lib/access";
+import { bindArtifact } from "../../lib/identity";
+import { NativeClient } from "../../lib/native-client";
+import { capturePageContext, getActiveTab } from "../../lib/page-context";
+import { initAccessBar } from "./access-bar";
 
 type PanelState =
   | "connecting"
@@ -967,8 +969,11 @@ async function resolveCurrentTabState(): Promise<{
 }> {
   const windowId = await ensurePanelWindowId();
   const tab = await getActiveTab(windowId);
-  const artifact = parseArtifact(tab?.url, tab?.title);
-  const context = tab ? await capturePageContext(tab) : undefined;
+  const [context, profile] = await Promise.all([
+    tab ? capturePageContext(tab) : undefined,
+    companionProfile(),
+  ]);
+  const artifact = bindArtifact(context?.url ?? tab?.url, context?.title ?? tab?.title, profile);
   return { artifact, context };
 }
 
@@ -1100,6 +1105,32 @@ chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
 window.addEventListener("focus", () => {
   scheduleTabSync(true);
 });
+
+// Newly granted site access makes the current page readable.
+chrome.permissions.onAdded.addListener(() => {
+  scheduleTabSync(true);
+});
+
+chrome.permissions.onRemoved.addListener(() => {
+  // Drop the capture before anything can resend it, including one still being read.
+  syncSeq++;
+  if (currentContext) {
+    const { url, title } = currentContext;
+    currentContext = { url, title, capturedAt: Date.now() };
+    if (client.connected) {
+      client.send({ type: "context", key: currentArtifact.key, artifact: currentArtifact, context: currentContext });
+    }
+  }
+  // Reads the page again if the removed access was for another site.
+  scheduleTabSync(false);
+});
+
+// Enabling or disabling the companion changes the profile scope of every key.
+chrome.storage.onChanged.addListener((changes, areaName) => {
+  if (areaName === "local" && changes[COMPANION_ENABLED_KEY]) scheduleTabSync(false);
+});
+
+initAccessBar();
 
 function isSelectionPayload(val: unknown): val is SelectionPayload {
   return (

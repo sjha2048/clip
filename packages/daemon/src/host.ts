@@ -3,7 +3,7 @@ import path from "node:path";
 import type { Socket } from "bun";
 import { canConnectUnix } from "./daemon.ts";
 import { encodeNativeMessage, NativeFrameReader } from "./framing.ts";
-import { ensureDir, getStateDir, logPath, socketPath } from "./paths.ts";
+import { ensureDir, getStateDir, IS_COMPILED, logPath, socketPath } from "./paths.ts";
 
 const textEncoder = new TextEncoder();
 
@@ -32,7 +32,8 @@ export async function ensureDaemon(stateDir: string = getStateDir()): Promise<st
     : path.join(import.meta.dir, "daemon.ts");
   const logFd = fs.openSync(logPath(stateDir), "a", 0o600);
   try {
-    const child = Bun.spawn([process.execPath, "run", daemonEntryPath], {
+    const command = IS_COMPILED ? [process.execPath] : [process.execPath, "run", daemonEntryPath];
+    const child = Bun.spawn(command, {
       stdin: "ignore",
       stdout: "ignore",
       stderr: logFd,
@@ -44,7 +45,8 @@ export async function ensureDaemon(stateDir: string = getStateDir()): Promise<st
     fs.closeSync(logFd);
   }
 
-  const deadline = Date.now() + 5000;
+  // Longer than the daemon itself waits for one that is still stopping its agents.
+  const deadline = Date.now() + 15_000;
   while (Date.now() < deadline) {
     if (await canConnectUnix(sock, 200)) {
       return sock;

@@ -2,6 +2,7 @@
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
     "allowImportingTsExtensions": true,
+    "lib": ["ES2024", "ESNext.Disposable"],
     "types": ["bun"]
   },
   "include": ["src/**/*.ts", "test/**/*.ts"]

@@ -1,12 +1,25 @@
 #!/usr/bin/env bun
 import fs from "node:fs";
-import { keyToSessionId, type ArtifactKind } from "@clip/shared";
-import { enqueueApproval, loadApprovals } from "./approvals.ts";
-import { installHost, parseInstallHostArgs } from "./install-host.ts";
+import {
+  isServerMessage,
+  type ArtifactKind,
+  type ClientMessage,
+  type MemoryEntryInput,
+  type ServerMessage,
+} from "@clip/shared";
+import { enqueueApproval, loadApprovals, taskApprovalKey } from "./approvals.ts";
+import { installHost, parseInstallHostArgs, uninstallHost } from "./install-host.ts";
 import { fetchPrThreads } from "./github.ts";
+import { RUN_KEY_PREFIX } from "./harness/index.ts";
+import { artifactDirId, keyProfile, linkedKey, siblingKey } from "./identity.ts";
+import { recallView } from "./recall.ts";
+import { ClipStore } from "./store.ts";
 import {
   appendMemoryEntry,
   ensureArtifactMemory,
+  filterMemory,
+  readArtifactState,
+  writeMemoryView,
   recallAcrossState,
   type MemorySection,
 } from "./memory.ts";
@@ -15,6 +28,7 @@ import {
   deltaMarkdownPath,
   getStateDir,
   memoryMarkdownPath,
+  memoryViewPath,
   prWorktreePath,
   socketPath,
 } from "./paths.ts";
@@ -60,7 +74,10 @@ Usage:
   clip draft comment [--path <f> --line <n>] --body <text>
                                                    Queue a PR comment for user approval
   clip draft push [--branch <name>]                Queue a git push from this worktree for approval
-  clip approvals                                   List pending/decided outbound approvals`);
+  clip approvals                                   List pending/decided outbound approvals
+  clip attach <run-id>                             Join a task running in terminal mode (Ctrl+] leaves it running)
+  clip revoke <page-url>                           Stop using a page's saved content in any task
+  clip restore <page-url>                          Allow a revoked page again`);
 }
 
 function getFlag(args: string[], flag: string): string | undefined {
@@ -78,6 +95,106 @@ function resolvePrEnv(): { host: string; owner: string; repo: string; number: nu
     throw new Error("Current session is not bound to a GitHub pull request");
   }
   return { host: process.env.CLIP_PR_HOST || "github.com", owner, repo, number: num };
+}
+
+/** Send one request to the running daemon and wait for its reply. */
+async function askDaemon(stateDir: string, message: ClientMessage): Promise<ServerMessage> {
+  const { promise, resolve, reject } = Promise.withResolvers<ServerMessage>();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  const socket = await Bun.connect({
+    unix: socketPath(stateDir),
+    socket: {
+      open(s) {
+        s.write(`${JSON.stringify(message)}\n`);
+      },
+      data(_s, chunk) {
+        buffer += decoder.decode(chunk, { stream: true });
+        const end = buffer.indexOf("\n");
+        if (end === -1) return;
+        const reply: unknown = JSON.parse(buffer.slice(0, end));
+        if (!isServerMessage(reply)) reject(new Error("Unexpected reply from the Clip daemon"));
+        else if (reply.type === "error") reject(new Error(reply.message));
+        else resolve(reply);
+      },
+      close: () => reject(new Error("The Clip daemon closed the connection")),
+      error: (_s, error) => reject(error),
+    },
+  });
+  try {
+    return await promise;
+  } finally {
+    socket.end();
+  }
+}
+
+/** Join a run's terminal. Ctrl+] leaves it running. */
+async function attachToRun(stateDir: string, runId: string): Promise<void> {
+  const key = `${RUN_KEY_PREFIX}${runId}`;
+  const { promise, resolve, reject } = Promise.withResolvers<void>();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  const socket = await Bun.connect({
+    unix: socketPath(stateDir),
+    socket: {
+      data(_s, chunk) {
+        buffer += decoder.decode(chunk, { stream: true });
+        for (let end = buffer.indexOf("\n"); end !== -1; end = buffer.indexOf("\n")) {
+          const message: unknown = JSON.parse(buffer.slice(0, end));
+          buffer = buffer.slice(end + 1);
+          if (!isServerMessage(message)) continue;
+          if (message.type === "out") process.stdout.write(message.data);
+          else if (message.type === "exit") resolve();
+          else if (message.type === "error") reject(new Error(message.message));
+        }
+      },
+      close: () => resolve(),
+      error: (_s, error) => reject(error),
+    },
+  });
+  const send = (message: ClientMessage) => socket.write(`${JSON.stringify(message)}\n`);
+  const size = () => ({ cols: process.stdout.columns ?? 120, rows: process.stdout.rows ?? 36 });
+  const onInput = (data: Buffer) => {
+    if (data.length === 1 && data[0] === 0x1d) resolve();
+    else send({ type: "input", key, data: data.toString("utf8") });
+  };
+  const onResize = () => send({ type: "resize", key, ...size() });
+
+  if (process.stdin.isTTY) process.stdin.setRawMode(true);
+  process.stdin.on("data", onInput);
+  process.stdout.on("resize", onResize);
+  try {
+    send({ type: "attach", key, ...size() });
+    await promise;
+  } finally {
+    process.stdin.off("data", onInput);
+    process.stdout.off("resize", onResize);
+    if (process.stdin.isTTY) process.stdin.setRawMode(false);
+    process.stdin.pause();
+    socket.end();
+  }
+}
+
+/** What the user has removed access to, read without the daemon. */
+function currentAccess(stateDir: string) {
+  const store = new ClipStore(stateDir);
+  const hiddenIds = new Map<string, boolean>();
+  const { revoked } = store.access();
+  return {
+    revoked,
+    hidden(id: string): boolean {
+      let hidden = hiddenIds.get(id);
+      if (hidden === undefined) hiddenIds.set(id, (hidden = revoked(store.memoryEntrySources(id))));
+      return hidden;
+    },
+    [Symbol.dispose]: () => store.close(),
+  };
+}
+
+/** The words before the first flag. */
+function leadingText(args: string[]): string {
+  const flag = args.findIndex((arg) => arg.startsWith("--"));
+  return (flag === -1 ? args : args.slice(0, flag)).join(" ").trim();
 }
 
 async function notifyDaemonApprovals(stateDir: string, key: string): Promise<void> {
@@ -127,7 +244,7 @@ function resolveCurrentArtifact(stateDir: string): {
   deltaFile: string;
 } {
   const key = process.env.CLIP_ARTIFACT_KEY || "scratch";
-  const sessionId = keyToSessionId(key);
+  const sessionId = process.env.CLIP_ARTIFACT_ID || artifactDirId(key);
   const kind = (process.env.CLIP_ARTIFACT_KIND as ArtifactKind) || "scratch";
   const contextFile = process.env.CLIP_CONTEXT_FILE || contextMarkdownPath(sessionId, stateDir);
   const memoryFile = process.env.CLIP_MEMORY_FILE || memoryMarkdownPath(sessionId, stateDir);
@@ -146,10 +263,13 @@ function resolveCurrentArtifact(stateDir: string): {
   };
 }
 
-async function main(): Promise<void> {
-  const args = process.argv.slice(2);
+export async function main(args: string[]): Promise<void> {
   const cmd = args[0];
   const stateDir = getStateDir();
+  // Set only inside a background run started by the daemon.
+  const taskId = process.env.CLIP_TASK_ID;
+  const runId = process.env.CLIP_RUN_ID;
+  const approvalKey = taskId ? taskApprovalKey(taskId) : process.env.CLIP_ARTIFACT_KEY || "scratch";
 
   if (!cmd || cmd === "-h" || cmd === "--help" || cmd === "help") {
     printHelp();
@@ -168,6 +288,44 @@ async function main(): Promise<void> {
         console.log(`Installed manifest: ${manifestPath}`);
       }
     }
+    return;
+  }
+
+  if (cmd === "uninstall-host") {
+    const { dirs } = parseInstallHostArgs(args.slice(1));
+    const result = uninstallHost({ stateDir, dirs });
+    console.log(`Removed launcher:  ${result.removedLauncher ? "yes" : "no"}`);
+    if (result.removedManifestPaths.length === 0) {
+      console.log("No native messaging manifests found to remove.");
+    } else {
+      for (const manifestPath of result.removedManifestPaths) {
+        console.log(`Removed manifest:  ${manifestPath}`);
+      }
+    }
+    return;
+  }
+
+  if (cmd === "revoke" || cmd === "restore") {
+    if (!args[1] || !URL.canParse(args[1])) {
+      console.error(`Usage: clip ${cmd} <page-url>`);
+      process.exit(2);
+    }
+    const sourceKey = linkedKey(args[1]);
+    await askDaemon(stateDir, { type: cmd === "revoke" ? "revoke_source" : "restore_source", sourceKey });
+    console.log(
+      cmd === "revoke"
+        ? `Clip will leave ${sourceKey} out of everything it sends from now on.`
+        : `Clip can use ${sourceKey} again.`,
+    );
+    return;
+  }
+
+  if (cmd === "attach") {
+    if (!args[1]) {
+      console.error("Usage: clip attach <run-id>");
+      process.exit(2);
+    }
+    await attachToRun(stateDir, args[1]);
     return;
   }
 
@@ -210,9 +368,11 @@ async function main(): Promise<void> {
     case "memory": {
       const sub = args[1];
       const memFile = ensureArtifactMemory(stateDir, cur.sessionId, cur.key, cur.title || cur.key);
+      using access = currentAccess(stateDir);
 
       if (!sub || sub === "show") {
-        process.stdout.write(fs.readFileSync(memFile, "utf8"));
+        if (access.revoked([cur.key])) console.log("The user removed Clip's access to this page.");
+        else process.stdout.write(filterMemory(fs.readFileSync(memFile, "utf8"), access.hidden));
         return;
       }
 
@@ -223,13 +383,49 @@ async function main(): Promise<void> {
           console.error(`Invalid section "${args[2] ?? ""}". Use: decisions, dismissed, questions, notes`);
           process.exit(2);
         }
-        const text = args.slice(3).join(" ").trim();
+        const text = taskId ? leadingText(args.slice(3)) : args.slice(3).join(" ").trim();
         if (!text) {
           console.error("Usage: clip memory add <section> <text>");
           process.exit(2);
         }
+        if (taskId) {
+          let entry: MemoryEntryInput;
+          if (section === "questions") entry = { kind: "question", text };
+          else if (section !== "decisions") entry = { kind: "note", section, text };
+          else {
+            entry = {
+              kind: "decision",
+              text,
+              rationale: getFlag(args, "--rationale"),
+              evidenceUrl: getFlag(args, "--evidence-url"),
+              evidenceExcerpt: getFlag(args, "--evidence-excerpt"),
+            };
+          }
+          await askDaemon(stateDir, { type: "record_memory", taskId, runId, entry });
+          console.log(entry.kind === "decision" ? "Saved as a proposal for the user to confirm." : "Saved.");
+          return;
+        }
         appendMemoryEntry(memFile, section, text);
+        writeMemoryView(stateDir, cur.sessionId, access.hidden);
         console.log(`Added to ${section}: ${memFile}`);
+        return;
+      }
+
+      if (sub === "failed") {
+        const text = leadingText(args.slice(2));
+        const reason = getFlag(args, "--reason");
+        if (!taskId || !text || !reason) {
+          console.error("Usage, inside a background run: clip memory failed <text> --reason <why> [--retry-when <condition>]");
+          process.exit(2);
+        }
+        const entry: MemoryEntryInput = {
+          kind: "failed-attempt",
+          text,
+          reason,
+          retryCondition: getFlag(args, "--retry-when"),
+        };
+        await askDaemon(stateDir, { type: "record_memory", taskId, runId, entry });
+        console.log("Failed attempt saved.");
         return;
       }
 
@@ -249,7 +445,14 @@ async function main(): Promise<void> {
           process.exit(2);
         }
         const entry = reason ? `${finding} (reason: ${reason})` : finding;
+        if (taskId) {
+          const note: MemoryEntryInput = { kind: "note", section: "dismissed", text: entry };
+          await askDaemon(stateDir, { type: "record_memory", taskId, runId, entry: note });
+          console.log("Dismissed finding saved.");
+          return;
+        }
         appendMemoryEntry(memFile, "dismissed", entry);
+        writeMemoryView(stateDir, cur.sessionId, access.hidden);
         console.log(`Dismissed finding recorded in ${memFile}`);
         return;
       }
@@ -316,11 +519,18 @@ async function main(): Promise<void> {
         console.log(`Artifact ${cur.key} is not linked to a workstream. Run: clip link <name>`);
         return;
       }
+      using access = currentAccess(stateDir);
+      const profile = keyProfile(cur.key);
+      const scope = profile ? { profile: profile.slice(2) } : undefined;
       console.log(`Workstream: ${ws.name} (${ws.id})`);
       console.log(`Shared notes: ${ws.memoryFile}`);
       console.log("Artifacts:");
       for (const a of ws.artifacts) {
-        const mem = memoryMarkdownPath(a.sessionId, stateDir);
+        const other = keyProfile(a.key);
+        if (other && other !== profile) continue;
+        const resolvedKey = siblingKey(a, scope);
+        if (access.revoked([resolvedKey, a.key])) continue;
+        const mem = memoryViewPath(a.sessionId, stateDir);
         const ctx = contextMarkdownPath(a.sessionId, stateDir);
         console.log(`  - ${a.key} (${a.kind}): ${a.label}`);
         if (a.url) console.log(`    url:     ${a.url}`);
@@ -337,7 +547,16 @@ async function main(): Promise<void> {
         console.error("Usage: clip recall <query>");
         process.exit(2);
       }
-      const hits = recallAcrossState(stateDir, query, 25);
+      if (taskId) {
+        const reply = await askDaemon(stateDir, { type: "recall_query", query, taskId, limit: 25, linkedOnly: true });
+        const results = reply.type === "recall_results" ? reply.results : [];
+        for (const hit of results) console.log(`${hit.source}: ${hit.excerpt}`);
+        if (results.length === 0) console.log(`No matches for "${query}" in this task or its linked items.`);
+        return;
+      }
+      using access = currentAccess(stateDir);
+      const profile = keyProfile(cur.key);
+      const hits = recallAcrossState(stateDir, query, 25, recallView(stateDir, access, profile ? { profile } : undefined));
       if (hits.length === 0) {
         console.log(`No matches for "${query}".`);
         return;
@@ -375,7 +594,8 @@ async function main(): Promise<void> {
 
       if (sub === "worktree") {
         const action = args[2] || "status";
-        const wtPath = prWorktreePath(cur.sessionId, stateDir);
+        const worktreeId = readArtifactState(stateDir, cur.sessionId)?.legacyId ?? cur.sessionId;
+        const wtPath = prWorktreePath(worktreeId, stateDir);
 
         if (action === "status") {
           const st = getWorktreeStatus(wtPath);
@@ -409,7 +629,7 @@ async function main(): Promise<void> {
           }
           const wt = ensurePrWorktree({
             stateDir,
-            sessionId: cur.sessionId,
+            sessionId: worktreeId,
             repoRoot: cur.repoRoot,
             prNumber: pr.number,
             headRef,
@@ -454,7 +674,9 @@ async function main(): Promise<void> {
         }
         const suffix = resolveThread ? " + resolve" : "";
         const item = enqueueApproval(stateDir, {
-          key: cur.key,
+          key: approvalKey,
+          taskId,
+          runId,
           kind: "pr-reply",
           summary: `Reply on ${pr.repo}#${pr.number} (comment ${commentId})${suffix}`,
           payload: {
@@ -468,7 +690,7 @@ async function main(): Promise<void> {
             body,
           },
         });
-        await notifyDaemonApprovals(stateDir, cur.key);
+        await notifyDaemonApprovals(stateDir, approvalKey);
         console.log(`Queued approval ${item.id}: ${item.summary}`);
         return;
       }
@@ -488,7 +710,9 @@ async function main(): Promise<void> {
         }
         const loc = filePath ? `${filePath}${line ? `:${line}` : ""}` : `${pr.repo}#${pr.number}`;
         const item = enqueueApproval(stateDir, {
-          key: cur.key,
+          key: approvalKey,
+          taskId,
+          runId,
           kind: "pr-comment",
           summary: `Comment on ${loc}`,
           payload: {
@@ -502,7 +726,7 @@ async function main(): Promise<void> {
             body,
           },
         });
-        await notifyDaemonApprovals(stateDir, cur.key);
+        await notifyDaemonApprovals(stateDir, approvalKey);
         console.log(`Queued approval ${item.id}: ${item.summary}`);
         return;
       }
@@ -526,7 +750,9 @@ async function main(): Promise<void> {
           process.exit(2);
         }
         const item = enqueueApproval(stateDir, {
-          key: cur.key,
+          key: approvalKey,
+          taskId,
+          runId,
           kind: "git-push",
           summary: `Push ${st.headSha} to origin/${targetBranch}`,
           payload: {
@@ -535,7 +761,7 @@ async function main(): Promise<void> {
             commitSha: st.headSha,
           },
         });
-        await notifyDaemonApprovals(stateDir, cur.key);
+        await notifyDaemonApprovals(stateDir, approvalKey);
         console.log(`Queued approval ${item.id}: ${item.summary}`);
         return;
       }
@@ -545,7 +771,7 @@ async function main(): Promise<void> {
     }
 
     case "approvals": {
-      const list = loadApprovals(stateDir, cur.key);
+      const list = loadApprovals(stateDir, approvalKey);
       if (list.length === 0) {
         console.log("No approvals recorded for this artifact.");
         return;
@@ -566,5 +792,5 @@ async function main(): Promise<void> {
 }
 
 if (import.meta.main) {
-  await main();
+  await main(process.argv.slice(2));
 }

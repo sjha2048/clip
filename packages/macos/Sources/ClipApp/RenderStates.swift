@@ -1,0 +1,155 @@
+import AppKit
+
+/// `--render-states <dir>`: fills the real views with fixture data and writes each state as a PNG
+/// in light and dark. Nothing is shown, focused, or sent.
+@MainActor
+struct RenderStates {
+    /// Swallows requests, remembering the invocation id so fixture replies can be addressed to it.
+    private final class Recorder: DaemonSending {
+        var invocationId = ""
+        func send(_ message: ClientMessage, completion: (@MainActor @Sendable (Bool) -> Void)?) {
+            if case .invoke(let id, _, _, _) = message { invocationId = id }
+        }
+    }
+
+    @MainActor
+    private struct Scene {
+        let panel: PanelController
+        let daemon: Recorder
+
+        func deliver(_ message: [String: Any]) {
+            do {
+                let data = try JSONSerialization.data(withJSONObject: message)
+                panel.handle(try JSONDecoder().decode(ServerMessage.self, from: data))
+            } catch {
+                fatalError("bad fixture: \(error)")
+            }
+        }
+
+        func invoked(_ extra: [String: Any] = [:], task: [String: Any] = RenderStates.task()) {
+            var result: [String: Any] = [
+                "invocationId": daemon.invocationId, "bindingStatus": "bound", "task": task,
+                "siblingTasks": [Any](), "pendingChanges": [Any](), "discrepancies": [Any](),
+                "suggestions": [Any](), "harnessReady": true, "coverage": "full",
+                "coverageLabel": "",
+            ]
+            result.merge(extra) { $1 }
+            deliver(["type": "invoked", "result": result])
+        }
+
+        func type(_ text: String) {
+            panel.textView.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+        }
+
+        func pressReturn() {
+            _ = panel.textView(panel.textView, doCommandBy: #selector(NSResponder.insertNewline(_:)))
+        }
+    }
+
+    let directory: URL
+
+    private static let pageTitle = "PAY-214 Retry failed card payments"
+
+    private static func task(_ extra: [String: Any] = [:]) -> [String: Any] {
+        var task: [String: Any] = [
+            "taskId": "t", "artifactKey": "jira:PAY-214", "scopedKey": "jira:PAY-214", "kind": "jira",
+            "label": pageTitle, "decisions": [Any](), "pendingChanges": [Any](), "runIds": [Any](),
+            "returnUrl": "https://example.atlassian.net/browse/PAY-214",
+        ]
+        task.merge(extra) { $1 }
+        return task
+    }
+
+    private func scenes() -> [(String, (Scene) -> Void)] {
+        [
+            ("01-compact-empty", { _ in }),
+            ("02-compact-bound", { $0.invoked() }),
+            ("03-compact-prompt", { scene in
+                scene.invoked()
+                scene.type("Does the retry plan cover declined cards?")
+            }),
+            ("04-ade-overlay", { scene in
+                scene.deliver(["type": "pty_sessions", "sessions": [[
+                    "taskId": "t",
+                    "title": Self.pageTitle,
+                    "url": "https://example.atlassian.net/browse/PAY-214",
+                    "harness": "omp",
+                    "cwd": "/Users/dev/code/billing",
+                    "repoRoot": "/Users/dev/code/billing",
+                    "state": "running",
+                    "exitCode": NSNull(),
+                    "createdAt": 1,
+                    "lastActivityAt": 2,
+                ]]])
+                scene.invoked(task: Self.task(["harnessSessionId": "sess-1"]))
+                scene.panel.toggleDetails()
+            }),
+        ]
+    }
+
+    /// AppKit draws accent-colored buttons gray in a window without the keyboard, and these windows
+    /// never get it. Make them draw as the open panel does. Affects this render process only.
+    private static func drawPanelsAsActive() {
+        let answer: @convention(block) (AnyObject) -> Bool = { _ in true }
+        for name in ["hasKeyAppearance", "_hasKeyAppearance", "_hasActiveAppearance"] {
+            class_replaceMethod(ClipPanel.self, NSSelectorFromString(name), imp_implementationWithBlock(answer), "B@:")
+        }
+    }
+
+    func run() {
+        Self.drawPanelsAsActive()
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        } catch {
+            FileHandle.standardError.write(Data("clip: \(error)\n".utf8))
+            exit(1)
+        }
+        for appearance in [("light", NSAppearance.Name.aqua), ("dark", NSAppearance.Name.darkAqua)] {
+            NSApp.appearance = NSAppearance(named: appearance.1)
+            for (name, fill) in scenes() {
+                let daemon = Recorder()
+                let panel = PanelController(daemon: daemon)
+                panel.offscreen = true
+                panel.fixtureSource = ("Google Chrome", .tab(url: "https://example.atlassian.net/browse/PAY-214", title: Self.pageTitle))
+                panel.present()
+                fill(Scene(panel: panel, daemon: daemon))
+                write(panel.panel.contentView!, background: .underPageBackgroundColor, margin: 16, "\(name)-\(appearance.0)")
+            }
+            let hotKey = HotKeyController { _ in }
+            let settings = SettingsController(hotKey: hotKey)
+            write(settings.snapshotView(), background: .windowBackgroundColor, margin: 0, "05-settings-\(appearance.0)")
+        }
+    }
+
+    private func write(_ view: NSView, background: NSColor, margin: CGFloat, _ name: String) {
+        view.layoutSubtreeIfNeeded()
+        let size = NSSize(width: view.bounds.width + margin * 2, height: view.bounds.height + margin * 2)
+        let scale: CGFloat = 2
+        guard let content = view.bitmapImageRepForCachingDisplay(in: view.bounds),
+              let image = NSBitmapImageRep(
+                  bitmapDataPlanes: nil, pixelsWide: Int(size.width * scale), pixelsHigh: Int(size.height * scale),
+                  bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                  colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+              let context = NSGraphicsContext(bitmapImageRep: image)
+        else { return }
+        view.effectiveAppearance.performAsCurrentDrawingAppearance {
+            view.cacheDisplay(in: view.bounds, to: content)
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = context
+            context.cgContext.scaleBy(x: scale, y: scale)
+            background.setFill()
+            NSRect(origin: .zero, size: size).fill()
+            _ = content.draw(
+                in: NSRect(x: margin, y: margin, width: view.bounds.width, height: view.bounds.height),
+                from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+            NSGraphicsContext.restoreGraphicsState()
+        }
+        let url = directory.appendingPathComponent("\(name).png")
+        do {
+            try image.representation(using: .png, properties: [:])?.write(to: url)
+        } catch {
+            FileHandle.standardError.write(Data("clip: \(error)\n".utf8))
+            exit(1)
+        }
+    }
+}

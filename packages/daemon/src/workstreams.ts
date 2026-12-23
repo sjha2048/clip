@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { WorkstreamArtifactEntry, WorkstreamInfo } from "@clip/shared";
+import { sameItem } from "./identity.ts";
 import { ensureDir, workstreamsDir } from "./paths.ts";
 
 function writeFileAtomic(filePath: string, content: string): void {
@@ -77,7 +78,7 @@ export function getWorkstreamForArtifact(
   key: string,
 ): WorkstreamInfo | undefined {
   for (const ws of listWorkstreams(stateDir)) {
-    if (ws.artifacts.some((a) => a.key === key)) {
+    if (ws.artifacts.some((a) => sameItem(key, a.key, a.url))) {
       return ws;
     }
   }
@@ -96,8 +97,8 @@ export function linkArtifactToWorkstream(
   const targetId = workstreamNameOrId ? slugifyWorkstream(workstreamNameOrId) : null;
   for (const ws of listWorkstreams(stateDir)) {
     if (ws.id === targetId) continue;
-    if (ws.artifacts.some((a) => a.key === entry.key)) {
-      ws.artifacts = ws.artifacts.filter((a) => a.key !== entry.key);
+    if (ws.artifacts.some((a) => sameItem(entry.key, a.key, a.url))) {
+      ws.artifacts = ws.artifacts.filter((a) => !sameItem(entry.key, a.key, a.url));
       ws.updatedAt = Date.now();
       for (const a of ws.artifacts) affected.add(a.key);
       writeFileAtomic(workstreamJsonPath(stateDir, ws.id), JSON.stringify(ws, null, 2) + "\n");
@@ -114,7 +115,7 @@ export function linkArtifactToWorkstream(
   const name = existing?.name ?? workstreamNameOrId.trim();
   const memoryFile = ensureWorkstreamMarkdown(stateDir, targetId, name);
 
-  const artifacts = existing ? existing.artifacts.filter((a) => a.key !== entry.key) : [];
+  const artifacts = existing ? existing.artifacts.filter((a) => !sameItem(entry.key, a.key, a.url)) : [];
   artifacts.push(entry);
 
   const updated: WorkstreamInfo = {

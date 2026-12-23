@@ -170,6 +170,40 @@ body {
   flex-shrink: 0;
 }
 
+.access-bar {
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-height: 33px;
+  padding: 4px 8px 4px 12px;
+  background: var(--bg-bar);
+  border-top: 1px solid var(--border);
+  color: var(--fg-muted);
+  font-size: 11px;
+  user-select: none;
+}
+
+.access-companion {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+}
+
+.access-companion input {
+  margin: 0;
+  accent-color: var(--primary-bg);
+}
+
+.access-hint {
+  flex-basis: 100%;
+  text-align: right;
+  color: var(--fg-secondary);
+}
+
 .select {
   appearance: none;
   -webkit-appearance: none;

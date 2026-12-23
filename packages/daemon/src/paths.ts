@@ -3,6 +3,9 @@ import os from "node:os";
 import path from "node:path";
 import { STATE_DIR_ENV, STATE_DIR_NAME } from "@clip/shared";
 
+/** Running from a `bun build --compile` binary, where source files and `bun` are unavailable. */
+export const IS_COMPILED = import.meta.dir.startsWith("/$bunfs");
+
 export function getStateDir(override?: string): string {
   const fromEnv = process.env[STATE_DIR_ENV];
   if (override && override.length > 0) return path.resolve(override);
@@ -64,6 +67,11 @@ export function promptFilePath(sessionId: string, stateDir: string = getStateDir
 
 export function memoryMarkdownPath(sessionId: string, stateDir: string = getStateDir()): string {
   return path.join(artifactDir(sessionId, stateDir), "memory.md");
+}
+
+/** What agents read: memory.md without entries whose sources the user removed access to. */
+export function memoryViewPath(sessionId: string, stateDir: string = getStateDir()): string {
+  return path.join(artifactDir(sessionId, stateDir), "memory.view.md");
 }
 
 export function artifactStatePath(sessionId: string, stateDir: string = getStateDir()): string {

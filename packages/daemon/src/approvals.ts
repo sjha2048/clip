@@ -1,12 +1,12 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import {
-  keyToSessionId,
   type OutboundActionKind,
   type OutboundActionPayload,
   type PendingApproval,
 } from "@clip/shared";
 import { postPrComment, postPrThreadReply, resolvePrThread } from "./github.ts";
+import { artifactDirId } from "./identity.ts";
 import { approvalsPath, artifactDir, ensureDir } from "./paths.ts";
 import { pushWorktreeBranch } from "./worktrees.ts";
 
@@ -16,8 +16,16 @@ function writeFileAtomic(filePath: string, content: string): void {
   fs.renameSync(tmp, filePath);
 }
 
+/**
+ * Key that files a background task's approvals apart from the page's own, so that side panels on
+ * the same page neither show nor decide them.
+ */
+export function taskApprovalKey(taskId: string): string {
+  return `task:${taskId}`;
+}
+
 export function loadApprovals(stateDir: string, key: string): PendingApproval[] {
-  const sessionId = keyToSessionId(key);
+  const sessionId = artifactDirId(key);
   try {
     const raw = fs.readFileSync(approvalsPath(sessionId, stateDir), "utf8");
     const parsed = JSON.parse(raw);
@@ -28,7 +36,7 @@ export function loadApprovals(stateDir: string, key: string): PendingApproval[] 
 }
 
 function saveApprovals(stateDir: string, key: string, list: PendingApproval[]): void {
-  const sessionId = keyToSessionId(key);
+  const sessionId = artifactDirId(key);
   ensureDir(artifactDir(sessionId, stateDir));
   writeFileAtomic(approvalsPath(sessionId, stateDir), JSON.stringify(list, null, 2) + "\n");
 }
@@ -40,12 +48,16 @@ export function enqueueApproval(
     kind: OutboundActionKind;
     summary: string;
     payload: OutboundActionPayload;
+    taskId?: string;
+    runId?: string;
   },
 ): PendingApproval {
   const list = loadApprovals(stateDir, input.key);
   const item: PendingApproval = {
     id: crypto.randomBytes(6).toString("hex"),
     key: input.key,
+    taskId: input.taskId,
+    runId: input.runId,
     kind: input.kind,
     summary: input.summary,
     payload: input.payload,
@@ -106,6 +118,12 @@ export function defaultApprovalExecutor(
       }
       return pushWorktreeBranch(p.worktreePath, p.branch, { env });
     }
+
+    case "slack-reply":
+    case "jira-transition":
+    case "doc-edit":
+      // Clip holds no credentials for these services, so approval must not read as delivery.
+      throw new Error("Nothing was sent: Clip cannot write to this service. Copy the draft and post it yourself.");
   }
 }
 
@@ -121,6 +139,7 @@ export function decideApproval(
   if (!item) {
     throw new Error(`Approval "${id}" not found`);
   }
+  // Idempotent: once decided, reopening or re-deciding never repeats the action.
   if (item.status !== "pending") {
     return list;
   }

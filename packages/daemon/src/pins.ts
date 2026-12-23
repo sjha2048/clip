@@ -19,6 +19,20 @@ export function loadPins(stateDir: string): Record<string, string> {
   }
 }
 
+function savePins(stateDir: string, pins: Record<string, string>): void {
+  ensureDir(stateDir);
+  const target = pinsPath(stateDir);
+  const tmp = `${target}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(pins, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
+  fs.renameSync(tmp, target);
+}
+
+/** Give an item the checkout pinned under the key an earlier version used for it. */
+export function copyPin(stateDir: string, fromKey: string, toKey: string): void {
+  const pins = loadPins(stateDir);
+  if (pins[fromKey] && !pins[toKey]) savePins(stateDir, { ...pins, [toKey]: pins[fromKey] });
+}
+
 export function getPinnedRepo(stateDir: string, key: string): string | undefined {
   const pinned = loadPins(stateDir)[key];
   if (!pinned) return undefined;
@@ -35,7 +49,6 @@ export function setPinnedRepo(
   key: string,
   repoRoot: string | null,
 ): string | undefined {
-  ensureDir(stateDir);
   const pins = loadPins(stateDir);
   let resolved: string | undefined;
 
@@ -49,9 +62,6 @@ export function setPinnedRepo(
     pins[key] = resolved;
   }
 
-  const target = pinsPath(stateDir);
-  const tmp = `${target}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(pins, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
-  fs.renameSync(tmp, target);
+  savePins(stateDir, pins);
   return resolved;
 }

@@ -2,5 +2,7 @@ node_modules/
 .wxt/
 .output/
 dist/
+.build/
+release-assets/
 *.log
 .DS_Store

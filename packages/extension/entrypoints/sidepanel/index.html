@@ -137,6 +137,20 @@
       </section>
 
       <main id="terminal"></main>
+
+      <footer id="access-bar" class="access-bar">
+        <button id="btn-access-allow" class="btn btn-secondary" type="button" hidden>
+          Allow on this site
+        </button>
+        <button id="btn-access-remove" class="btn" type="button" hidden>Remove site access</button>
+        <label class="access-companion">
+          <input id="companion-toggle" type="checkbox" />
+          Share pages with the Clip app
+        </label>
+        <span id="companion-hint" class="access-hint" role="status" hidden>
+          Set up Chrome in the Clip app's Settings
+        </span>
+      </footer>
     </div>
     <script type="module" src="./main.ts"></script>
   </body>

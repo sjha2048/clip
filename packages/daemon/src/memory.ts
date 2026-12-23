@@ -1,12 +1,15 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { Artifact, ArtifactKind, PageContext } from "@clip/shared";
+import { keyToSessionId, type Artifact, type ArtifactKind, type PageContext } from "@clip/shared";
+import { legacyKeys, sameItem } from "./identity.ts";
+import { copyPin } from "./pins.ts";
 import {
   artifactDir,
   artifactStatePath,
   deltaMarkdownPath,
   ensureDir,
   memoryMarkdownPath,
+  memoryViewPath,
   prevContextSnapshotPath,
   workstreamsDir,
 } from "./paths.ts";
@@ -24,6 +27,8 @@ export interface ArtifactState {
   lastTitle?: string;
   lastSelection?: string;
   lastContentHash?: string;
+  /** Terminal session and worktree ID carried over from an earlier version's directory. */
+  legacyId?: string;
 }
 
 export type MemorySection = "decisions" | "dismissed" | "questions" | "notes";
@@ -106,6 +111,61 @@ export function readArtifactState(stateDir: string, sessionId: string): Artifact
   }
 }
 
+function findLegacyDir(stateDir: string, key: string, url?: string): ArtifactState | undefined {
+  for (const name of legacyKeys(key, url)) {
+    const state = readArtifactState(stateDir, keyToSessionId(name));
+    if (state && sameItem(key, state.key, state.url)) return state;
+  }
+  return undefined;
+}
+
+/**
+ * Create an item's directory. What an earlier version saved for the same item is copied in once
+ * and left where it was, because several browser profiles may share it.
+ */
+export function openItemDir(
+  stateDir: string,
+  id: string,
+  item: Pick<ArtifactState, "key" | "label" | "kind" | "url">,
+): void {
+  if (id === keyToSessionId(item.key) || readArtifactState(stateDir, id)) return;
+  ensureDir(artifactDir(id, stateDir));
+  const legacy = findLegacyDir(stateDir, item.key, item.url);
+  if (legacy) {
+    for (const fileFor of [memoryMarkdownPath, prevContextSnapshotPath]) {
+      const from = fileFor(legacy.sessionId, stateDir);
+      if (fs.existsSync(from)) fs.copyFileSync(from, fileFor(id, stateDir));
+    }
+    copyPin(stateDir, legacy.key, item.key);
+  }
+  const now = Date.now();
+  const history = legacy ?? { firstSeenAt: now, lastSeenAt: now, visitCount: 0 };
+  // Written last: a directory without state.json is set up again.
+  writeFileAtomic(artifactStatePath(id, stateDir), `${JSON.stringify({ ...history, ...item, sessionId: id }, null, 2)}\n`);
+}
+
+/**
+ * ID of an item's terminal session and worktree. The first directory to ask inherits the one an
+ * earlier version used, so that an existing conversation continues in exactly one place.
+ */
+export function terminalId(stateDir: string, id: string): string {
+  const state = readArtifactState(stateDir, id);
+  if (!state || id === keyToSessionId(state.key)) return id;
+  if (state.legacyId) return state.legacyId;
+  const legacy = findLegacyDir(stateDir, state.key, state.url);
+  let legacyId = id;
+  if (legacy) {
+    try {
+      fs.writeFileSync(path.join(artifactDir(legacy.sessionId, stateDir), "session-owner"), id, { flag: "wx", mode: 0o600 });
+      legacyId = legacy.sessionId;
+    } catch {
+      // Another browser profile already continues that conversation.
+    }
+  }
+  writeFileAtomic(artifactStatePath(id, stateDir), `${JSON.stringify({ ...state, legacyId }, null, 2)}\n`);
+  return legacyId;
+}
+
 export interface VisitRecordResult {
   memoryFile: string;
   deltaFile?: string;
@@ -126,6 +186,7 @@ export function recordVisitAndComputeDelta(
 ): VisitRecordResult {
   const label = input.artifact?.label ?? input.key;
   const kind = input.artifact?.kind ?? "scratch";
+  openItemDir(stateDir, sessionId, { key: input.key, label, kind, url: input.context?.url ?? input.artifact?.url });
   const memoryFile = ensureArtifactMemory(stateDir, sessionId, input.key, label);
 
   const now = Date.now();
@@ -228,6 +289,7 @@ export function recordVisitAndComputeDelta(
     lastTitle: title ?? prevState?.lastTitle,
     lastSelection: selection ?? prevState?.lastSelection,
     lastContentHash: contentHash ?? prevState?.lastContentHash,
+    legacyId: prevState?.legacyId,
   };
 
   writeFileAtomic(artifactStatePath(sessionId, stateDir), JSON.stringify(nextState, null, 2) + "\n");
@@ -242,13 +304,15 @@ export function appendMemoryEntry(
   memoryFile: string,
   section: MemorySection,
   text: string,
+  /** Stable ID kept in a comment, so the entry can be found after the user edits its text. */
+  id?: string,
 ): void {
   const cleaned = text.trim();
   if (!cleaned) throw new Error("Memory entry text cannot be empty");
 
   const heading = SECTION_HEADINGS[section];
   const stamp = new Date().toISOString().slice(0, 10);
-  const bullet = `- [${stamp}] ${cleaned}`;
+  const bullet = `- [${stamp}] ${cleaned}${id ? ` <!-- ${id} -->` : ""}`;
 
   let content = "";
   try {
@@ -282,7 +346,57 @@ export function appendMemoryEntry(
   writeFileAtomic(memoryFile, `${lines.join("\n").trimEnd()}\n`);
 }
 
+/** Tag an entry that no longer applies, keeping it readable. */
+export function markMemoryEntrySuperseded(memoryFile: string, id: string): void {
+  const marker = ` <!-- ${id} -->`;
+  const content = fs.readFileSync(memoryFile, "utf8");
+  writeFileAtomic(memoryFile, content.replace(marker, () => ` (superseded)${marker}`));
+}
+
+const ENTRY_ID = /<!-- ((?:dec|note)-[0-9a-f]+) -->/;
+
+export function memoryEntryIds(content: string): string[] {
+  return Array.from(content.matchAll(new RegExp(ENTRY_ID, "g")), (match) => match[1]!);
+}
+
+/**
+ * Memory with hidden entries blanked, so that line numbers still match the file. An entry runs
+ * from its bullet to the next bullet or heading, because users may edit one into several lines.
+ */
+export function filterMemory(content: string, hidden: (entryId: string) => boolean): string {
+  const lines = content.split("\n");
+  let start = -1;
+  const close = (end: number) => {
+    if (start !== -1 && memoryEntryIds(lines.slice(start, end).join("\n")).some(hidden)) lines.fill("", start, end);
+    start = -1;
+  };
+  for (let i = 0; i < lines.length; i++) {
+    if (!/^(?:- |#)/.test(lines[i]!)) continue;
+    close(i);
+    if (lines[i]!.startsWith("- ")) start = i;
+  }
+  close(lines.length);
+  return lines.join("\n");
+}
+
+/** Update the copy of memory.md that agents read. Returns its path. */
+export function writeMemoryView(stateDir: string, id: string, hidden: (entryId: string) => boolean): string {
+  const view = memoryViewPath(id, stateDir);
+  const memory = memoryMarkdownPath(id, stateDir);
+  if (fs.existsSync(memory)) writeFileAtomic(view, filterMemory(fs.readFileSync(memory, "utf8"), hidden));
+  return view;
+}
+
+/** Delete what a page showed. What the user and agents concluded stays in memory.md. */
+export function deleteCaptures(stateDir: string, id: string): void {
+  for (const name of ["context.md", "context.json", "delta.md", "prev-context.txt", "prompt.txt", "memory.view.md"]) {
+    fs.rmSync(path.join(artifactDir(id, stateDir), name), { force: true });
+  }
+}
+
 export interface RecallHit {
+  /** IDs of the saved entries this text may belong to. */
+  entryIds: string[];
   source: string;
   file: string;
   line: number;
@@ -293,6 +407,8 @@ export function recallAcrossState(
   stateDir: string,
   query: string,
   limit = 20,
+  /** The searchable part of `<artifact directory>/<file>` or `workstream/<file>`; null for none. */
+  view: (source: string, content: string) => string | null = (_source, content) => content,
 ): RecallHit[] {
   const terms = query
     .trim()
@@ -335,12 +451,13 @@ export function recallAcrossState(
   const hits: RecallHit[] = [];
 
   for (const cand of candidates) {
-    let raw: string;
+    let raw: string | null;
     try {
-      raw = fs.readFileSync(cand.file, "utf8");
+      raw = view(cand.source, fs.readFileSync(cand.file, "utf8"));
     } catch {
       continue;
     }
+    if (raw === null) continue;
     const lines = raw.split(/\r?\n/);
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i]!;
@@ -350,7 +467,9 @@ export function recallAcrossState(
           source: cand.source,
           file: cand.file,
           line: i + 1,
-          text: line.trim().slice(0, 220),
+          text: line.replace(ENTRY_ID, "").trim().slice(0, 220),
+          // A line without an ID may continue an entry the user split up.
+          entryIds: ENTRY_ID.test(line) ? memoryEntryIds(line) : memoryEntryIds(raw),
         });
         if (hits.length >= limit) return hits;
       }

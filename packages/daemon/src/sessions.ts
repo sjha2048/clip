@@ -3,7 +3,6 @@ import { Terminal, type ITerminalAddon } from "@xterm/headless";
 import { SerializeAddon } from "@xterm/addon-serialize";
 import {
   MAX_OUT_CHUNK_BYTES,
-  keyToSessionId,
   type Artifact,
   type HarnessDescriptor,
   type LocalRepoDescriptor,
@@ -24,10 +23,14 @@ import {
 } from "./config.ts";
 import { writeArtifactContext } from "./context.ts";
 import { fetchPrThreads } from "./github.ts";
+import { RUN_KEY_PREFIX, type TerminalHost, type TerminalSpec } from "./harness/index.ts";
+import { taskIdToUuid } from "./harness/pty-adapters.ts";
+import { artifactDirId, siblingKey } from "./identity.ts";
 import { ensureCliLauncher } from "./install-host.ts";
-import { recordVisitAndComputeDelta } from "./memory.ts";
+import { recordVisitAndComputeDelta, terminalId, writeMemoryView } from "./memory.ts";
 import { binDir, ensureDir, prWorktreePath, workspaceDir } from "./paths.ts";
 import { getPinnedRepo, setPinnedRepo } from "./pins.ts";
+import type { Access } from "./recall.ts";
 import { listLocalRepos, matchLocalRepo } from "./repo-match.ts";
 import {
   getWorkstreamForArtifact,
@@ -77,6 +80,21 @@ interface ManagedSession {
   sinks: Set<ClientSink>;
   disposed: boolean;
 }
+
+type SpawnSpec = TerminalSpec &
+  Pick<
+    ManagedSession,
+    | "cols"
+    | "rows"
+    | "repoRoot"
+    | "worktreePath"
+    | "contextFile"
+    | "memoryFile"
+    | "deltaFile"
+    | "workstream"
+    | "artifact"
+    | "context"
+  >;
 
 const REPLAYED_DEC_MODES = [1000, 1002, 1003, 1004, 1006, 1007, 2004] as const;
 
@@ -161,11 +179,15 @@ export function chunkUtf8(str: string, maxBytes: number): string[] {
   return chunks;
 }
 
-export class SessionManager {
+export class SessionManager implements TerminalHost {
   private readonly stateDir: string;
   private readonly catalog: HarnessCatalog;
   private readonly sessions = new Map<string, ManagedSession>();
   private readonly prHeadRefs = new Map<string, string>();
+  /** Processes told to stop, including ones already removed from `sessions`. */
+  private readonly stopping = new Set<Promise<unknown>>();
+  /** What the user has removed access to. */
+  access: () => Access = () => ({ revoked: () => false, hidden: () => false });
 
   constructor(stateDir: string, harness?: HarnessConfig) {
     this.stateDir = stateDir;
@@ -199,9 +221,9 @@ export class SessionManager {
     workstreamName: string | null,
     artifact?: Artifact,
   ): WorkstreamInfo[] {
-    const sessionId = keyToSessionId(key);
     const existing = this.sessions.get(key);
     const resolvedArtifact = artifact ?? existing?.artifact;
+    const sessionId = artifactDirId(key);
     const { affectedKeys } = linkArtifactToWorkstream(
       this.stateDir,
       {
@@ -219,7 +241,7 @@ export class SessionManager {
     for (const affectedKey of affectedKeys) {
       const live = this.sessions.get(affectedKey);
       if (!live) continue;
-      const ws = getWorkstreamForArtifact(this.stateDir, affectedKey);
+      const ws = this.workstreamFor(affectedKey);
       live.workstream = ws?.id;
       const { contextFile } = writeArtifactContext(this.stateDir, live.sessionId, {
         key: affectedKey,
@@ -234,6 +256,22 @@ export class SessionManager {
     }
 
     return listWorkstreamsStore(this.stateDir);
+  }
+
+  /** An item's workstream without entries the user removed access to. */
+  private workstreamFor(key: string): WorkstreamInfo | undefined {
+    const workstream = getWorkstreamForArtifact(this.stateDir, key);
+    if (!workstream) return undefined;
+    const { revoked } = this.access();
+    return { ...workstream, artifacts: workstream.artifacts.filter((a) => !revoked([siblingKey(a)])) };
+  }
+
+  /** End terminals on pages the user removed access to; their agents have already read them. */
+  closeRevoked(): void {
+    const { revoked } = this.access();
+    for (const key of Array.from(this.sessions.keys())) {
+      if (revoked([key])) this.kill(key);
+    }
   }
 
   private resolveHarness(id?: string): HarnessConfig {
@@ -284,7 +322,7 @@ export class SessionManager {
     if (res.pr.headRefName) {
       this.prHeadRefs.set(key, res.pr.headRefName);
     }
-    const sessionId = keyToSessionId(key);
+    const sessionId = terminalId(this.stateDir, artifactDirId(key));
     const worktree = getWorktreeStatus(prWorktreePath(sessionId, this.stateDir), env);
     return { threads: res.threads, worktree };
   }
@@ -333,7 +371,7 @@ export class SessionManager {
       );
     }
 
-    const sessionId = keyToSessionId(key);
+    const sessionId = terminalId(this.stateDir, artifactDirId(key));
     let headRef = this.prHeadRefs.get(key);
     if (!headRef) {
       try {
@@ -387,9 +425,9 @@ export class SessionManager {
     opts: AttachOptions & { force?: boolean },
   ): Promise<void> {
     const { key } = opts;
-    const sessionId = keyToSessionId(key);
     const prev = this.sessions.get(key);
     const artifact = opts.artifact ?? prev?.artifact;
+    const sessionId = terminalId(this.stateDir, artifactDirId(key));
     const repoRoot =
       prev?.repoRoot ??
       getPinnedRepo(this.stateDir, key) ??
@@ -416,9 +454,11 @@ export class SessionManager {
   }
 
   updateContext(key: string, artifact: Artifact | undefined, context: PageContext): void {
-    const sessionId = keyToSessionId(key);
+    const access = this.access();
+    if (access.revoked([key])) return;
     const existing = this.sessions.get(key);
     const mergedArtifact = artifact ?? existing?.artifact;
+    const sessionId = artifactDirId(key);
     if (existing) {
       existing.artifact = mergedArtifact;
       existing.context = context;
@@ -430,7 +470,8 @@ export class SessionManager {
       repoRoot: existing?.repoRoot,
       countVisit: false,
     });
-    const ws = getWorkstreamForArtifact(this.stateDir, key);
+    visit.memoryFile = writeMemoryView(this.stateDir, sessionId, access.hidden);
+    const ws = this.workstreamFor(key);
     const { contextFile } = writeArtifactContext(this.stateDir, sessionId, {
       key,
       artifact: mergedArtifact,
@@ -452,11 +493,14 @@ export class SessionManager {
     const key = opts.key;
     const cols = clampCols(opts.cols);
     const rows = clampRows(opts.rows);
-    const sessionId = keyToSessionId(key);
-
+    const access = this.access();
+    if (access.revoked([key])) {
+      throw new Error("You removed Clip's access to this page. To use it again, run: clip restore <page-url>");
+    }
     const existing = this.sessions.get(key);
+    const sessionId = artifactDirId(key);
     if (existing && existing.alive && !existing.disposed) {
-      const ws = getWorkstreamForArtifact(this.stateDir, key);
+      const ws = this.workstreamFor(key);
       existing.workstream = ws?.id;
       if (opts.artifact || opts.context) {
         if (opts.artifact) existing.artifact = opts.artifact;
@@ -468,6 +512,7 @@ export class SessionManager {
           repoRoot: existing.repoRoot,
           countVisit: true,
         });
+        visit.memoryFile = writeMemoryView(this.stateDir, sessionId, access.hidden);
         existing.memoryFile = visit.memoryFile;
         existing.deltaFile = visit.deltaFile;
         const { contextFile } = writeArtifactContext(this.stateDir, sessionId, {
@@ -519,6 +564,9 @@ export class SessionManager {
       }
     }
 
+    // Task runs are started by the runtime; attaching must never start another one.
+    if (key.startsWith(RUN_KEY_PREFIX)) throw new Error("That run is no longer in a terminal.");
+
     if (existing) {
       this.disposeSession(existing);
       if (this.sessions.get(key) === existing) {
@@ -527,25 +575,27 @@ export class SessionManager {
     }
 
     const harness = this.resolveHarness(opts.harness);
+    const visit = recordVisitAndComputeDelta(this.stateDir, sessionId, {
+      key,
+      artifact: opts.artifact,
+      context: opts.context,
+      countVisit: true,
+    });
+    visit.memoryFile = writeMemoryView(this.stateDir, sessionId, access.hidden);
+    // After the visit is recorded, which brings over an earlier version's pin and session.
+    const harnessSessionId = terminalId(this.stateDir, sessionId);
     const pinnedRepo = getPinnedRepo(this.stateDir, key);
     const repoRoot =
       pinnedRepo ??
       (opts.artifact?.repo ? matchLocalRepo(opts.artifact.repo, this.stateDir) : undefined);
-    const existingWt = getWorktreeStatus(prWorktreePath(sessionId, this.stateDir), resolveShellEnv());
+    const existingWt = getWorktreeStatus(prWorktreePath(harnessSessionId, this.stateDir), resolveShellEnv());
     const cwd = opts.cwd
       ? path.resolve(opts.cwd)
       : existingWt?.path ?? repoRoot ?? workspaceDir(sessionId, this.stateDir);
     const activeWorktreePath = existingWt && cwd === existingWt.path ? existingWt.path : undefined;
     ensureDir(cwd);
 
-    const visit = recordVisitAndComputeDelta(this.stateDir, sessionId, {
-      key,
-      artifact: opts.artifact,
-      context: opts.context,
-      repoRoot,
-      countVisit: true,
-    });
-    const ws = getWorkstreamForArtifact(this.stateDir, key);
+    const ws = this.workstreamFor(key);
     const { contextFile, promptFile } = writeArtifactContext(this.stateDir, sessionId, {
       key,
       artifact: opts.artifact,
@@ -558,7 +608,8 @@ export class SessionManager {
 
     const resolvedArgs = harness.args.map((arg) =>
       arg
-        .replaceAll("{sessionId}", sessionId)
+        .replaceAll("{sessionId}", harnessSessionId)
+        .replaceAll("{sessionUuid}", taskIdToUuid(harnessSessionId))
         .replaceAll("{workspace}", cwd)
         .replaceAll("{promptFile}", promptFile)
         .replaceAll("{contextFile}", contextFile),
@@ -577,6 +628,7 @@ export class SessionManager {
       COLORTERM: "truecolor",
       CLIP_STATE_DIR: this.stateDir,
       CLIP_ARTIFACT_KEY: key,
+      CLIP_ARTIFACT_ID: sessionId,
       CLIP_ARTIFACT_KIND: opts.artifact?.kind ?? "scratch",
       CLIP_CONTEXT_FILE: contextFile,
       CLIP_MEMORY_FILE: visit.memoryFile,
@@ -600,6 +652,41 @@ export class SessionManager {
       env.CLIP_WORKSTREAM_FILE = ws.memoryFile;
     }
 
+    this.spawnSession(
+      {
+        key,
+        sessionId,
+        harness: harness.id,
+        cwd,
+        repoRoot,
+        worktreePath: activeWorktreePath,
+        contextFile,
+        memoryFile: visit.memoryFile,
+        deltaFile: visit.deltaFile,
+        workstream: ws?.id,
+        artifact: opts.artifact,
+        context: opts.context,
+        cols,
+        rows,
+        command: [harness.command, ...resolvedArgs],
+        env,
+      },
+      { sink },
+    );
+  }
+
+  startTerminal(spec: TerminalSpec, onExit: (code: number) => void): void {
+    this.spawnSession(
+      { ...spec, cols: 120, rows: 36, env: { ...spec.env, TERM: "xterm-256color", COLORTERM: "truecolor" } },
+      { onExit },
+    );
+  }
+
+  private spawnSession(
+    { command, env, ...info }: SpawnSpec,
+    { sink, onExit }: { sink?: ClientSink; onExit?: (code: number) => void },
+  ): void {
+    const { key, cols, rows, cwd } = info;
     const headless = new Terminal({
       cols,
       rows,
@@ -612,7 +699,7 @@ export class SessionManager {
     let session!: ManagedSession;
     const earlyChunks: string[] = [];
 
-    const proc = Bun.spawn([harness.command, ...resolvedArgs], {
+    const proc = Bun.spawn(command, {
       cwd,
       env,
       terminal: {
@@ -640,20 +727,7 @@ export class SessionManager {
     });
 
     session = {
-      key,
-      sessionId,
-      harness: harness.id,
-      cwd,
-      repoRoot,
-      worktreePath: activeWorktreePath,
-      contextFile,
-      memoryFile: visit.memoryFile,
-      deltaFile: visit.deltaFile,
-      workstream: ws?.id,
-      artifact: opts.artifact,
-      context: opts.context,
-      cols,
-      rows,
+      ...info,
       createdAt: Date.now(),
       proc,
       pid: proc.pid,
@@ -698,21 +772,27 @@ export class SessionManager {
             safeSend(subscriber, exitMsg);
           }
         }
+        // A finished run's terminal is never joined again, so release its scrollback.
+        if (key.startsWith(RUN_KEY_PREFIX) && this.sessions.get(key) === session) this.kill(key);
+        onExit?.(code);
       })
       .catch(() => {
         session.alive = false;
         session.pid = null;
       });
 
-    safeSend(sink, {
-      type: "attached",
-      session: this.toInfo(session),
-      reattached: false,
-    });
-    session.sinks.add(sink);
+    if (sink) {
+      safeSend(sink, {
+        type: "attached",
+        session: this.toInfo(session),
+        reattached: false,
+      });
+      session.sinks.add(sink);
+    }
     for (const early of earlyChunks) {
       trackDecPrivateModes(session, early);
       session.headless.write(early);
+      if (!sink) continue;
       for (const piece of chunkUtf8(early, MAX_OUT_CHUNK_BYTES)) {
         safeSend(sink, { type: "out", key, data: piece });
       }
@@ -758,6 +838,10 @@ export class SessionManager {
     const session = this.sessions.get(key);
     if (!session) return;
     this.sessions.delete(key);
+    if (session.alive && key.startsWith(RUN_KEY_PREFIX)) {
+      // Disposal silences the terminal, and `clip attach` waits for this message to return.
+      for (const subscriber of session.sinks) safeSend(subscriber, { type: "exit", key, code: 130 });
+    }
     this.disposeSession(session);
   }
 
@@ -784,10 +868,11 @@ export class SessionManager {
     return Array.from(this.sessions.values(), (s) => this.toInfo(s));
   }
 
-  shutdownAll(): void {
-    for (const key of Array.from(this.sessions.keys())) {
-      this.kill(key);
-    }
+  /** Resolves once every terminal's process is gone. */
+  async shutdownAll(): Promise<void> {
+    const sessions = Array.from(this.sessions.values());
+    for (const { key } of sessions) this.kill(key);
+    await Promise.all(this.stopping);
   }
 
   private disposeSession(session: ManagedSession): void {
@@ -815,6 +900,8 @@ export class SessionManager {
       } catch {
         // Ignore if already exited.
       }
+      const stopped: Promise<unknown> = session.proc.exited.finally(() => this.stopping.delete(stopped));
+      this.stopping.add(stopped);
       const killTimer = setTimeout(() => {
         try {
           session.proc.kill("SIGKILL");

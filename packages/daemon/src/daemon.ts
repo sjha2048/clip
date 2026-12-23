@@ -1,7 +1,13 @@
 import fs from "node:fs";
 import type { Socket } from "bun";
 import { isClientMessage, type ClientMessage, type ServerMessage } from "@clip/shared";
+import { loadHarnessCatalog, loadRunMode, resolveShellEnv } from "./config.ts";
+import { PiTerminalAdapter, type HarnessAdapter } from "./harness/index.ts";
+import { refreshHostLauncher } from "./install-host.ts";
+import { DaemonLock } from "./lock.ts";
 import { ensureDir, getStateDir, pidPath, socketPath } from "./paths.ts";
+import { PtyManager } from "./pty-manager.ts";
+import { TaskRuntime } from "./runtime.ts";
 import { SessionManager, type ClientSink } from "./sessions.ts";
 
 interface SocketState {
@@ -13,6 +19,15 @@ interface SocketState {
 }
 
 const encoder = new TextEncoder();
+/** A client this far behind is not reading; keeping its backlog would grow without limit. */
+const MAX_CLIENT_BACKLOG_BYTES = 32 * 1024 * 1024;
+/** How long to wait for a daemon that is still stopping its agents. */
+const PREDECESSOR_WAIT_MS = 12_000;
+
+/** Text cut inside an emoji is not valid Unicode, and strict JSON readers reject the whole line. */
+function wellFormed(_key: string, value: unknown): unknown {
+  return typeof value === "string" && !value.isWellFormed() ? value.toWellFormed() : value;
+}
 
 function flushPending(socket: Socket<SocketState>): void {
   const state = socket.data;
@@ -64,18 +79,11 @@ export function canConnectUnix(sock: string, timeoutMs = 500): Promise<boolean> 
   return promise;
 }
 
-function isPidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 export interface StartDaemonOptions {
   stateDir?: string;
   registerSignals?: boolean;
+  /** Replaces the installed agents, for tests. */
+  harnessAdapters?: Map<string, HarnessAdapter>;
 }
 
 export type StartDaemonResult =
@@ -86,7 +94,9 @@ export type StartDaemonResult =
       socketPath: string;
       pidPath: string;
       manager: SessionManager;
-      stop: () => void;
+      ptyManager: PtyManager;
+      runtime: TaskRuntime;
+      stop: () => Promise<void>;
     };
 
 export async function startDaemon(opts: StartDaemonOptions = {}): Promise<StartDaemonResult> {
@@ -96,16 +106,16 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<StartD
   const sock = socketPath(stateDir);
   const pidFile = pidPath(stateDir);
 
-  // Single-instance check: require both live PID and connectable socket.
-  try {
-    const existingPid = Number.parseInt(fs.readFileSync(pidFile, "utf8").trim(), 10);
-    if (Number.isInteger(existingPid) && existingPid > 0 && isPidAlive(existingPid)) {
-      if (await canConnectUnix(sock)) {
-        return { alreadyRunning: true, stateDir, socketPath: sock, pidPath: pidFile };
-      }
-    }
-  } catch {
-    // No readable pid file; continue startup.
+  // The socket check also finds daemons from versions that did not take the lock.
+  const deadline = Date.now() + PREDECESSOR_WAIT_MS;
+  let lock: DaemonLock | undefined;
+  while (!lock) {
+    if (await canConnectUnix(sock)) return { alreadyRunning: true, stateDir, socketPath: sock, pidPath: pidFile };
+    lock = DaemonLock.tryAcquire(stateDir);
+    if (lock) break;
+    // Its owner is starting, or still stopping agents that hold our sessions.
+    if (Date.now() > deadline) throw new Error("Another Clip daemon is running but does not respond.");
+    await Bun.sleep(100);
   }
 
   try {
@@ -117,9 +127,151 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<StartD
   fs.writeFileSync(pidFile, `${process.pid}\n`, { mode: 0o600 });
 
   const manager = new SessionManager(stateDir);
+  refreshHostLauncher(stateDir);
+
+  const env = resolveShellEnv();
+  const pi = loadHarnessCatalog(stateDir, env).harnesses.find((h) => h.id === "pi")?.command;
+  const piOptions = { env, executablePath: pi && pi !== "pi" ? pi : undefined };
+  const runtime = new TaskRuntime({
+    stateDir,
+    harnessAdapters: opts.harnessAdapters,
+    terminalAdapters: new Map([["pi", new PiTerminalAdapter(manager, piOptions)]]),
+    defaultMode: loadRunMode(stateDir),
+    piOptions,
+  });
+  manager.access = () => runtime.store.access();
+  const ptyManager = new PtyManager({ stateDir, runtime });
+  const subscriptions = new Map<ClientSink, () => void>();
+  const ptySubscriptions = new Map<ClientSink, () => void>();
+
+  /** Reply to one request, tagging failures so the client can match them. */
+  const respond = async (
+    sink: ClientSink,
+    ids: { invocationId?: string; submissionId?: string; taskId?: string },
+    work: () => Promise<ServerMessage> | ServerMessage,
+  ): Promise<void> => {
+    try {
+      sink(await work());
+    } catch (err) {
+      sink({ type: "error", ...ids, message: err instanceof Error ? err.message : String(err) });
+    }
+  };
+
+  const closeClient = (sink: ClientSink): void => {
+    manager.detachAll(sink);
+    ptyManager.detachAll(sink);
+    runtime.companions.unregister(sink);
+    subscriptions.get(sink)?.();
+    subscriptions.delete(sink);
+    ptySubscriptions.get(sink)?.();
+    ptySubscriptions.delete(sink);
+  };
 
   const handleMessage = (sink: ClientSink, msg: ClientMessage): void => {
     switch (msg.type) {
+      case "invoke":
+      case "menu_status":
+        // The desktop shell sends these; other clients should not receive task updates.
+        if (!subscriptions.has(sink)) subscriptions.set(sink, runtime.subscribe(sink));
+        if (!ptySubscriptions.has(sink)) ptySubscriptions.set(sink, ptyManager.subscribe(sink));
+        if (msg.type === "menu_status") {
+          void respond(sink, {}, () => ({ type: "menu_status", status: runtime.getMenuStatus() }));
+          break;
+        }
+        void respond(sink, { invocationId: msg.invocationId, taskId: msg.taskId }, async () => ({
+          type: "invoked",
+          result: await runtime.invoke(msg.invocationId, msg),
+        }));
+        break;
+      case "refresh_source":
+        void respond(sink, { invocationId: msg.invocationId, taskId: msg.taskId }, async () => ({
+          type: "invoked",
+          result: await runtime.refreshSource(msg.invocationId, msg.taskId, msg.snapshot),
+        }));
+        break;
+      case "submit_prompt":
+        void respond(sink, { submissionId: msg.submissionId, taskId: msg.taskId }, async () => {
+          const run = await runtime.submitPrompt(msg);
+          return { type: "run_accepted", submissionId: msg.submissionId, taskId: run.taskId, run };
+        });
+        break;
+      case "answer_request":
+        void respond(sink, { taskId: msg.taskId }, async () => ({
+          type: "run_updated",
+          taskId: msg.taskId,
+          run: await runtime.answerRequest(msg.taskId, msg.runId, msg.requestId, msg.answer),
+        }));
+        break;
+      case "cancel_run":
+        void respond(sink, { taskId: msg.taskId }, async () => ({
+          type: "run_updated",
+          taskId: msg.taskId,
+          run: await runtime.cancelRun(msg.taskId, msg.runId),
+        }));
+        break;
+      case "acknowledge_changes":
+        void respond(sink, { taskId: msg.taskId }, () => {
+          runtime.acknowledgeChanges(msg.taskId);
+          return { type: "task_detail", ...runtime.getTaskDetail(msg.taskId) };
+        });
+        break;
+      case "decide_decision":
+        void respond(sink, { taskId: msg.taskId }, () => {
+          runtime.decideDecision(msg.taskId, msg.decisionId, msg.decision, msg.text);
+          return { type: "task_detail", ...runtime.getTaskDetail(msg.taskId) };
+        });
+        break;
+      case "record_memory":
+        void respond(sink, { taskId: msg.taskId }, () => {
+          runtime.recordMemory(msg.taskId, msg.entry, msg.runId);
+          return { type: "task_detail", ...runtime.getTaskDetail(msg.taskId) };
+        });
+        break;
+      case "get_task":
+        void respond(sink, { taskId: msg.taskId }, () => ({
+          type: "task_detail",
+          ...runtime.getTaskDetail(msg.taskId),
+        }));
+        break;
+      case "preview_brief":
+        void respond(sink, { taskId: msg.taskId }, () => ({
+          type: "brief_preview",
+          taskId: msg.taskId,
+          brief: runtime.previewBrief(msg.taskId),
+        }));
+        break;
+      case "notification_open":
+        void respond(sink, {}, () => ({ type: "task_detail", ...runtime.openNotification(msg.notificationId) }));
+        break;
+      case "notification_dismiss":
+        runtime.dismissNotification(msg.notificationId);
+        break;
+      case "recall_query":
+        void respond(sink, { taskId: msg.taskId }, () => ({
+          type: "recall_results",
+          query: msg.query,
+          results: runtime.searchRecall(msg.query, msg.taskId, msg.limit, msg.linkedOnly),
+        }));
+        break;
+      case "revoke_source":
+      case "restore_source":
+        void respond(sink, {}, () => {
+          if (msg.type === "revoke_source") {
+            runtime.revokeSource(msg.sourceKey);
+            manager.closeRevoked();
+            ptyManager.closeRevoked(msg.sourceKey);
+          } else {
+            runtime.restoreSource(msg.sourceKey);
+          }
+          return { type: "menu_status", status: runtime.getMenuStatus() };
+        });
+        break;
+      case "companion_hello":
+        runtime.companions.register(sink, msg.profile);
+        break;
+      case "capture_result":
+        runtime.companions.resolve(sink, msg.requestId, msg.capture);
+        break;
       case "attach":
         void manager.attach(sink, msg).catch((err) => {
           sink({
@@ -225,10 +377,12 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<StartD
         break;
       case "notify_approvals":
         manager.broadcastApprovals(msg.key);
+        runtime.announceApprovals(msg.key);
         break;
       case "approval_decide":
         try {
           const approvals = manager.decideApproval(msg.key, msg.id, msg.decision);
+          runtime.announceApprovals(msg.key);
           sink({ type: "approvals", key: msg.key, approvals });
         } catch (err) {
           sink({
@@ -237,6 +391,36 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<StartD
             message: err instanceof Error ? err.message : String(err),
           });
         }
+        break;
+      case "pty_attach":
+        if (!ptySubscriptions.has(sink)) ptySubscriptions.set(sink, ptyManager.subscribe(sink));
+        void ptyManager.attach(sink, msg).catch((err) => {
+          sink({
+            type: "error",
+            taskId: msg.taskId,
+            message: err instanceof Error ? err.message : String(err),
+          });
+        });
+        break;
+      case "pty_detach":
+        ptyManager.detach(sink, msg.taskId);
+        break;
+      case "pty_input": {
+        const res = ptyManager.input(msg.taskId, msg.data, msg.encoding);
+        if (!res.ok) {
+          sink({ type: "error", taskId: msg.taskId, message: res.error });
+        }
+        break;
+      }
+      case "pty_resize":
+        ptyManager.resize(msg.taskId, msg.cols, msg.rows);
+        break;
+      case "pty_kill":
+        ptyManager.kill(msg.taskId);
+        break;
+      case "pty_list":
+        if (!ptySubscriptions.has(sink)) ptySubscriptions.set(sink, ptyManager.subscribe(sink));
+        sink({ type: "pty_sessions", sessions: ptyManager.list() });
         break;
       case "ping":
         sink({ type: "pong" });
@@ -255,8 +439,11 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<StartD
           pending: [],
           sink: (msg: ServerMessage) => {
             if (state.closed) return;
-            state.pending.push(encoder.encode(`${JSON.stringify(msg)}\n`));
+            state.pending.push(encoder.encode(`${JSON.stringify(msg, wellFormed)}\n`));
             flushPending(socket);
+            if (state.pending.length < 2) return;
+            const backlog = state.pending.reduce((bytes, chunk) => bytes + chunk.byteLength, 0);
+            if (backlog > MAX_CLIENT_BACKLOG_BYTES) socket.terminate();
           },
         };
         socket.data = state;
@@ -297,14 +484,14 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<StartD
         if (socket.data) {
           socket.data.closed = true;
           socket.data.pending.length = 0;
-          manager.detachAll(socket.data.sink);
+          closeClient(socket.data.sink);
         }
       },
       error(socket) {
         if (socket.data) {
           socket.data.closed = true;
           socket.data.pending.length = 0;
-          manager.detachAll(socket.data.sink);
+          closeClient(socket.data.sink);
         }
       },
     },
@@ -318,23 +505,23 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<StartD
 
   let stopped = false;
   const onSignal = () => {
-    stop();
-    process.exit(0);
+    void stop().finally(() => process.exit(0));
   };
 
-  const stop = () => {
+  const stop = async (): Promise<void> => {
     if (stopped) return;
     stopped = true;
     if (opts.registerSignals) {
       process.off("SIGINT", onSignal);
       process.off("SIGTERM", onSignal);
     }
-    manager.shutdownAll();
     try {
       server.stop(true);
     } catch {
       // Ignore stop errors.
     }
+    ptyManager.closeAll();
+    await Promise.all([manager.shutdownAll(), runtime.shutdown()]);
     try {
       fs.unlinkSync(sock);
     } catch {
@@ -345,6 +532,8 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<StartD
     } catch {
       // Ignore if already removed.
     }
+    // Last, so that no other daemon starts while our agents still hold their sessions.
+    lock.release();
   };
 
   if (opts.registerSignals) {
@@ -358,6 +547,8 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<StartD
     socketPath: sock,
     pidPath: pidFile,
     manager,
+    ptyManager,
+    runtime,
     stop,
   };
 }

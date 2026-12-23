@@ -1,0 +1,1122 @@
+import AppKit
+
+/// State for one opening of the panel. Replies are only applied to the invocation that asked.
+@MainActor
+final class Invocation {
+    let id = UUID().uuidString.lowercased()
+    let appName: String
+    let bundleId: String?
+    /// Set when opened for one specific task (menu bar / notification): nothing is captured.
+    let requestedTaskId: String?
+    var returnUrl: String?
+    var capture: Capture?
+    var result: InvocationResult?
+    var task: DurableTask?
+    /// Return was pressed before binding finished.
+    var queued = false
+    var queuedPrompt: String?
+    var bindingError: String?
+    var bindingAttempt = 0
+
+    init(app: NSRunningApplication?, requestedTaskId: String? = nil) {
+        appName = app?.localizedName ?? "Scratch"
+        bundleId = app?.bundleIdentifier
+        self.requestedTaskId = requestedTaskId
+    }
+
+    init(appName: String) {
+        self.appName = appName
+        bundleId = nil
+        requestedTaskId = nil
+    }
+
+    var boundTaskId: String? { task?.taskId ?? requestedTaskId ?? result?.task.taskId }
+
+    var captureURL: String? {
+        if case .tab(let url, _) = capture { return url }
+        return returnUrl ?? task?.returnUrl
+    }
+
+    var captureTitle: String? {
+        if case .tab(_, let title) = capture, !title.isEmpty { return title }
+        return task?.label
+    }
+}
+
+@MainActor
+final class PanelController: NSObject, NSTextViewDelegate, NSWindowDelegate {
+    private static let compactWidth: CGFloat = 640
+    private static let adeWidth: CGFloat = 960
+    private static let adeHeight: CGFloat = 640
+    private static let dockWidth: CGFloat = 560
+    private static let railWidth: CGFloat = 210
+    private static let padding: CGFloat = 14
+    private static let inputInset: CGFloat = 4
+
+    let panel = ClipPanel(width: PanelController.compactWidth)
+    /// Nil in benchmark mode: no capture and no daemon traffic.
+    private let daemon: DaemonSending?
+    /// Set by `--render-states`: the views are filled but no window is ever shown.
+    var offscreen = false
+    var fixtureSource: (appName: String, capture: Capture?)?
+    var onBackgroundFailure: (_ message: String, _ taskId: String) -> Void = { _, _ in }
+
+    private var current = Invocation(app: nil)
+    private var previousApp: NSRunningApplication?
+    var frontmostApplication: () -> NSRunningApplication? = { NSWorkspace.shared.frontmostApplication }
+    var clipboardText: () -> String? = { NSPasteboard.general.string(forType: .string) }
+
+    private var expanded = false {
+        didSet { panel.passEscapeToContent = expanded }
+    }
+    private var isDocked = false
+    private var showRail = true
+    private var savedAdeFrame: NSRect?
+    private var notice: String?
+
+    private var ptySessions: [PtySessionInfo] = []
+    private var activePtyTaskId: String?
+    private var activeTitle: String = ""
+    private var activeUrl: String?
+    private var activeRepoRoot: String?
+    private var activeCwd: String?
+    private var activeHarness: String?
+    private var clipboardResetTask: Task<Void, Never>?
+
+    // Views, built once so that opening is warm.
+    private let sessionRail = SessionRailView()
+    private var railWidthConstraint: NSLayoutConstraint!
+    private let mainArea = NSView()
+
+    // Compact mode views
+    private let compactContainer = NSView()
+    private let compactHeaderRow = NSStackView()
+    private let compactSourceLabel = Views.label(13, weight: .semibold)
+    private let compactTitleLabel = Views.label(12.5, weight: .regular, color: Palette.secondary)
+    private let compactCoverageLabel = Views.label(12, weight: .regular, color: Palette.secondary)
+    private var compactOpenAdeButton: ActionButton!
+    private let compactColumn = Views.column(spacing: 10)
+    let textView = PromptTextView(frame: NSRect(x: 0, y: 0, width: PanelController.compactWidth - 28, height: 33))
+    private let inputScroll = NSScrollView()
+    private var inputHeight: NSLayoutConstraint!
+    private let statusLabel = Views.wrapping(11.5, color: Palette.secondary, lines: 3, weight: .regular)
+    private let statusIcon = NSImageView()
+    private var retryButton: ActionButton!
+    private var statusRow: NSStackView!
+
+    // ADE Overlay mode views (32px top bar + TerminalWebView)
+    private let adeContainer = NSView()
+    private let adeTopBar = NSView()
+    private var railButton: ActionButton!
+    private let badgeLabel = Views.label(12, weight: .medium, color: Palette.primary)
+    private var clipboardButton: ActionButton!
+    private var dockButton: ActionButton!
+    private var closeButton: ActionButton!
+    private let terminalView = TerminalWebView()
+
+    init(daemon: DaemonSending?) {
+        self.daemon = daemon
+        super.init()
+        buildViews()
+
+        panel.delegate = self
+        panel.onEscape = { [weak self] in self?.hide(restoreFocus: true) }
+        panel.onClose = { [weak self] in self?.hide(restoreFocus: true) }
+        panel.onToggleDetails = { [weak self] in self?.toggleDetails() }
+        panel.onToggleRail = { [weak self] in self?.toggleRail() }
+        panel.onToggleWorkspace = { [weak self] in self?.toggleDetails() }
+        panel.onCopy = { [weak self] in
+            guard let self, self.expanded else { return false }
+            self.terminalView.copySelection()
+            return true
+        }
+        panel.onPaste = { [weak self] in
+            guard let self, self.expanded else { return false }
+            return self.pasteClipboardToActivePty()
+        }
+
+        sessionRail.onSelect = { [weak self] session in
+            self?.switchToSession(session)
+        }
+        sessionRail.onNewSession = { [weak self] in
+            self?.createScratchSession()
+        }
+        sessionRail.onKill = { [weak self] taskId in
+            self?.killSession(taskId)
+        }
+
+        terminalView.onReady = { [weak self] cols, rows in
+            guard let self, let taskId = self.activePtyTaskId else { return }
+            self.daemon?.send(.ptyResize(taskId: taskId, cols: cols, rows: rows))
+        }
+        terminalView.onInput = { [weak self] data in
+            guard let self, let taskId = self.activePtyTaskId else { return }
+            self.daemon?.send(.ptyInput(taskId: taskId, data: data, encoding: "utf8"))
+        }
+        terminalView.onBinaryInput = { [weak self] b64 in
+            guard let self, let taskId = self.activePtyTaskId else { return }
+            self.daemon?.send(.ptyInput(taskId: taskId, data: b64, encoding: "base64"))
+        }
+        terminalView.onResize = { [weak self] cols, rows in
+            guard let self, let taskId = self.activePtyTaskId else { return }
+            self.daemon?.send(.ptyResize(taskId: taskId, cols: cols, rows: rows))
+        }
+
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  app.processIdentifier != getpid()
+            else { return }
+            MainActor.assumeIsolated { self?.previousApp = app }
+        }
+
+        render()
+    }
+
+    // MARK: - Window Delegate
+
+    /// Clicking anywhere outside Clip dismisses the overlay without killing background PTY sessions.
+    func windowDidResignKey(_ notification: Notification) {
+        guard !offscreen, panel.isVisible else { return }
+        hide(restoreFocus: false)
+    }
+
+    /// True when the overlay is currently open and displaying this PTY session.
+    func isViewing(taskId: String) -> Bool {
+        panel.isVisible && expanded && activePtyTaskId == taskId
+    }
+
+    func windowDidResize(_ notification: Notification) {
+        if expanded, !isDocked, panel.isVisible {
+            savedAdeFrame = panel.frame
+        }
+    }
+
+    // MARK: - Summon / Dismiss
+
+    /// Global hotkey entry point: always toggles open or closed even when xterm.js has focus.
+    func toggle() {
+        if panel.isVisible {
+            hide(restoreFocus: true)
+        } else {
+            present()
+        }
+    }
+
+    var isInputReady: Bool {
+        panel.isKeyWindow && panel.firstResponder === textView && textView.isEditable
+    }
+
+    /// Hotkey / menu entry point.
+    func present() {
+        if panel.isVisible {
+            if panel.isKeyWindow {
+                if expanded { terminalView.focusTerminal() } else { panel.makeFirstResponder(textView) }
+                return
+            }
+        }
+        rememberPreviousApp()
+        let invocation = fixtureSource.map { Invocation(appName: $0.appName) } ?? Invocation(app: previousApp)
+        current = invocation
+        startCapture(invocation)
+        notice = nil
+        expanded = false
+        setText("")
+        render()
+        showPanel()
+        daemon?.send(.ptyList)
+        if invocation.capture != nil { captureResolved(invocation) }
+    }
+
+    /// Opens a specific task directly in ADE Overlay mode (from menu bar / notification).
+    func open(taskId: String, runId: String?, returnUrl: String?) {
+        rememberPreviousApp()
+        let invocation = Invocation(app: previousApp, requestedTaskId: taskId)
+        invocation.returnUrl = returnUrl
+        current = invocation
+        notice = nil
+        expanded = true
+        setText("")
+        showPanel()
+        daemon?.send(.ptyList)
+        sendInvoke(invocation)
+        let existing = ptySessions.first(where: { $0.taskId == taskId })
+        attachPty(
+            taskId: taskId,
+            prompt: nil,
+            url: existing?.url ?? returnUrl,
+            title: existing?.title ?? taskId,
+            cwd: existing?.cwd,
+            harness: existing?.harness
+        )
+        render()
+    }
+
+    /// Hides the overlay without killing the background PTY session.
+    func hide(restoreFocus: Bool) {
+        guard panel.isVisible else { return }
+        current.queued = false
+        current.queuedPrompt = nil
+        if let taskId = activePtyTaskId {
+            daemon?.send(.ptyDetach(taskId: taskId))
+            activePtyTaskId = nil
+        }
+        panel.orderOut(nil)
+        if restoreFocus { restorePreviousApp() }
+    }
+
+    func toggleDetails() {
+        if expanded {
+            if !isDocked, panel.isVisible { savedAdeFrame = panel.frame }
+            if let taskId = activePtyTaskId {
+                daemon?.send(.ptyDetach(taskId: taskId))
+                activePtyTaskId = nil
+            }
+            expanded = false
+            if !offscreen { positionPanel(forExpanded: false) }
+            render()
+            panel.makeFirstResponder(textView)
+        } else {
+            expanded = true
+            if !offscreen { positionPanel(forExpanded: true) }
+            if let taskId = current.boundTaskId {
+                attachPty(
+                    taskId: taskId,
+                    prompt: nil,
+                    url: current.captureURL,
+                    title: current.captureTitle ?? taskId
+                )
+            }
+            render()
+            if !offscreen { terminalView.focusTerminal() }
+        }
+    }
+
+    private func toggleRail() {
+        guard expanded else { return }
+        showRail.toggle()
+        if isDocked, !offscreen { positionPanel(forExpanded: true) }
+        render()
+        terminalView.fit()
+    }
+
+    private func toggleDock() {
+        if !expanded { expanded = true }
+        isDocked.toggle()
+        if !offscreen { positionPanel(forExpanded: true) }
+        render()
+        terminalView.fit()
+    }
+
+    private var isShown: Bool { offscreen || panel.isVisible }
+
+    private func showPanel() {
+        if offscreen { return }
+        positionPanel(forExpanded: expanded)
+        panel.animationBehavior = .none
+        panel.makeKeyAndOrderFront(nil)
+        if expanded {
+            terminalView.focusTerminal()
+            terminalView.fit()
+        } else {
+            panel.makeFirstResponder(textView)
+        }
+    }
+
+    private func positionPanel(forExpanded: Bool) {
+        guard let screen = NSScreen.main ?? NSScreen.screens.first else { return }
+        let visible = screen.visibleFrame
+        if forExpanded {
+            if isDocked {
+                let desiredWidth = showRail ? Self.dockWidth + Self.railWidth : Self.dockWidth
+                let w = min(desiredWidth, visible.width - 24)
+                let h = visible.height - 24
+                let frame = NSRect(x: visible.maxX - w - 12, y: visible.minY + 12, width: w, height: h)
+                panel.setFrame(frame, display: panel.isVisible)
+            } else if let saved = savedAdeFrame {
+                panel.setFrame(saved, display: panel.isVisible)
+            } else {
+                let w = min(Self.adeWidth, visible.width - 48)
+                let h = min(Self.adeHeight, visible.height - 80)
+                let x = visible.midX - w / 2
+                let y = visible.midY - h / 2
+                panel.setFrame(NSRect(x: x, y: y, width: w, height: h), display: panel.isVisible)
+            }
+        } else {
+            panel.contentView?.layoutSubtreeIfNeeded()
+            let h = max(110, compactColumn.fittingSize.height + compactHeaderRow.fittingSize.height + Self.padding * 2 + 12)
+            let top = visible.maxY - visible.height * 0.18
+            panel.setFrame(
+                NSRect(x: visible.midX - Self.compactWidth / 2, y: top - h, width: Self.compactWidth, height: h),
+                display: panel.isVisible
+            )
+        }
+    }
+
+    private func rememberPreviousApp() {
+        if let front = frontmostApplication(), front.processIdentifier != getpid() {
+            previousApp = front
+        }
+    }
+
+    private func restorePreviousApp() {
+        guard let previousApp, !previousApp.isTerminated else { return }
+        previousApp.activate()
+    }
+
+    // MARK: - Capture & Binding
+
+    private func startCapture(_ invocation: Invocation) {
+        guard daemon != nil else { return }
+        if let fixtureSource {
+            invocation.capture = fixtureSource.capture
+            return
+        }
+        guard let bundleId = invocation.bundleId, BrowserCapture.isBrowser(bundleId) else {
+            invocation.capture = .notBrowser
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let capture = BrowserCapture.capture(bundleId: bundleId)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    invocation.capture = capture
+                    self?.captureResolved(invocation)
+                }
+            }
+        }
+    }
+
+    private func captureResolved(_ invocation: Invocation) {
+        guard invocation === current, isShown else { return }
+        sendInvoke(invocation)
+        render()
+    }
+
+    private func sendInvoke(_ invocation: Invocation) {
+        guard let daemon else { return }
+        invocation.bindingError = nil
+        invocation.bindingAttempt += 1
+        let attempt = invocation.bindingAttempt
+        var url: String?
+        var title: String?
+        if case .tab(let tabURL, let tabTitle) = invocation.capture {
+            url = tabURL
+            title = tabTitle
+        }
+        daemon.send(.invoke(invocationId: invocation.id, url: url, title: title, taskId: invocation.requestedTaskId)) {
+            [weak self] ok in
+            if !ok { self?.bindingFailed(invocation, Helpers.unreachableMessage) }
+        }
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(10))
+            if invocation.bindingAttempt == attempt, invocation.bindingError == nil, invocation.result == nil {
+                self?.bindingFailed(invocation, "Clip took too long to read the page. Try again.")
+            }
+        }
+    }
+
+    private func bindingFailed(_ invocation: Invocation, _ message: String) {
+        guard invocation === current, invocation.result == nil, invocation.task == nil else { return }
+        invocation.bindingError = message
+        render()
+    }
+
+    private func invoked(_ result: InvocationResult) {
+        let invocation = current
+        guard result.invocationId == invocation.id else { return }
+        if let requested = invocation.requestedTaskId, result.task.taskId != requested { return }
+
+        invocation.result = result
+        invocation.bindingError = nil
+
+        if result.bindingStatus == "ambiguous" {
+            invocation.queued = false
+            invocation.queuedPrompt = nil
+            notice = "Multiple browser profiles match this page — pick a session from Agents or open the target profile."
+            if isShown { render() }
+            return
+        }
+
+        invocation.task = result.task
+
+        guard panel.isVisible else {
+            invocation.queued = false
+            invocation.queuedPrompt = nil
+            if offscreen { render() }
+            return
+        }
+
+        if invocation.queued {
+            invocation.queued = false
+            let prompt = invocation.queuedPrompt
+            invocation.queuedPrompt = nil
+            launchOverlay(
+                taskId: result.task.taskId,
+                prompt: prompt?.isBlank == false ? prompt : nil,
+                url: invocation.captureURL ?? result.task.returnUrl,
+                title: invocation.captureTitle ?? result.task.label
+            )
+            return
+        }
+
+        let hasExistingSession =
+            ptySessions.contains(where: { $0.taskId == result.task.taskId })
+            || result.task.harnessSessionId != nil
+            || !(result.task.runIds ?? []).isEmpty
+            || result.activeRun != nil
+
+        if !offscreen, !expanded, hasExistingSession {
+            launchOverlay(
+                taskId: result.task.taskId,
+                prompt: nil,
+                url: invocation.captureURL ?? result.task.returnUrl,
+                title: invocation.captureTitle ?? result.task.label
+            )
+            return
+        }
+
+        if expanded, activePtyTaskId == result.task.taskId {
+            activeTitle = result.task.label
+            activeUrl = invocation.captureURL ?? result.task.returnUrl
+        }
+        render()
+    }
+
+    // MARK: - PTY Session Lifecycle
+
+    private func launchFromCompact() {
+        guard daemon != nil else { return }
+        let rawPrompt = textView.string.trimmed
+        let prompt: String? = rawPrompt.isEmpty ? nil : rawPrompt
+
+        if let task = current.task {
+            launchOverlay(
+                taskId: task.taskId,
+                prompt: prompt,
+                url: current.captureURL ?? task.returnUrl,
+                title: current.captureTitle ?? task.label
+            )
+            return
+        }
+
+        if current.bindingError != nil {
+            let scratchId = "scratch-\(UUID().uuidString.lowercased().prefix(8))"
+            launchOverlay(
+                taskId: scratchId,
+                prompt: prompt,
+                url: current.captureURL,
+                title: current.captureTitle ?? "Scratch"
+            )
+            return
+        }
+
+        current.queued = true
+        current.queuedPrompt = prompt
+        render()
+    }
+
+    private func launchOverlay(taskId: String, prompt: String?, url: String?, title: String?) {
+        expanded = true
+        setText("")
+        if !offscreen { positionPanel(forExpanded: true) }
+        attachPty(taskId: taskId, prompt: prompt, url: url, title: title)
+        render()
+        if !offscreen {
+            terminalView.focusTerminal()
+            terminalView.fit()
+        }
+    }
+
+    private func attachPty(
+        taskId: String,
+        prompt: String?,
+        url: String?,
+        title: String?,
+        cwd: String? = nil,
+        harness: String? = nil
+    ) {
+        if let prev = activePtyTaskId, prev != taskId {
+            daemon?.send(.ptyDetach(taskId: prev))
+        }
+        terminalView.reset()
+        activePtyTaskId = taskId
+        activeTitle = title ?? taskId
+        activeUrl = url
+        if let existing = ptySessions.first(where: { $0.taskId == taskId }) {
+            activeRepoRoot = existing.repoRoot
+            activeCwd = existing.cwd
+            activeHarness = existing.harness
+        } else {
+            activeRepoRoot = nil
+            activeCwd = cwd
+            activeHarness = harness
+        }
+
+        daemon?.send(.ptyAttach(
+            taskId: taskId,
+            cols: terminalView.currentCols,
+            rows: terminalView.currentRows,
+            prompt: prompt,
+            harness: harness,
+            cwd: cwd,
+            url: url,
+            title: title,
+            clipboardText: nil
+        ))
+        daemon?.send(.ptyList)
+        updateBadge()
+        sessionRail.update(sessions: ptySessions, activeTaskId: activePtyTaskId)
+    }
+
+    private func switchToSession(_ session: PtySessionInfo) {
+        guard session.taskId != activePtyTaskId else {
+            terminalView.focusTerminal()
+            return
+        }
+        attachPty(
+            taskId: session.taskId,
+            prompt: nil,
+            url: session.url,
+            title: session.title,
+            cwd: session.cwd,
+            harness: session.harness
+        )
+        render()
+        terminalView.focusTerminal()
+        terminalView.fit()
+    }
+
+    private func createScratchSession() {
+        let taskId = "scratch-\(UUID().uuidString.lowercased().prefix(8))"
+        attachPty(taskId: taskId, prompt: nil, url: nil, title: "Scratch")
+        render()
+        terminalView.focusTerminal()
+        terminalView.fit()
+    }
+
+    private func killSession(_ taskId: String) {
+        daemon?.send(.ptyKill(taskId: taskId))
+        daemon?.send(.ptyList)
+    }
+
+    @discardableResult
+    private func pasteClipboardToActivePty() -> Bool {
+        guard activePtyTaskId != nil, let text = clipboardText(), !text.isEmpty else { return false }
+        terminalView.paste(text)
+        return true
+    }
+
+    private func injectClipboardButtonTapped() {
+        guard activePtyTaskId != nil else { return }
+        guard let text = clipboardText(), !text.isEmpty else {
+            flashClipboardButton("Empty")
+            return
+        }
+        terminalView.paste(text)
+        flashClipboardButton("Sent ✓")
+        terminalView.focusTerminal()
+    }
+
+    private func flashClipboardButton(_ label: String) {
+        clipboardResetTask?.cancel()
+        clipboardButton.title = label
+        clipboardResetTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(1400))
+            guard !Task.isCancelled else { return }
+            self?.clipboardButton.title = "+ Clipboard"
+        }
+    }
+
+    private func retry() {
+        if current.bindingError != nil {
+            sendInvoke(current)
+            render()
+        }
+    }
+
+    // MARK: - Daemon Events
+
+    func handle(_ message: ServerMessage) {
+        switch message {
+        case .invoked(let result):
+            invoked(result)
+
+        case let .ptyOutput(taskId, data, _):
+            if taskId == activePtyTaskId {
+                terminalView.write(data)
+            }
+
+        case let .ptyStatus(taskId, state, exitCode, harness, cwd, repoRoot, title, url, lastActivityAt):
+            let now = lastActivityAt ?? (Date().timeIntervalSince1970 * 1000)
+            if let idx = ptySessions.firstIndex(where: { $0.taskId == taskId }) {
+                let prev = ptySessions[idx]
+                ptySessions[idx] = PtySessionInfo(
+                    taskId: taskId,
+                    title: title ?? prev.title,
+                    url: url ?? prev.url,
+                    harness: harness ?? prev.harness,
+                    cwd: cwd ?? prev.cwd,
+                    repoRoot: repoRoot ?? prev.repoRoot,
+                    state: state,
+                    exitCode: exitCode,
+                    createdAt: prev.createdAt,
+                    lastActivityAt: now
+                )
+            } else {
+                ptySessions.insert(PtySessionInfo(
+                    taskId: taskId,
+                    title: title ?? taskId,
+                    url: url,
+                    harness: harness ?? "omp",
+                    cwd: cwd ?? "",
+                    repoRoot: repoRoot,
+                    state: state,
+                    exitCode: exitCode,
+                    createdAt: now,
+                    lastActivityAt: now
+                ), at: 0)
+            }
+            if taskId == activePtyTaskId {
+                if let repoRoot { activeRepoRoot = repoRoot }
+                if let cwd { activeCwd = cwd }
+                if let harness { activeHarness = harness }
+                if let title, !title.isEmpty { activeTitle = title }
+                if let url { activeUrl = url }
+                updateBadge()
+            }
+            sessionRail.update(sessions: ptySessions, activeTaskId: activePtyTaskId)
+
+        case .ptySessions(let sessions):
+            ptySessions = sessions
+            if let activeId = activePtyTaskId, let info = sessions.first(where: { $0.taskId == activeId }) {
+                activeRepoRoot = info.repoRoot
+                activeCwd = info.cwd
+                activeHarness = info.harness
+                if !info.title.isEmpty { activeTitle = info.title }
+                if let url = info.url { activeUrl = url }
+                updateBadge()
+            }
+            sessionRail.update(sessions: ptySessions, activeTaskId: activePtyTaskId)
+
+        case .error(let error):
+            failed(error)
+
+        case .runAccepted, .runUpdated, .menuStatus, .taskDetail, .notification, .approvals, .briefPreview, .other:
+            break
+        }
+    }
+
+    private func failed(_ error: ServerError) {
+        if let invocationId = error.invocationId, invocationId == current.id {
+            bindingFailed(current, error.message)
+            return
+        }
+        if expanded, error.taskId == nil || error.taskId == activePtyTaskId {
+            terminalView.write("\r\n\u{1B}[31m[clip] \(error.message)\u{1B}[0m\r\n")
+        }
+        notice = error.message
+        if isShown { render() }
+    }
+
+    func connectionChanged(_ connected: Bool) {
+        if connected {
+            if panel.isVisible, expanded, let taskId = activePtyTaskId {
+                terminalView.reset()
+                daemon?.send(.ptyAttach(
+                    taskId: taskId,
+                    cols: terminalView.currentCols,
+                    rows: terminalView.currentRows,
+                    prompt: nil,
+                    harness: activeHarness,
+                    cwd: activeCwd,
+                    url: activeUrl,
+                    title: activeTitle.isEmpty ? nil : activeTitle,
+                    clipboardText: nil
+                ))
+                daemon?.send(.ptyList)
+            }
+            return
+        }
+        if current.result == nil, current.task == nil, isShown {
+            bindingFailed(current, "Clip stopped responding. Try again.")
+        }
+    }
+
+    // MARK: - Compact Prompt Input
+
+    private func setText(_ text: String) {
+        textView.string = text
+        textView.undoManager?.removeAllActions()
+        textView.setSelectedRange(NSRange(location: (text as NSString).length, length: 0))
+        textView.needsDisplay = true
+        updateInputHeight()
+    }
+
+    private var lineHeight: CGFloat {
+        textView.layoutManager!.defaultLineHeight(for: textView.font!)
+    }
+
+    private var usedTextHeight: CGFloat {
+        let manager = textView.layoutManager!
+        let container = textView.textContainer!
+        manager.ensureLayout(for: container)
+        return max(manager.usedRect(for: container).height, lineHeight)
+    }
+
+    private func updateInputHeight() {
+        inputHeight.constant = ceil(min(usedTextHeight, lineHeight * 6)) + Self.inputInset * 2
+    }
+
+    func textView(_ textView: NSTextView, shouldChangeTextIn range: NSRange, replacementString: String?) -> Bool {
+        !current.queued
+    }
+
+    func textDidChange(_ notification: Notification) {
+        notice = nil
+        updateInputHeight()
+        renderCompactFooter()
+        resizeCompactPanel()
+    }
+
+    func textView(_ textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+        switch selector {
+        case #selector(NSResponder.insertNewline(_:)):
+            if NSApp.currentEvent?.modifierFlags.contains(.shift) == true {
+                textView.insertNewlineIgnoringFieldEditor(nil)
+            } else {
+                launchFromCompact()
+            }
+            return true
+        case #selector(NSResponder.cancelOperation(_:)):
+            hide(restoreFocus: true)
+            return true
+        default:
+            return false
+        }
+    }
+
+    // MARK: - Rendering
+
+    private func render() {
+        let railActive = expanded && showRail
+        sessionRail.isHidden = !railActive
+        railWidthConstraint.constant = railActive ? Self.railWidth : 0
+        compactContainer.isHidden = expanded
+        adeContainer.isHidden = !expanded
+
+        if expanded {
+            railButton.isToggled = showRail
+            dockButton.isToggled = isDocked
+            updateBadge()
+            sessionRail.update(sessions: ptySessions, activeTaskId: activePtyTaskId)
+            if offscreen {
+                var frame = panel.frame
+                frame.size = NSSize(width: Self.adeWidth, height: Self.adeHeight)
+                panel.setFrame(frame, display: false)
+            }
+        } else {
+            renderCompactHeader()
+            renderCompactFooter()
+            textView.textColor = current.queued ? Palette.secondary : Palette.primary
+            resizeCompactPanel()
+        }
+    }
+
+    private func updateBadge() {
+        var parts: [String] = []
+        if let root = activeRepoRoot, !root.isEmpty {
+            parts.append(URL(fileURLWithPath: root).lastPathComponent)
+        } else if let rawUrl = activeUrl, let host = URL(string: rawUrl)?.host(), !host.isEmpty {
+            parts.append(host)
+        } else if let cwd = activeCwd, !cwd.isEmpty {
+            parts.append(URL(fileURLWithPath: cwd).lastPathComponent)
+        }
+        let title = activeTitle.isEmpty ? (current.captureTitle ?? "Clip") : activeTitle
+        if !title.isEmpty, parts.first != title {
+            parts.append(title)
+        }
+        let text = parts.isEmpty ? "Clip" : parts.joined(separator: " · ")
+        badgeLabel.stringValue = text
+        badgeLabel.toolTip = [activeCwd, activeUrl].compactMap { $0 }.joined(separator: "\n")
+    }
+
+    private func renderCompactHeader() {
+        let invocation = current
+        var source = invocation.requestedTaskId == nil ? invocation.appName : "Task"
+        var title = ""
+        var coverage: String?
+
+        if let task = invocation.task ?? invocation.result?.task {
+            source = DisplayName.kind(task.kind)
+            if task.label != source { title = task.label }
+            if task.kind != "scratch", let result = invocation.result {
+                coverage = DisplayName.coverage(result.coverage)
+            }
+        } else if case .tab(let url, let tabTitle) = invocation.capture {
+            title = tabTitle.isEmpty ? (URL(string: url)?.host() ?? url) : tabTitle
+        }
+
+        compactSourceLabel.stringValue = source
+        compactTitleLabel.stringValue = title
+        compactTitleLabel.toolTip = title
+        compactCoverageLabel.stringValue = coverage ?? ""
+        compactCoverageLabel.isHidden = coverage == nil
+
+        if case .tab = invocation.capture {
+            textView.placeholder = "Ask about this page… (or ↩ to open terminal)"
+        } else {
+            textView.placeholder = "Ask anything… (or ↩ to open terminal)"
+        }
+    }
+
+    private func renderCompactFooter() {
+        let invocation = current
+        var status: String?
+        var warning = false
+        var canRetry = false
+
+        if let error = invocation.bindingError {
+            (status, warning, canRetry) = (error, true, true)
+        } else if invocation.queued {
+            status = "Starting harness…"
+        } else if let notice {
+            status = notice
+        } else if case .failed(let denied) = invocation.capture {
+            status = denied
+                ? "Allow Clip to control \(invocation.appName) in System Settings → Privacy & Security → Automation."
+                : "Couldn't read the tab in \(invocation.appName)."
+            warning = true
+        } else if case .privateWindow = invocation.capture {
+            status = "Private window. Clip didn't read the page."
+        } else if !textView.string.isBlank {
+            status = "↩ Launch harness   ⇧↩ New line   Esc Dismiss"
+        } else {
+            status = "↩ Open harness   Esc Dismiss"
+        }
+
+        statusLabel.stringValue = status ?? ""
+        statusLabel.textColor = warning ? Palette.primary : Palette.secondary
+        statusLabel.toolTip = status
+        statusIcon.isHidden = !warning
+        retryButton.isHidden = !canRetry
+        statusRow.isHidden = status == nil
+        statusRow.alignment = canRetry ? .centerY : .firstBaseline
+    }
+
+    private func resizeCompactPanel() {
+        guard !expanded else { return }
+        panel.contentView?.layoutSubtreeIfNeeded()
+        let height = max(110, compactColumn.fittingSize.height + compactHeaderRow.fittingSize.height + Self.padding * 2 + 12)
+        var frame = panel.frame
+        guard abs(frame.height - height) > 0.5 || abs(frame.width - Self.compactWidth) > 0.5 else { return }
+        frame.origin.y = frame.maxY - height
+        frame.size.height = height
+        frame.size.width = Self.compactWidth
+        panel.setFrame(frame, display: panel.isVisible)
+    }
+
+    // MARK: - View Construction
+
+    private func buildViews() {
+        let container = FrostedPanelView()
+        panel.contentView = container
+        let content = container.body
+
+        sessionRail.translatesAutoresizingMaskIntoConstraints = false
+        mainArea.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(sessionRail)
+        content.addSubview(mainArea)
+        railWidthConstraint = sessionRail.widthAnchor.constraint(equalToConstant: 0)
+
+        NSLayoutConstraint.activate([
+            sessionRail.topAnchor.constraint(equalTo: content.topAnchor),
+            sessionRail.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            sessionRail.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            railWidthConstraint,
+
+            mainArea.topAnchor.constraint(equalTo: content.topAnchor),
+            mainArea.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            mainArea.leadingAnchor.constraint(equalTo: sessionRail.trailingAnchor),
+            mainArea.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+        ])
+
+        buildCompactViews()
+        buildAdeViews()
+    }
+
+    private func buildCompactViews() {
+        compactContainer.translatesAutoresizingMaskIntoConstraints = false
+        mainArea.addSubview(compactContainer)
+        NSLayoutConstraint.activate([
+            compactContainer.topAnchor.constraint(equalTo: mainArea.topAnchor),
+            compactContainer.bottomAnchor.constraint(equalTo: mainArea.bottomAnchor),
+            compactContainer.leadingAnchor.constraint(equalTo: mainArea.leadingAnchor),
+            compactContainer.trailingAnchor.constraint(equalTo: mainArea.trailingAnchor),
+        ])
+
+        compactSourceLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        compactCoverageLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        compactOpenAdeButton = ActionButton("Terminal") { [weak self] in self?.launchFromCompact() }
+        compactOpenAdeButton.makeQuiet(Palette.secondary)
+        compactOpenAdeButton.toolTip = "Open embedded harness terminal"
+
+        compactHeaderRow.orientation = .horizontal
+        compactHeaderRow.spacing = 6
+        compactHeaderRow.alignment = .centerY
+        compactHeaderRow.edgeInsets = NSEdgeInsets(top: 10, left: Self.padding, bottom: 8, right: Self.padding)
+        compactHeaderRow.translatesAutoresizingMaskIntoConstraints = false
+        for v: NSView in [compactSourceLabel, compactTitleLabel, compactCoverageLabel, Views.spacer(), compactOpenAdeButton] {
+            compactHeaderRow.addArrangedSubview(v)
+        }
+        compactContainer.addSubview(compactHeaderRow)
+
+        let divider = NSView()
+        divider.wantsLayer = true
+        divider.layer?.backgroundColor = Palette.divider.cgColor
+        divider.translatesAutoresizingMaskIntoConstraints = false
+        compactContainer.addSubview(divider)
+
+        compactColumn.translatesAutoresizingMaskIntoConstraints = false
+        compactContainer.addSubview(compactColumn)
+
+        NSLayoutConstraint.activate([
+            compactHeaderRow.topAnchor.constraint(equalTo: compactContainer.topAnchor),
+            compactHeaderRow.leadingAnchor.constraint(equalTo: compactContainer.leadingAnchor),
+            compactHeaderRow.trailingAnchor.constraint(equalTo: compactContainer.trailingAnchor),
+
+            divider.topAnchor.constraint(equalTo: compactHeaderRow.bottomAnchor),
+            divider.leadingAnchor.constraint(equalTo: compactContainer.leadingAnchor),
+            divider.trailingAnchor.constraint(equalTo: compactContainer.trailingAnchor),
+            divider.heightAnchor.constraint(equalToConstant: 1),
+
+            compactColumn.topAnchor.constraint(equalTo: divider.bottomAnchor, constant: 10),
+            compactColumn.leadingAnchor.constraint(equalTo: compactContainer.leadingAnchor, constant: Self.padding),
+            compactColumn.trailingAnchor.constraint(equalTo: compactContainer.trailingAnchor, constant: -Self.padding),
+        ])
+
+        textView.font = .systemFont(ofSize: 20, weight: .medium)
+        textView.textColor = Palette.primary
+        textView.insertionPointColor = Palette.primary
+        textView.drawsBackground = false
+        textView.isRichText = false
+        textView.allowsUndo = true
+        textView.isAutomaticQuoteSubstitutionEnabled = false
+        textView.isAutomaticDashSubstitutionEnabled = false
+        textView.textContainerInset = NSSize(width: Views.gutter, height: Self.inputInset)
+        textView.textContainer?.lineFragmentPadding = 0
+        textView.isVerticallyResizable = true
+        textView.autoresizingMask = .width
+        textView.textContainer?.widthTracksTextView = true
+        textView.delegate = self
+        textView.setAccessibilityLabel("Prompt")
+
+        inputScroll.documentView = textView
+        inputScroll.drawsBackground = false
+        inputScroll.hasVerticalScroller = true
+        inputScroll.autohidesScrollers = true
+        inputHeight = inputScroll.heightAnchor.constraint(equalToConstant: 32)
+        inputHeight.isActive = true
+        compactColumn.addArrangedSubview(inputScroll)
+        inputScroll.widthAnchor.constraint(equalTo: compactColumn.widthAnchor).isActive = true
+
+        retryButton = ActionButton("Retry") { [weak self] in self?.retry() }
+        retryButton.isPrimary = true
+        statusIcon.image = NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: "Warning")
+        statusIcon.contentTintColor = .systemOrange
+        statusIcon.setContentCompressionResistancePriority(.required, for: .horizontal)
+        statusRow = Views.row([statusIcon, statusLabel, Views.spacer(), retryButton])
+        statusRow.edgeInsets = NSEdgeInsets(top: 0, left: Views.gutter, bottom: 0, right: Views.gutter)
+        compactColumn.addArrangedSubview(statusRow)
+        statusRow.widthAnchor.constraint(equalTo: compactColumn.widthAnchor).isActive = true
+    }
+
+    private func buildAdeViews() {
+        adeContainer.translatesAutoresizingMaskIntoConstraints = false
+        mainArea.addSubview(adeContainer)
+        NSLayoutConstraint.activate([
+            adeContainer.topAnchor.constraint(equalTo: mainArea.topAnchor),
+            adeContainer.bottomAnchor.constraint(equalTo: mainArea.bottomAnchor),
+            adeContainer.leadingAnchor.constraint(equalTo: mainArea.leadingAnchor),
+            adeContainer.trailingAnchor.constraint(equalTo: mainArea.trailingAnchor),
+        ])
+
+        // Minimal 32px top bar
+        adeTopBar.translatesAutoresizingMaskIntoConstraints = false
+        adeContainer.addSubview(adeTopBar)
+
+        railButton = ActionButton("Agents") { [weak self] in self?.toggleRail() }
+        railButton.makeQuiet(Palette.secondary)
+        railButton.font = .systemFont(ofSize: 11.5, weight: .medium)
+        railButton.toolTip = "Toggle sessions rail (⌘\\)"
+
+        clipboardButton = ActionButton("+ Clipboard") { [weak self] in self?.injectClipboardButtonTapped() }
+        clipboardButton.makeQuiet(Palette.secondary)
+        clipboardButton.font = .systemFont(ofSize: 11.5, weight: .medium)
+        clipboardButton.toolTip = "Send clipboard text to active terminal"
+
+        dockButton = ActionButton("Dock") { [weak self] in self?.toggleDock() }
+        dockButton.makeQuiet(Palette.secondary)
+        dockButton.font = .systemFont(ofSize: 11.5, weight: .medium)
+        dockButton.toolTip = "Dock to right side of screen"
+
+        closeButton = ActionButton("×") { [weak self] in self?.hide(restoreFocus: true) }
+        closeButton.makeQuiet(Palette.secondary)
+        closeButton.font = .systemFont(ofSize: 14, weight: .medium)
+        closeButton.toolTip = "Hide overlay without killing session (⌘W)"
+
+        badgeLabel.lineBreakMode = .byTruncatingTail
+
+        let topRow = Views.row([railButton, badgeLabel, Views.spacer(), clipboardButton, dockButton, closeButton], spacing: 6)
+        topRow.edgeInsets = NSEdgeInsets(top: 0, left: 8, bottom: 0, right: 6)
+        topRow.translatesAutoresizingMaskIntoConstraints = false
+        adeTopBar.addSubview(topRow)
+
+        let topDivider = NSView()
+        topDivider.wantsLayer = true
+        topDivider.layer?.backgroundColor = Palette.divider.cgColor
+        topDivider.translatesAutoresizingMaskIntoConstraints = false
+        adeContainer.addSubview(topDivider)
+
+        terminalView.translatesAutoresizingMaskIntoConstraints = false
+        adeContainer.addSubview(terminalView)
+
+        NSLayoutConstraint.activate([
+            adeTopBar.topAnchor.constraint(equalTo: adeContainer.topAnchor),
+            adeTopBar.leadingAnchor.constraint(equalTo: adeContainer.leadingAnchor),
+            adeTopBar.trailingAnchor.constraint(equalTo: adeContainer.trailingAnchor),
+            adeTopBar.heightAnchor.constraint(equalToConstant: 32),
+
+            topRow.topAnchor.constraint(equalTo: adeTopBar.topAnchor),
+            topRow.bottomAnchor.constraint(equalTo: adeTopBar.bottomAnchor),
+            topRow.leadingAnchor.constraint(equalTo: adeTopBar.leadingAnchor),
+            topRow.trailingAnchor.constraint(equalTo: adeTopBar.trailingAnchor),
+
+            topDivider.topAnchor.constraint(equalTo: adeTopBar.bottomAnchor),
+            topDivider.leadingAnchor.constraint(equalTo: adeContainer.leadingAnchor),
+            topDivider.trailingAnchor.constraint(equalTo: adeContainer.trailingAnchor),
+            topDivider.heightAnchor.constraint(equalToConstant: 1),
+
+            terminalView.topAnchor.constraint(equalTo: topDivider.bottomAnchor),
+            terminalView.bottomAnchor.constraint(equalTo: adeContainer.bottomAnchor),
+            terminalView.leadingAnchor.constraint(equalTo: adeContainer.leadingAnchor),
+            terminalView.trailingAnchor.constraint(equalTo: adeContainer.trailingAnchor),
+        ])
+    }
+}
+
+extension String {
+    var trimmed: String { trimmingCharacters(in: .whitespacesAndNewlines) }
+    var isBlank: Bool { allSatisfy(\.isWhitespace) }
+}
+
+/// Only web pages and the supported apps' deep links may be opened from daemon data.
+enum ReturnLink {
+    static func url(_ string: String?) -> URL? {
+        guard let string, let url = URL(string: string),
+              ["http", "https", "slack", "notion", "figma"].contains(url.scheme?.lowercased() ?? "")
+        else { return nil }
+        return url
+    }
+}

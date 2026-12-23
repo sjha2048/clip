@@ -1,0 +1,123 @@
+import AppKit
+
+/// Identifies one task (and optionally run) for menu items and notifications.
+struct TaskReference {
+    let taskId: String
+    let runId: String?
+    let returnUrl: String?
+}
+
+private final class ClosureMenuItem: NSMenuItem {
+    private let handler: () -> Void
+
+    init(_ title: String, handler: @escaping () -> Void) {
+        self.handler = handler
+        super.init(title: title, action: #selector(fire), keyEquivalent: "")
+        target = self
+    }
+
+    required init(coder: NSCoder) { fatalError("not used") }
+
+    @objc private func fire() { handler() }
+}
+
+@MainActor
+final class MenuBarController: NSObject, NSMenuDelegate {
+    var onOpenPanel: () -> Void = {}
+    var onOpenTask: (TaskReference) -> Void = { _ in }
+    var onSettings: () -> Void = {}
+    var onWillOpen: () -> Void = {}
+    var hotKeyDescription: () -> (shortcut: String, problem: String?) = { ("", nil) }
+
+    private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    private let menu = NSMenu()
+    private var status: MenuStatus?
+    private var connected = false
+
+    override init() {
+        super.init()
+        item.button?.imagePosition = .imageLeading
+        menu.delegate = self
+        menu.autoenablesItems = false
+        item.menu = menu
+        updateBadge()
+    }
+
+    func update(_ status: MenuStatus) {
+        self.status = status
+        updateBadge()
+    }
+
+    func setConnected(_ connected: Bool) {
+        self.connected = connected
+    }
+
+    /// Re-renders the badge after a hotkey or status change.
+    func updateBadge() {
+        let waiting = status?.needsInput.count ?? 0
+        let conflicted = hotKeyDescription().problem != nil
+        let label = waiting > 0 ? "Clip, \(waiting) waiting for you" : conflicted ? "Clip, shortcut unavailable" : "Clip"
+        let image = NSImage(
+            systemSymbolName: conflicted ? "exclamationmark.triangle" : "paperclip", accessibilityDescription: label)
+        image?.isTemplate = true
+        item.button?.image = image
+        item.button?.title = waiting > 0 ? " \(waiting)" : ""
+        item.button?.setAccessibilityLabel(label)
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        rebuild()
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        onWillOpen()
+    }
+
+    private func rebuild() {
+        menu.removeAllItems()
+        addSection("Needs input", status?.needsInput ?? [])
+        addSection("Running", status?.running ?? [])
+        addSection("Recently finished", status?.recentlyFinished ?? [])
+
+        if menu.items.isEmpty { menu.addItem(disabled("No tasks yet")) }
+
+        menu.addItem(.separator())
+        let hotKey = hotKeyDescription()
+        menu.addItem(ClosureMenuItem("Open Panel (\(hotKey.shortcut))") { [weak self] in self?.onOpenPanel() })
+        if let problem = hotKey.problem {
+            let warning = disabled(problem)
+            warning.image = NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: "Warning")
+            menu.addItem(warning)
+        }
+        menu.addItem(ClosureMenuItem("Settings…") { [weak self] in self?.onSettings() })
+        if !connected {
+            menu.addItem(disabled(Helpers.missingDaemonMessage ?? "Clip isn't responding"))
+        }
+        menu.addItem(.separator())
+        menu.addItem(ClosureMenuItem("Quit Clip") { NSApp.terminate(nil) })
+    }
+
+    private func addSection(_ title: String, _ entries: [MenuStatus.Entry]) {
+        if entries.isEmpty { return }
+        menu.addItem(.sectionHeader(title: title))
+        for entry in entries.prefix(8) {
+            let detail = entry.pendingRequest?.title ?? entry.approvals?.first?.summary ?? entry.run?.prompt ?? ""
+            let line = detail.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
+            var text = line.isEmpty ? entry.task.label : "\(entry.task.label): \(line)"
+            if entry.run?.status == "unknown" { text = "Outcome unknown: \(text)" }
+            let reference = TaskReference(
+                taskId: entry.task.taskId,
+                runId: entry.pendingRequest?.runId ?? entry.approvals?.first?.runId ?? entry.run?.runId,
+                returnUrl: entry.task.returnUrl)
+            menu.addItem(ClosureMenuItem(text.count > 64 ? "\(text.prefix(63))…" : text) { [weak self] in
+                self?.onOpenTask(reference)
+            })
+        }
+    }
+
+    private func disabled(_ title: String) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        item.isEnabled = false
+        return item
+    }
+}
