@@ -1,0 +1,13 @@
+{
+  "name": "useclip",
+  "compatibility_date": "2026-12-23",
+  "assets": {
+    "directory": "./docs"
+  },
+  "routes": [
+    {
+      "pattern": "useclip.straystream.com",
+      "custom_domain": true
+    }
+  ]
+}
