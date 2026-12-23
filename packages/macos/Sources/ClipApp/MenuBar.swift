@@ -57,8 +57,9 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         let waiting = status?.needsInput.count ?? 0
         let conflicted = hotKeyDescription().problem != nil
         let label = waiting > 0 ? "Clip, \(waiting) waiting for you" : conflicted ? "Clip, shortcut unavailable" : "Clip"
-        let image = NSImage(
-            systemSymbolName: conflicted ? "exclamationmark.triangle" : "paperclip", accessibilityDescription: label)
+        let image: NSImage? = conflicted
+            ? NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: label)
+            : Self.makeMonogramTemplateIcon(accessibilityDescription: label)
         image?.isTemplate = true
         item.button?.image = image
         item.button?.title = waiting > 0 ? " \(waiting)" : ""
@@ -113,6 +114,33 @@ final class MenuBarController: NSObject, NSMenuDelegate {
                 self?.onOpenTask(reference)
             })
         }
+    }
+
+    /// Crisp 18x18pt template icon of the M4 Docked C| monogram for macOS light/dark menu bars.
+    private static func makeMonogramTemplateIcon(accessibilityDescription: String) -> NSImage {
+        let size = NSSize(width: 18, height: 18)
+        let image = NSImage(size: size, flipped: false) { _ in
+            NSColor.black.setFill()
+            // Geometric C: x in [2.5..10.5], y in [3..15], 2.5pt stroke
+            let cPath = NSBezierPath()
+            cPath.move(to: NSPoint(x: 10.5, y: 15.0))
+            cPath.line(to: NSPoint(x: 2.5, y: 15.0))
+            cPath.line(to: NSPoint(x: 2.5, y: 3.0))
+            cPath.line(to: NSPoint(x: 10.5, y: 3.0))
+            cPath.line(to: NSPoint(x: 10.5, y: 5.5))
+            cPath.line(to: NSPoint(x: 5.0, y: 5.5))
+            cPath.line(to: NSPoint(x: 5.0, y: 12.5))
+            cPath.line(to: NSPoint(x: 10.5, y: 12.5))
+            cPath.close()
+            cPath.fill()
+
+            // Docked right bar: x in [12.5..15.5], y in [3..15]
+            NSBezierPath(rect: NSRect(x: 12.5, y: 3.0, width: 3.0, height: 12.0)).fill()
+            return true
+        }
+        image.isTemplate = true
+        image.accessibilityDescription = accessibilityDescription
+        return image
     }
 
     private func disabled(_ title: String) -> NSMenuItem {

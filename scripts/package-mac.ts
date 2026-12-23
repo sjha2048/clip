@@ -123,6 +123,7 @@ async function verify(): Promise<void> {
   check(!binary.includes(os.homedir()) && !binary.includes(root), "daemon embeds no path from this machine");
   const files = (await $`find ${installed} -type f`.text()).split("\n").map((f) => path.basename(f)).sort();
   const expectedFiles = [
+    "AppIcon.icns",
     "CodeResources",
     "Clip",
     "Info.plist",

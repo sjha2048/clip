@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Clip logo">
+  <rect x="4" y="4" width="120" height="120" rx="26" fill="#09090b" stroke="#27272a" stroke-width="2"/>
+  <!-- M4: Docked C| monogram -->
+  <path d="M72 30 H28 V98 H72 V78 H48 V50 H72 Z" fill="#fafafa"/>
+  <rect x="82" y="30" width="18" height="68" fill="#ffffff"/>
+</svg>

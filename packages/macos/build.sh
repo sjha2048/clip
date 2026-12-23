@@ -9,6 +9,9 @@ app=.build/Clip.app
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp Resources/Info.plist "$app/Contents/Info.plist"
+if [ -f Resources/AppIcon.icns ]; then
+  cp Resources/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
+fi
 if [ -d Resources/xterm ]; then
   cp -R Resources/xterm "$app/Contents/Resources/xterm"
 fi

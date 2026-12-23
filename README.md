@@ -1,20 +1,29 @@
-```text
-  ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣿⣿⠀⠀⠀⠀⠀⣿⣿⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
-  ⠀⠀⢠⣼⣿⡟⠛⢻⣧⡄⠀⢸⣿⡇⠀⠀⠀⠀⢠⣤⡄⠀⠀⢸⣿⡟⠛⠛⢻⣧⡄⠀      Local coding agent in Chrome's side panel.
-  ⠀⣾⣿⠁⠀⠀⠀⠀⠀⠀⠀⣾⣿⠁⠀⠀⠀⠀⣾⣿⠁⠀⠀⣾⣿⠁⠀⠀⠀⣾⣿⠁
-  ⢠⣿⡟⠀⠀⠀⠀⠀⠀⠀⢠⣿⡟⠀⠀⠀⠀⢠⣿⡟⠀⠀⢠⣿⣿⣤⣤⣤⡟⠛⠀⠀      bun add -g @sjha2048/clip-daemon && clip install-host
-  ⠀⠘⣻⣿⣧⣤⣼⠟⠃⠀⠘⣻⣧⣤⠄⠀⠀⣸⣿⠇⠀⠀⣸⣿⠇⠀⠀⠀⠀⠀⠀⠀
-  ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣿⣿⠀⠀⠀⠀⠀⠀⠀⠀      Bound to your active PR, ticket, or doc. Runs locally with pi.
-```
+<p align="left">
+  <img src="docs/assets/logo.svg" alt="Clip logo" width="64" height="64" />
+</p>
 
 # clip
 
-Stop copying PR diffs, review comments, Jira tickets, and Notion specs back and forth between Chrome and your terminal. **clip** binds your local `pi` harness to the page in front of you, backed by your local checkouts.
+**Page-aware embedded coding harness overlay** (`omp` default · `pi` · `opencode`). Bound to your active PR, ticket, or doc. Runs locally.
 
-Use it two ways, with shared memory and workstreams:
+Stop copying PR diffs, review comments, Jira tickets, and Notion specs back and forth between Chrome and your terminal. **clip** is a page-aware OS context and session router that binds a live local coding harness (**`omp`** by default, or **`pi`** / **`opencode`**) directly to the page in front of you, backed by your local git checkouts.
 
-- **Mac app:** press **⌘⇧Space** on any page, type a prompt, press Return. The panel closes and the task runs in the background. Come back days later and the same page brings back its decisions, results and what changed.
-- **Chrome side panel:** a full `pi` terminal attached to the active tab.
+Use it two ways, with daemon-owned PTY sessions, shared memory, and workstreams:
+
+- **Mac app (summonable PTY overlay):** press **⌥Space** on any page. Brand-new pages open a 640px sharp black frosted quick-ask bar; submitting a prompt (or pressing Return) opens a live embedded `omp` / `pi` / `opencode` TUI inside a transparent local `xterm.js` overlay. Dismiss anytime without killing the session and get a macOS notification when a background task finishes.
+- **Chrome side panel:** a full harness terminal attached to the active tab.
+
+<p align="center">
+  <img src="docs/assets/macos-overlay.png" alt="Clip macOS translucent ADE Overlay running live omp bound to github.com/sjha2048/clip" width="840" />
+  <br />
+  <sub><b>ADE Overlay (macOS):</b> live <code>omp</code> / <code>pi</code> / <code>opencode</code> TUI in bundled local <code>xterm.js</code> over frosted glass, auto-bound to the matching local repo with a collapsible <b>Agents</b> session rail.</sub>
+</p>
+
+<p align="center">
+  <img src="docs/assets/macos-compact.png" alt="Clip Compact Mode quick-ask bar over github.com/sjha2048/clip" width="640" />
+  <br />
+  <sub><b>Compact Mode (macOS):</b> press <code>⌥Space</code> on any new page for the 640px quick-ask bar.</sub>
+</p>
 
 <table>
   <tr>
@@ -39,7 +48,8 @@ Use it two ways, with shared memory and workstreams:
 - **Remembers across visits.** Every page keeps a plain, editable `memory.md` (decisions, dismissed review findings, open questions) and a summary of what changed on the page since you last opened it.
 - **Workstreams across tabs.** Link a Notion design doc, a Jira ticket, and multiple PRs across repos into one workstream so every tab knows about its siblings.
 - **PR author loop with approval gates.** Open **Threads** on any GitHub PR to see unresolved review comments, click **Address** to spin up a throwaway `git worktree` (leaving your primary checkout untouched), and approve drafted pushes and thread replies in the side panel before anything hits GitHub.
-- **Uses your own `pi`.** Clip runs on your machine with your existing logins, keys, and skills. It has no account, API key or model of its own. Prompts you submit, with their page context, go to whichever model provider your `pi` uses and count toward that quota.
+- **Uses your own harness (`omp`, `pi`, or `opencode`).** Clip runs your real prebuilt TUI harness on your machine with your existing logins, keys, skills, slash commands, diffs, subagents, and interrupts. It has no account, API key, or model of its own.
+- **Daemon-owned PTYs with scrollback replay.** Dismissing the overlay, switching sessions in the `Agents` rail, or relaunching `Clip.app` reattaches to the running PTY with full scrollback replay.
 - **No hidden model calls.** Opening the panel, switching tabs, detecting changes, suggestions and search all run on local rules.
 
 ## Supported surfaces
@@ -54,22 +64,27 @@ Built-in artifact binding for:
 
 ## Mac app
 
-Requires an Apple Silicon Mac with macOS 14 or later, and `pi`. Bun is not needed.
+Requires an Apple Silicon Mac with macOS 14 or later, and at least one local harness (`omp`, `pi`, or `opencode`; defaults to `omp`). Bun is not needed.
 
-1. Open `Clip-<version>-arm64.dmg` and drag **Clip** into Applications.
+1. Download `Clip-<version>-arm64.dmg` from [GitHub Releases](https://github.com/sjha2048/clip/releases) (latest rolling build on `main-latest` or versioned `v*` tags) and drag **Clip** into Applications.
 2. Open Clip. It lives in the menu bar. Builds that are not notarized are blocked the first time; allow them under System Settings → Privacy & Security.
-3. On a page, press **⌘⇧Space**. macOS asks once per browser for permission to read the active tab's address and title.
-4. Optional: to include selections and page content, install the Chrome extension, then set up Chrome in Clip's Settings, turn on **Share pages with the Clip app** in the extension's side panel, and click **Allow on this site** for each site you want.
+3. On any page, press **⌥Space** (configurable in Settings). macOS asks once per browser for permission to read the active tab's address and title.
+   - **New page -> Compact Mode:** 640px frosted quick-ask bar. Type a prompt and press Return (or press Return on empty input) to launch the harness.
+   - **Existing session or after submit -> ADE Overlay:** resizable 960x640 frosted overlay (with right-edge **Dock** and collapsible **Agents** session rail) running the live harness TUI in bundled local `xterm.js` (zero network dependency, truecolor, clickable URLs, bracketed paste).
+   - **Background notifications:** clicking outside Clip, pressing **⌘W**, clicking **×**, or hitting **⌥Space** hides the overlay while the PTY keeps running in the daemon. When a hidden session finishes its task (or exits), Clip posts a macOS notification that jumps straight back into that session.
+4. Optional: to include selections and page content, install the Chrome extension, set up Chrome in Clip's Settings, turn on **Share pages with the Clip app** in the extension's side panel, and click **Allow on this site** for each site you want.
 
-| Key | Action |
+| Key / Control | Action |
 |---|---|
-| ⌘⇧Space | Open the panel (change it in Settings) |
-| Return / Shift+Return | Send / new line |
-| ↑ ↓, then Tab or Return | Choose a suggestion, then edit or run it |
-| ⌘D | Show changes, decisions, output and run controls |
-| Esc | Close and return to the previous app |
+| `⌥Space` | Toggle Clip show/hide from anywhere (even when `xterm.js` has focus; configurable in Settings) |
+| `Return` / `Shift+Return` | Launch session from Compact mode (works on empty input too) / newline |
+| `Esc` | Dismiss Compact mode; passes straight through to `omp` / `pi` / `opencode` in ADE Overlay |
+| `⌘W` / `×` / click outside | Hide overlay without killing the background PTY |
+| `⌘\` / **Agents** | Toggle collapsible left session rail (`RUNNING`, `IDLE`, `RECENT`, `+ New`, per-session `×` kill) |
+| **+ Clipboard** / `⌘V` | Paste clipboard into the active PTY using xterm bracketed paste |
+| **Dock** | Snap overlay to the right edge of the screen (preserves open sidebar) |
 
-The menu bar lists tasks that need input, are running, or finished recently. Closing the panel, the tab or Chrome does not stop a run.
+GitHub PR/Issue URLs automatically start the harness in the matching local checkout under `repoRoots`. Non-repo pages (Jira, Docs, Slack, web) start in `~/.clip/workspaces/<taskId>/` with a `context.md` containing the page URL, title, and captured context.
 
 ### What Clip can read
 
@@ -99,7 +114,7 @@ Clip gates `git push` and GitHub replies drafted with `clip draft`. It cannot po
 
 ## Chrome side panel
 
-Requires [Bun](https://bun.sh) 1.2+, Chrome (or Chromium/Brave/Arc/Edge), and `pi` on your `PATH`.
+Requires [Bun](https://bun.sh) 1.2+, Chrome (or Chromium/Brave/Arc/Edge), and `omp` (or `pi` / `opencode`) on your `PATH`.
 
 ### 1. Install the local daemon
 
@@ -140,29 +155,31 @@ clip draft reply --comment-id 123 --resolve --body "Fixed in abc1234."
 
 ## Configuration
 
-Optional `~/.clip/config.json` lets you set your default harness, add custom commands, or point **clip** at your repo directories. Restart the daemon after changing it.
+Configure your harness and repo roots either in **Clip Settings** (menu bar -> Settings…) or directly in `~/.clip/config.json`:
 
 ```json
 {
-  "defaultHarness": "pi",
-  "harnesses": [{ "id": "pi", "command": "/custom/path/to/pi" }],
-  "runMode": "background",
-  "repoRoots": ["~/workspace", "~/Desktop"],
+  "harness": "omp",
+  "harnessCommand": "/optional/custom/path/to/omp",
+  "harnessArgs": [],
+  "repoRoots": ["~/Desktop", "~/code", "~/work"],
   "repoOverrides": {
-    "acme/web-app": "~/workspace/web-app"
+    "acme/web-app": "~/work/web-app"
   }
 }
 ```
 
-Set `runMode` to `"terminal"` if you rely on `pi` extensions that need a real terminal. Background tasks then run in one that **Open Terminal** or `clip attach <run-id>` can join. Clip cannot detect questions in this mode, and the task finishes when `pi` exits.
+- `harness`: `"omp"` (default), `"pi"`, or `"opencode"`.
+- `harnessCommand` / `harnessArgs`: optional binary path and argument overrides for the selected harness.
+- `repoRoots`: local directories scanned (via git origin remote) when binding GitHub PR/Issue URLs to a checkout.
 
 ## Data and troubleshooting
 
-Everything is stored in `~/.clip`: `clip.db` holds tasks, runs, captured page text and the search index, and `artifacts/*/memory.md` holds decisions you can edit. Delete the folder to remove it all. `pi` keeps its own session files.
+Everything is stored in `~/.clip`: `clip.db` holds tasks and search index, `workspaces/<taskId>/context.md` holds non-repo page context, and `artifacts/*/memory.md` holds decisions you can edit. Delete `~/.clip` to remove it all. Each harness (`omp`, `pi`, `opencode`) keeps its own session files.
 
 - **The shortcut does nothing:** another app may own it. Clip's Settings shows conflicts and lets you change it.
 - **"Allow Clip to control Chrome":** enable it under Privacy & Security → Automation.
-- **`pi` was not found:** set its full path in `config.json` as shown above.
+- **Harness binary not found:** switch `harness` or set `harnessCommand` in Clip Settings or `~/.clip/config.json`.
 - **Address and title only:** check that page sharing is on and the site is allowed.
 - **"Outcome unknown":** Clip restarted during a run, or `pi` stopped before confirming your prompt. Check what it finished before asking again; nothing is repeated automatically.
 - **Clip asks which work to continue:** the page has earlier tasks and Clip cannot tell which Chrome profile they belong to. It asks once, then remembers.
