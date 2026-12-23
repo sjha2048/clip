@@ -1,0 +1,18 @@
+packages/daemon/package.json
+  h_5a0a1d6be5b4d2 3
+packages/extension/package.json
+  h_5a0a1d6be5b4d2 3
+packages/shared/package.json
+  h_5a0a1d6be5b4d2 3
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "4b133e5ee57ec457983be4ea1aee0a04fd3be7b7",
+  "prompts": {},
+  "humans": {
+    "h_5a0a1d6be5b4d2": {
+      "author": "sjha2048 <sjha200000@gmail.com>"
+    }
+  }
+}
