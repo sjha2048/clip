@@ -1,11 +1,17 @@
 import Foundation
 
+/// Identifies a development build, which keeps its state separate from the installed Clip.
+enum ClipVariant {
+    static let isDev = Bundle.main.object(forInfoDictionaryKey: "ClipDev") as? Bool == true
+}
+
 enum ClipPaths {
     static let stateDir: URL = {
         if let override = ProcessInfo.processInfo.environment["CLIP_STATE_DIR"], !override.isEmpty {
             return URL(fileURLWithPath: override, isDirectory: true).standardizedFileURL
         }
-        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".clip", isDirectory: true)
+        let directory = ClipVariant.isDev ? ".clip-dev" : ".clip"
+        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(directory, isDirectory: true)
     }()
 
     static let socket = stateDir.appendingPathComponent("daemon.sock").path
@@ -90,6 +96,10 @@ enum Helpers {
             path.append(extra)
         }
         environment["PATH"] = path.joined(separator: ":")
+        if ClipVariant.isDev {
+            // The daemon and CLI launched from this build share the dev state directory.
+            environment["CLIP_STATE_DIR"] = ClipPaths.stateDir.path
+        }
         return environment
     }
 
