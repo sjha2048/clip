@@ -92,6 +92,8 @@ final class PanelController: NSObject, NSTextViewDelegate, NSWindowDelegate {
     private var clipboardResetTask: Task<Void, Never>?
     /// Unsent compact prompts kept per task while the terminal is showing.
     private var keptDrafts: [String: String] = [:]
+    /// Task whose draft is awaiting the terminal page's paste decision.
+    private var draftInsertInFlight: String?
 
     // Views, built once so that opening is warm.
     private let sessionRail = SessionRailView()
@@ -531,6 +533,7 @@ final class PanelController: NSObject, NSTextViewDelegate, NSWindowDelegate {
 
         if current.bindingError != nil {
             let scratchId = "scratch-\(UUID().uuidString.lowercased().prefix(8))"
+            current.clearQueued()
             dropDraft(for: scratchId)
             launchOverlay(
                 taskId: scratchId,
@@ -564,6 +567,7 @@ final class PanelController: NSObject, NSTextViewDelegate, NSWindowDelegate {
 
         if current.bindingError != nil {
             let scratchId = "scratch-\(UUID().uuidString.lowercased().prefix(8))"
+            current.clearQueued()
             stashDraft(for: scratchId)
             launchOverlay(
                 taskId: scratchId,
@@ -692,10 +696,20 @@ final class PanelController: NSObject, NSTextViewDelegate, NSWindowDelegate {
     }
 
     private func insertDraftButtonTapped() {
-        guard let taskId = activePtyTaskId, let draft = keptDrafts[taskId] else { return }
-        terminalView.paste(draft)
-        dropDraft(for: taskId)
-        terminalView.focusTerminal()
+        guard let taskId = activePtyTaskId,
+              draftInsertInFlight == nil,
+              let draft = keptDrafts[taskId],
+              let session = ptySessions.first(where: { $0.taskId == taskId }),
+              session.state != .exited
+        else { return }
+        draftInsertInFlight = taskId
+        terminalView.pasteBracketed(draft) { [weak self] accepted in
+            guard let self else { return }
+            if self.draftInsertInFlight == taskId { self.draftInsertInFlight = nil }
+            guard accepted else { return }
+            self.dropDraft(for: taskId)
+            if self.activePtyTaskId == taskId { self.terminalView.focusTerminal() }
+        }
     }
 
     private func updateDraftButton() {

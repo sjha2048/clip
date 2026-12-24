@@ -184,6 +184,10 @@ export class SessionManager implements TerminalHost {
   private readonly catalog: HarnessCatalog;
   private readonly sessions = new Map<string, ManagedSession>();
   private readonly prHeadRefs = new Map<string, string>();
+  private readonly keyQueues = new Map<string, Promise<void>>();
+  private readonly keyEpochs = new Map<string, number>();
+  private readonly prepControllers = new Map<string, AbortController>();
+  private readonly addressTimers = new Map<string, Timer>();
   /** Processes told to stop, including ones already removed from `sessions`. */
   private readonly stopping = new Set<Promise<unknown>>();
   /** What the user has removed access to. */
@@ -269,9 +273,55 @@ export class SessionManager implements TerminalHost {
   /** End terminals on pages the user removed access to; their agents have already read them. */
   closeRevoked(): void {
     const { revoked } = this.access();
-    for (const key of Array.from(this.sessions.keys())) {
+    const keys = new Set([
+      ...this.sessions.keys(),
+      ...this.keyEpochs.keys(),
+      ...this.prepControllers.keys(),
+    ]);
+    for (const key of keys) {
       if (revoked([key])) this.kill(key);
     }
+  }
+
+  private currentEpoch(key: string): number {
+    const current = this.keyEpochs.get(key);
+    if (current !== undefined) return current;
+    this.keyEpochs.set(key, 0);
+    return 0;
+  }
+
+  private bumpEpoch(key: string): void {
+    this.keyEpochs.set(key, this.currentEpoch(key) + 1);
+  }
+
+  private runKeyExclusive<T>(key: string, action: () => Promise<T>): Promise<T> {
+    const prev = this.keyQueues.get(key) ?? Promise.resolve();
+    const gate = Promise.withResolvers<void>();
+    const tail = prev.then(() => gate.promise);
+    this.keyQueues.set(key, tail);
+    return (async () => {
+      try {
+        await prev;
+        return await action();
+      } finally {
+        gate.resolve();
+        if (this.keyQueues.get(key) === tail) this.keyQueues.delete(key);
+      }
+    })();
+  }
+
+  private clearAddressTimer(key: string): void {
+    const timer = this.addressTimers.get(key);
+    if (!timer) return;
+    clearTimeout(timer);
+    this.addressTimers.delete(key);
+  }
+
+  private abortPreparation(key: string): void {
+    const controller = this.prepControllers.get(key);
+    if (!controller) return;
+    this.prepControllers.delete(key);
+    controller.abort();
   }
 
   private resolveHarness(id?: string): HarnessConfig {
@@ -310,10 +360,10 @@ export class SessionManager implements TerminalHost {
     };
   }
 
-  getPrThreads(
+  async getPrThreads(
     key: string,
     artifact: Artifact,
-  ): { threads: PrThread[]; worktree?: WorktreeInfo } {
+  ): Promise<{ threads: PrThread[]; worktree?: WorktreeInfo }> {
     if (artifact.kind !== "github-pr" || !artifact.repo || !artifact.number) {
       throw new Error("Current page is not a GitHub pull request");
     }
@@ -323,7 +373,7 @@ export class SessionManager implements TerminalHost {
       this.prHeadRefs.set(key, res.pr.headRefName);
     }
     const sessionId = terminalId(this.stateDir, artifactDirId(key));
-    const worktree = getWorktreeStatus(prWorktreePath(sessionId, this.stateDir), env);
+    const worktree = await getWorktreeStatus(prWorktreePath(sessionId, this.stateDir), env);
     return { threads: res.threads, worktree };
   }
 
@@ -341,12 +391,12 @@ export class SessionManager implements TerminalHost {
     }
   }
 
-  decideApproval(
+  async decideApproval(
     key: string,
     id: string,
     decision: "approve" | "reject",
-  ): PendingApproval[] {
-    const approvals = decideApproval(this.stateDir, key, id, decision, {
+  ): Promise<PendingApproval[]> {
+    const approvals = await decideApproval(this.stateDir, key, id, decision, {
       env: resolveShellEnv(),
     });
     this.broadcastApprovals(key);
@@ -357,10 +407,20 @@ export class SessionManager implements TerminalHost {
     sink: ClientSink,
     opts: AttachOptions & { artifact: Artifact; thread: PrThread },
   ): Promise<void> {
+    const epoch = this.currentEpoch(opts.key);
+    return this.runKeyExclusive(opts.key, () => this.addressThreadLocked(sink, opts, epoch));
+  }
+
+  private async addressThreadLocked(
+    sink: ClientSink,
+    opts: AttachOptions & { artifact: Artifact; thread: PrThread },
+    epoch: number,
+  ): Promise<void> {
     const { key, artifact, thread } = opts;
     if (artifact.kind !== "github-pr" || !artifact.repo || !artifact.number) {
       throw new Error("Address thread is only available on GitHub pull requests");
     }
+    if (this.currentEpoch(key) !== epoch) return;
 
     const env = resolveShellEnv();
     const repoRoot =
@@ -383,21 +443,37 @@ export class SessionManager implements TerminalHost {
       }
     }
 
-    const wt = ensurePrWorktree({
-      stateDir: this.stateDir,
-      sessionId,
-      repoRoot,
-      prNumber: artifact.number,
-      headRef,
-      env,
-    });
+    const controller = new AbortController();
+    this.prepControllers.set(key, controller);
+    let wt: WorktreeInfo;
+    try {
+      wt = await ensurePrWorktree({
+        stateDir: this.stateDir,
+        sessionId,
+        repoRoot,
+        prNumber: artifact.number,
+        headRef,
+        repo: artifact.repo,
+        env,
+        signal: controller.signal,
+      });
+    } catch (err) {
+      if (controller.signal.aborted || (err instanceof Error && err.name === "AbortError")) {
+        return;
+      }
+      throw err;
+    } finally {
+      if (this.prepControllers.get(key) === controller) this.prepControllers.delete(key);
+    }
+    if (controller.signal.aborted || this.currentEpoch(key) !== epoch) return;
 
     const existing = this.sessions.get(key);
     const alreadyInWorktree =
       Boolean(existing && existing.alive && !existing.disposed && existing.cwd === wt.path);
+    let attached = alreadyInWorktree;
 
     if (!alreadyInWorktree) {
-      await this.restart(sink, {
+      attached = await this.restartLocked(sink, {
         key,
         cols: opts.cols,
         rows: opts.rows,
@@ -407,6 +483,7 @@ export class SessionManager implements TerminalHost {
         context: opts.context ?? existing?.context,
       });
     }
+    if (!attached) return;
 
     const latest = thread.comments[thread.comments.length - 1] ?? thread.comments[0];
     const loc = thread.line ? `${thread.path}:${thread.line}` : thread.path;
@@ -414,13 +491,24 @@ export class SessionManager implements TerminalHost {
     const prompt = `Address PR #${artifact.number} review thread on ${loc} (@${latest?.author ?? "reviewer"}): "${excerpt}" (commentId=${thread.commentId}, threadId=${thread.id}). Make the fix in this worktree, run relevant tests, then draft a push (\`clip draft push\`) and a reply (\`clip draft reply --comment-id ${thread.commentId} --thread-id ${thread.id} --resolve --body "..."\`) for my approval.\r`;
 
     const delayMs = alreadyInWorktree ? 50 : 1200;
+    this.clearAddressTimer(key);
     const timer = setTimeout(() => {
+      if (this.addressTimers.get(key) === timer) this.addressTimers.delete(key);
       this.input(key, prompt);
     }, delayMs);
     timer.unref();
+    this.addressTimers.set(key, timer);
   }
 
   async removePrWorktree(
+    sink: ClientSink,
+    opts: AttachOptions & { force?: boolean },
+  ): Promise<void> {
+    this.abortPreparation(opts.key);
+    return this.runKeyExclusive(opts.key, () => this.removePrWorktreeLocked(sink, opts));
+  }
+
+  private async removePrWorktreeLocked(
     sink: ClientSink,
     opts: AttachOptions & { force?: boolean },
   ): Promise<void> {
@@ -441,16 +529,22 @@ export class SessionManager implements TerminalHost {
     if (prev && prev.cwd === wtPath) {
       this.kill(key);
     }
-    removePrWorktree(repoRoot, wtPath, { force: opts.force, env: resolveShellEnv() });
-    await this.attach(sink, {
-      key,
-      cols: opts.cols,
-      rows: opts.rows,
-      cwd: repoRoot,
-      harness: opts.harness ?? prev?.harness,
-      artifact,
-      context: opts.context ?? prev?.context,
-    });
+    const epoch = this.currentEpoch(key);
+    await removePrWorktree(repoRoot, wtPath, { force: opts.force, env: resolveShellEnv() });
+    if (this.currentEpoch(key) !== epoch) return;
+    await this.attachLocked(
+      sink,
+      {
+        key,
+        cols: opts.cols,
+        rows: opts.rows,
+        cwd: repoRoot,
+        harness: opts.harness ?? prev?.harness,
+        artifact,
+        context: opts.context ?? prev?.context,
+      },
+      epoch,
+    );
   }
 
   updateContext(key: string, artifact: Artifact | undefined, context: PageContext): void {
@@ -490,6 +584,17 @@ export class SessionManager implements TerminalHost {
   }
 
   async attach(sink: ClientSink, opts: AttachOptions): Promise<void> {
+    const epoch = this.currentEpoch(opts.key);
+    await this.runKeyExclusive(opts.key, async () => {
+      await this.attachLocked(sink, opts, epoch);
+    });
+  }
+
+  private async attachLocked(
+    sink: ClientSink,
+    opts: AttachOptions,
+    epoch: number,
+  ): Promise<boolean> {
     const key = opts.key;
     const cols = clampCols(opts.cols);
     const rows = clampRows(opts.rows);
@@ -497,6 +602,7 @@ export class SessionManager implements TerminalHost {
     if (access.revoked([key])) {
       throw new Error("You removed Clip's access to this page. To use it again, run: clip restore <page-url>");
     }
+    if (this.currentEpoch(key) !== epoch) return false;
     const existing = this.sessions.get(key);
     const sessionId = artifactDirId(key);
     if (existing && existing.alive && !existing.disposed) {
@@ -541,7 +647,7 @@ export class SessionManager implements TerminalHost {
       const drain = Promise.withResolvers<void>();
       existing.headless.write("", drain.resolve);
       await drain.promise;
-
+      if (this.currentEpoch(key) !== epoch) return false;
       if (!existing.disposed && existing.alive && this.sessions.get(key) === existing) {
         const replay =
           existing.serializeAddon.serialize({ scrollback: 2000 }) +
@@ -560,7 +666,7 @@ export class SessionManager implements TerminalHost {
           });
         }
         existing.sinks.add(sink);
-        return;
+        return true;
       }
     }
 
@@ -588,7 +694,11 @@ export class SessionManager implements TerminalHost {
     const repoRoot =
       pinnedRepo ??
       (opts.artifact?.repo ? matchLocalRepo(opts.artifact.repo, this.stateDir) : undefined);
-    const existingWt = getWorktreeStatus(prWorktreePath(harnessSessionId, this.stateDir), resolveShellEnv());
+    const existingWt = await getWorktreeStatus(prWorktreePath(harnessSessionId, this.stateDir), resolveShellEnv());
+    if (this.access().revoked([key])) {
+      throw new Error("You removed Clip's access to this page. To use it again, run: clip restore <page-url>");
+    }
+    if (this.currentEpoch(key) !== epoch) return false;
     const cwd = opts.cwd
       ? path.resolve(opts.cwd)
       : existingWt?.path ?? repoRoot ?? workspaceDir(sessionId, this.stateDir);
@@ -673,6 +783,7 @@ export class SessionManager implements TerminalHost {
       },
       { sink },
     );
+    return true;
   }
 
   startTerminal(spec: TerminalSpec, onExit: (code: number) => void): void {
@@ -835,6 +946,9 @@ export class SessionManager implements TerminalHost {
   }
 
   kill(key: string): void {
+    this.bumpEpoch(key);
+    this.clearAddressTimer(key);
+    this.abortPreparation(key);
     const session = this.sessions.get(key);
     if (!session) return;
     this.sessions.delete(key);
@@ -846,22 +960,37 @@ export class SessionManager implements TerminalHost {
   }
 
   async restart(sink: ClientSink, opts: AttachOptions): Promise<void> {
+    const epoch = this.currentEpoch(opts.key);
+    await this.runKeyExclusive(opts.key, async () => {
+      if (this.currentEpoch(opts.key) !== epoch) return;
+      await this.restartLocked(sink, opts);
+    });
+  }
+
+  private async restartLocked(sink: ClientSink, opts: AttachOptions): Promise<boolean> {
     const prev = this.sessions.get(opts.key);
     this.kill(opts.key);
-    await this.attach(sink, {
-      ...opts,
-      harness: opts.harness ?? prev?.harness,
-      artifact: opts.artifact ?? prev?.artifact,
-      context: opts.context ?? prev?.context,
-    });
+    const epoch = this.currentEpoch(opts.key);
+    return this.attachLocked(
+      sink,
+      {
+        ...opts,
+        harness: opts.harness ?? prev?.harness,
+        artifact: opts.artifact ?? prev?.artifact,
+        context: opts.context ?? prev?.context,
+      },
+      epoch,
+    );
   }
 
   async pinRepo(
     sink: ClientSink,
     opts: AttachOptions & { repoRoot: string | null },
   ): Promise<void> {
-    setPinnedRepo(this.stateDir, opts.key, opts.repoRoot);
-    await this.restart(sink, opts);
+    await this.runKeyExclusive(opts.key, async () => {
+      setPinnedRepo(this.stateDir, opts.key, opts.repoRoot);
+      await this.restartLocked(sink, opts);
+    });
   }
 
   list(): SessionInfo[] {
@@ -870,6 +999,11 @@ export class SessionManager implements TerminalHost {
 
   /** Resolves once every terminal's process is gone. */
   async shutdownAll(): Promise<void> {
+    for (const key of this.keyEpochs.keys()) this.bumpEpoch(key);
+    for (const controller of this.prepControllers.values()) controller.abort();
+    this.prepControllers.clear();
+    for (const timer of this.addressTimers.values()) clearTimeout(timer);
+    this.addressTimers.clear();
     const sessions = Array.from(this.sessions.values());
     for (const { key } of sessions) this.kill(key);
     await Promise.all(this.stopping);

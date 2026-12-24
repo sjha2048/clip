@@ -104,6 +104,13 @@ export interface TaskRuntimeOptions {
   suggestionRanker?: SuggestionRanker;
 }
 
+export interface PtyBinding {
+  brief: string;
+  memoryFile: string;
+  env: Record<string, string>;
+  sessionKey: string;
+}
+
 export interface SubmitInput {
   submissionId: string;
   taskId: string;
@@ -165,6 +172,8 @@ export class TaskRuntime {
   /** Runs with a process. These objects are authoritative until the run ends. */
   private readonly live = new Map<string, TaskRun>();
   private readonly starts = new Set<Promise<void>>();
+  private readonly pendingSubmissions = new Map<string, Promise<TaskRun>>();
+  private readonly taskStartQueues = new Map<string, Promise<void>>();
   private readonly flushTimers = new Map<string, Timer>();
   private readonly unsubscribers: Array<() => void>;
 
@@ -507,8 +516,8 @@ export class TaskRuntime {
 
   recordMemory(taskId: string, entry: MemoryEntryInput, runId?: string): DurableTask {
     const task = this.requireTask(taskId);
-    const run = this.requireRun(taskId, runId ?? task.activeRunId ?? "");
-    const sources = run.exposedSources;
+    const run = runId ? this.requireRun(taskId, runId) : undefined;
+    const sources = run ? run.exposedSources : (task.exposedSources ?? []);
     const now = Date.now();
     task.updatedAt = now;
     switch (entry.kind) {
@@ -521,7 +530,7 @@ export class TaskRuntime {
           summary: entry.text,
           reason: entry.reason,
           retryCondition: entry.retryCondition,
-          runId: run.runId,
+          runId: run?.runId,
           sources,
           timestamp: now,
         });
@@ -531,7 +540,7 @@ export class TaskRuntime {
           id: makeId("q"),
           question: entry.text,
           status: "open",
-          runId: run.runId,
+          runId: run?.runId,
           sources,
           createdAt: now,
         });
@@ -730,11 +739,7 @@ export class TaskRuntime {
   }
 
   /** Brief, filtered memory view, and environment for a Mac PTY session on a known task. */
-  ptyBinding(taskId: string): {
-    brief: string;
-    memoryFile: string;
-    env: Record<string, string>;
-  } | undefined {
+  ptyBinding(taskId: string): PtyBinding | undefined {
     const task = this.store.getTask(taskId);
     if (!task) return undefined;
     const access = this.store.access();
@@ -789,7 +794,12 @@ export class TaskRuntime {
     }
     this.recordExposure(task, [...sources]);
 
-    return { brief: brief.text, memoryFile, env };
+    return {
+      brief: brief.text,
+      memoryFile,
+      env,
+      sessionKey: task.ptySessionKey ?? taskId,
+    };
   }
 
   /**
@@ -797,6 +807,9 @@ export class TaskRuntime {
    * then fails to start ends the run as failed. The same submission is never dispatched twice.
    */
   async submitPrompt(input: SubmitInput): Promise<TaskRun> {
+    const pending = this.pendingSubmissions.get(input.submissionId);
+    if (pending) return pending;
+
     const priorId = this.store.getRunIdBySubmission(input.submissionId);
     const prior = priorId ? this.findRun(priorId) : undefined;
     if (prior) {
@@ -815,29 +828,105 @@ export class TaskRuntime {
     if (!adapter) throw new Error(`"${harnessId}" is not a supported agent.`);
     if (active) return this.followUp(task, active, adapter, input.submissionId, prompt);
 
-    const located = adapter.locate();
-    if (!located.available) throw new Error(located.reason);
-    const access = this.store.access();
-    const revoked = access.revoked([task.scopedKey]);
-    let snapshot: SourceSnapshot;
-    if (revoked) {
-      // Nothing that names the page: titles and addresses can hold its content.
-      snapshot = {
-        artifact: { key: task.artifactKey, kind: task.kind, label: task.kind },
-        coverage: "unavailable",
-        accessState: "revoked",
-        capturedAt: Date.now(),
-      };
-    } else {
-      // The snapshot from invocation time wins: the user may have changed tabs since.
-      snapshot = input.snapshot && !input.continueTaskId ? input.snapshot : this.snapshotOf(task);
-      this.requireOwnSnapshot(task, snapshot);
-      this.adoptProfile(task, snapshot);
+    const reservation = Promise.withResolvers<TaskRun>();
+    // Joined callers still receive this rejection; the handler prevents Bun from reporting it
+    // as unhandled when the original caller is the only one awaiting the submission.
+    void reservation.promise.catch(() => {});
+    this.pendingSubmissions.set(input.submissionId, reservation.promise);
+    let handingOff = false;
+    try {
+      const outcome = await this.startNewRunSerialized(input, task.taskId, prompt);
+      if (outcome.kind === "run") {
+        reservation.resolve(outcome.run);
+        return outcome.run;
+      }
+      // Let the follow-up recurse under the same submission id if the run ended before reading it.
+      handingOff = true;
+      if (this.pendingSubmissions.get(input.submissionId) === reservation.promise) {
+        this.pendingSubmissions.delete(input.submissionId);
+      }
+      const follow = this.followUp(
+        outcome.task,
+        outcome.run,
+        outcome.adapter,
+        input.submissionId,
+        prompt,
+      );
+      reservation.resolve(follow);
+      return await follow;
+    } catch (error) {
+      if (!handingOff) reservation.reject(error);
+      throw error;
+    } finally {
+      if (
+        !handingOff &&
+        this.pendingSubmissions.get(input.submissionId) === reservation.promise
+      ) {
+        this.pendingSubmissions.delete(input.submissionId);
+      }
     }
-    const { cwd, repoRoot, worktree } = this.resolveWorkingDirectory(task);
+  }
 
-    const brief = buildBrief({ store: this.store, stateDir: this.stateDir, task, snapshot, checkout: worktree });
-    const resumes = task.harnessSessionId && !task.sessionTainted;
+  private async withTaskStartLock<T>(taskId: string, action: () => Promise<T>): Promise<T> {
+    const prev = this.taskStartQueues.get(taskId) ?? Promise.resolve();
+    const gate = Promise.withResolvers<void>();
+    const tail = prev.then(() => gate.promise);
+    this.taskStartQueues.set(taskId, tail);
+    try {
+      await prev;
+      return await action();
+    } finally {
+      gate.resolve();
+      if (this.taskStartQueues.get(taskId) === tail) this.taskStartQueues.delete(taskId);
+    }
+  }
+
+  private async startNewRunSerialized(
+    input: SubmitInput,
+    taskId: string,
+    prompt: string,
+  ): Promise<
+    | { kind: "run"; run: TaskRun }
+    | { kind: "followUp"; task: DurableTask; run: TaskRun; adapter: HarnessAdapter }
+  > {
+    return this.withTaskStartLock(taskId, async () => {
+      const priorId = this.store.getRunIdBySubmission(input.submissionId);
+      const prior = priorId ? this.findRun(priorId) : undefined;
+      if (prior && (prior.status !== "failed" || prior.acknowledged)) {
+        return { kind: "run", run: prior };
+      }
+      if (prior) this.store.forgetSubmission(input.submissionId);
+
+      const task = this.requireTask(taskId);
+      const active = task.activeRunId ? this.live.get(task.activeRunId) : undefined;
+      const mode = active?.mode ?? input.mode ?? this.defaultMode;
+      const harnessId = active?.harnessId ?? input.harness ?? task.harnessId ?? "pi";
+      const adapter = this.adapters[mode].get(harnessId);
+      if (!adapter) throw new Error(`"${harnessId}" is not a supported agent.`);
+      if (active) return { kind: "followUp", task, run: active, adapter };
+
+      const located = adapter.locate();
+      if (!located.available) throw new Error(located.reason);
+      const access = this.store.access();
+      const revoked = access.revoked([task.scopedKey]);
+      let snapshot: SourceSnapshot;
+      if (revoked) {
+        // Nothing that names the page: titles and addresses can hold its content.
+        snapshot = {
+          artifact: { key: task.artifactKey, kind: task.kind, label: task.kind },
+          coverage: "unavailable",
+          accessState: "revoked",
+          capturedAt: Date.now(),
+        };
+      } else {
+        // The snapshot from invocation time wins: the user may have changed tabs since.
+        snapshot = input.snapshot && !input.continueTaskId ? input.snapshot : this.snapshotOf(task);
+        this.requireOwnSnapshot(task, snapshot);
+        this.adoptProfile(task, snapshot);
+      }
+      const { cwd, repoRoot, worktree } = await this.resolveWorkingDirectory(task);
+      const brief = buildBrief({ store: this.store, stateDir: this.stateDir, task, snapshot, checkout: worktree });
+      const resumes = task.harnessSessionId && !task.sessionTainted;
     const sessionId = resumes
       ? task.harnessSessionId!
       : keyToSessionId(`${task.taskId}-${crypto.randomBytes(3).toString("hex")}`);
@@ -909,11 +998,12 @@ export class TaskRuntime {
     });
     this.live.set(run.runId, run);
 
-    const env = this.runEnv(task, run, snapshot, { contextFile, memoryFile, repoRoot, worktree });
-    const started = this.start(adapter, run, `${brief.text}\n\n---\n\nThe user's request:\n${prompt}`, promptFile, env);
-    this.starts.add(started);
-    void started.finally(() => this.starts.delete(started));
-    return run;
+      const env = this.runEnv(task, run, snapshot, { contextFile, memoryFile, repoRoot, worktree });
+      const started = this.start(adapter, run, `${brief.text}\n\n---\n\nThe user's request:\n${prompt}`, promptFile, env);
+      this.starts.add(started);
+      void started.finally(() => this.starts.delete(started));
+      return { kind: "run", run };
+    });
   }
 
   private async start(
@@ -1204,11 +1294,11 @@ export class TaskRuntime {
     }
   }
 
-  private resolveWorkingDirectory(task: DurableTask): {
+  private async resolveWorkingDirectory(task: DurableTask): Promise<{
     cwd: string;
     repoRoot?: string;
     worktree?: WorktreeInfo;
-  } {
+  }> {
     const pinned = loadPins(this.stateDir)[task.scopedKey];
     const repo = parseArtifact(task.returnUrl).repo;
     const repoRoot = pinned ?? (repo ? matchLocalRepo(repo, this.stateDir) : undefined);
@@ -1219,8 +1309,8 @@ export class TaskRuntime {
     const env = resolveShellEnv();
     const worktreeId = readArtifactState(this.stateDir, task.memoryId!)?.legacyId ?? task.memoryId!;
     const worktree =
-      getWorktreeStatus(prWorktreePath(worktreeId, this.stateDir), env) ??
-      (repoRoot ? getWorktreeStatus(repoRoot, env) : undefined);
+      (await getWorktreeStatus(prWorktreePath(worktreeId, this.stateDir), env)) ??
+      (repoRoot ? await getWorktreeStatus(repoRoot, env) : undefined);
     if (worktree) return { cwd: worktree.path, repoRoot, worktree };
     if (repoRoot) return { cwd: repoRoot, repoRoot };
     const cwd = workspaceDir(keyToSessionId(task.taskId), this.stateDir);
@@ -1345,6 +1435,7 @@ export class TaskRuntime {
     if (!task) return;
     task.harnessId = info.harnessId;
     task.harnessSessionId = task.harnessSessionId ?? taskId;
+    task.ptySessionKey = task.ptySessionKey ?? taskId;
     task.harnessCwd = info.cwd;
     if (info.repoRoot) {
       task.repoRoot = info.repoRoot;

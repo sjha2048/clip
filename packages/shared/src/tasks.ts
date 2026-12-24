@@ -142,6 +142,8 @@ export interface DurableTask {
   harnessId?: string;
   harnessSessionId?: string;
   harnessCwd?: string;
+  /** Persisted harness session key for the Mac terminal, defaulting to the task id. */
+  ptySessionKey?: string;
   /** Set when a previously linked source was revoked and the old transcript may contain private content. */
   sessionTainted?: boolean;
   /** Directory ID under artifacts/ holding this item's memory.md. */

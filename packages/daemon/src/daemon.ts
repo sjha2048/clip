@@ -343,16 +343,18 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<StartD
         }
         break;
       case "pr_threads":
-        try {
-          const result = manager.getPrThreads(msg.key, msg.artifact);
-          sink({ type: "pr_threads", key: msg.key, ...result });
-        } catch (err) {
-          sink({
-            type: "error",
-            key: msg.key,
-            message: err instanceof Error ? err.message : String(err),
+        void manager
+          .getPrThreads(msg.key, msg.artifact)
+          .then((result) => {
+            sink({ type: "pr_threads", key: msg.key, ...result });
+          })
+          .catch((err) => {
+            sink({
+              type: "error",
+              key: msg.key,
+              message: err instanceof Error ? err.message : String(err),
+            });
           });
-        }
         break;
       case "address_thread":
         void manager.addressThread(sink, msg).catch((err) => {
@@ -380,17 +382,19 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<StartD
         runtime.announceApprovals(msg.key);
         break;
       case "approval_decide":
-        try {
-          const approvals = manager.decideApproval(msg.key, msg.id, msg.decision);
-          runtime.announceApprovals(msg.key);
-          sink({ type: "approvals", key: msg.key, approvals });
-        } catch (err) {
-          sink({
-            type: "error",
-            key: msg.key,
-            message: err instanceof Error ? err.message : String(err),
+        void manager
+          .decideApproval(msg.key, msg.id, msg.decision)
+          .then((approvals) => {
+            runtime.announceApprovals(msg.key);
+            sink({ type: "approvals", key: msg.key, approvals });
+          })
+          .catch((err) => {
+            sink({
+              type: "error",
+              key: msg.key,
+              message: err instanceof Error ? err.message : String(err),
+            });
           });
-        }
         break;
       case "pty_attach":
         if (!ptySubscriptions.has(sink)) ptySubscriptions.set(sink, ptyManager.subscribe(sink));
