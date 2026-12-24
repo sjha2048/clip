@@ -14,11 +14,23 @@ import {
   taskIdToOpenCodeSessionId,
   taskIdToUuid,
 } from "../src/harness/pty-adapters.ts";
-import { configPath, workspaceDir } from "../src/paths.ts";
+import { artifactDirId } from "../src/identity.ts";
+import { ensureCliLauncher } from "../src/install-host.ts";
+import { appendMemoryEntry, ensureArtifactMemory } from "../src/memory.ts";
+import {
+  configPath,
+  memoryMarkdownPath,
+  memoryViewPath,
+  promptFilePath,
+  workspaceDir,
+} from "../src/paths.ts";
 import { PtyManager } from "../src/pty-manager.ts";
+import { TaskRuntime } from "../src/runtime.ts";
+import { linkArtifactToWorkstream } from "../src/workstreams.ts";
 
 const tempDirs: string[] = [];
 const managers: PtyManager[] = [];
+const runtimes: TaskRuntime[] = [];
 
 function makeTempDir(prefix: string): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -26,9 +38,12 @@ function makeTempDir(prefix: string): string {
   return dir;
 }
 
-afterEach(() => {
+afterEach(async () => {
   for (const m of managers.splice(0)) {
     m.closeAll();
+  }
+  for (const runtime of runtimes.splice(0)) {
+    await runtime.shutdown();
   }
   for (const dir of tempDirs.splice(0)) {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -661,4 +676,223 @@ describe("PtyManager PTY lifecycle", () => {
     expect(fs.existsSync(revokedWsContext)).toBe(false);
     expect(fs.existsSync(keptWsContext)).toBe(true);
   });
+
+  test("known task PTY receives brief, saved memory, workstream env, and can add memory without a run id", async () => {
+    const stateDir = makeTempDir("clip-pty-memory-state-");
+    const emptyRoots = makeTempDir("clip-pty-memory-roots-");
+    const scriptPath = path.join(stateDir, "memory-harness.sh");
+    fs.writeFileSync(
+      scriptPath,
+      [
+        "#!/bin/sh",
+        'echo "CLIP_TASK_ID=$CLIP_TASK_ID"',
+        'echo "CLIP_RUN_ID=${CLIP_RUN_ID:-unset}"',
+        'echo "CLIP_ARTIFACT_KEY=$CLIP_ARTIFACT_KEY"',
+        'echo "CLIP_ARTIFACT_ID=$CLIP_ARTIFACT_ID"',
+        'echo "CLIP_ARTIFACT_KIND=$CLIP_ARTIFACT_KIND"',
+        'echo "CLIP_MEMORY_FILE=$CLIP_MEMORY_FILE"',
+        'echo "CLIP_WORKSTREAM=$CLIP_WORKSTREAM"',
+        'echo "CLIP_WORKSTREAM_FILE=$CLIP_WORKSTREAM_FILE"',
+        'echo "MEMORY_BEGIN"',
+        'cat "$CLIP_MEMORY_FILE"',
+        'echo "MEMORY_END"',
+        'echo "CONTEXT_BEGIN"',
+        'cat "$CLIP_CONTEXT_FILE"',
+        'echo "CONTEXT_END"',
+        'clip memory add decisions "Added from the PTY session"',
+        'echo "CLIP_ADD_EXIT=$?"',
+        "sleep 5",
+      ].join("\n"),
+      { encoding: "utf8", mode: 0o755 },
+    );
+    writeUserConfig(stateDir, {
+      harness: "test-sh",
+      harnessCommand: "/bin/sh",
+      harnessArgs: [scriptPath],
+      repoRoots: [emptyRoots],
+    });
+    ensureCliLauncher(stateDir);
+
+    const runtime = new TaskRuntime({ stateDir });
+    runtimes.push(runtime);
+    const url = `https://www.notion.so/acme/Downloads-Spec-${"a".repeat(32)}`;
+    const { task } = await runtime.invoke("inv-memory", { url, title: "Downloads Spec | Notion" });
+    const sibling = (
+      await runtime.invoke("inv-sibling", {
+        url: "https://acme.atlassian.net/browse/ENG-9",
+        title: "ENG-9: Shared rollout - Jira",
+      })
+    ).task;
+    runtime.recordDecision(task.taskId, { text: "Use cached index for downloads", status: "confirmed" });
+    runtime.recordDecision(sibling.taskId, { text: "Rollout starts Monday", status: "confirmed" });
+    linkArtifactToWorkstream(
+      stateDir,
+      { key: task.scopedKey, sessionId: task.memoryId!, label: task.label, kind: task.kind, url: task.returnUrl },
+      "Downloads Launch",
+    );
+    linkArtifactToWorkstream(
+      stateDir,
+      {
+        key: sibling.scopedKey,
+        sessionId: sibling.memoryId!,
+        label: sibling.label,
+        kind: sibling.kind,
+        url: sibling.returnUrl,
+      },
+      "Downloads Launch",
+    );
+    const sideId = artifactDirId(task.scopedKey);
+    expect(sideId).not.toBe(task.memoryId);
+    const sideMemory = ensureArtifactMemory(stateDir, sideId, task.scopedKey, task.label);
+    appendMemoryEntry(sideMemory, "notes", "Side panel only note about cache headers");
+
+    const manager = new PtyManager({
+      stateDir,
+      runtime,
+      idleTimeoutMs: 500,
+      shellEnv: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+    });
+    managers.push(manager);
+    const client = new MessageCollector();
+    await manager.attach(client.sink, { taskId: task.taskId, cols: 80, rows: 24 });
+    await client.waitForOutput(task.taskId, "CLIP_ADD_EXIT=0", 8000);
+
+    const sessionId = keyToSessionId(task.taskId);
+    const viewPath = memoryViewPath(sessionId, stateDir);
+    const output = client.outputFor(task.taskId);
+    expect(output).toContain(`CLIP_ARTIFACT_KEY=${task.scopedKey}`);
+    expect(output).toContain(`CLIP_ARTIFACT_ID=${task.memoryId}`);
+    expect(output).toContain(`CLIP_ARTIFACT_KIND=${task.kind}`);
+    expect(output).toContain(`CLIP_MEMORY_FILE=${viewPath}`);
+    expect(output).toContain("CLIP_WORKSTREAM=downloads-launch");
+    expect(output).toContain(
+      `CLIP_WORKSTREAM_FILE=${path.join(stateDir, "workstreams", "downloads-launch.md")}`,
+    );
+    expect(output).toContain("CLIP_RUN_ID=unset");
+
+    const context = fs.readFileSync(
+      path.join(workspaceDir(sessionId, stateDir), "context.md"),
+      "utf8",
+    );
+    expect(context).toContain("Use cached index for downloads");
+    expect(context).toContain("Downloads Launch");
+    expect(context).toContain("Rollout starts Monday");
+    expect(fs.existsSync(path.join(stateDir, "artifacts", task.memoryId!, "context.md"))).toBe(false);
+
+    const memoryView = fs.readFileSync(viewPath, "utf8");
+    expect(memoryView).toContain("Use cached index for downloads");
+    expect(memoryView).toContain("Side panel only note about cache headers");
+
+    const prompt = fs.readFileSync(promptFilePath(sessionId, stateDir), "utf8");
+    expect(prompt).toContain(viewPath);
+    expect(prompt).toContain("Do not repeat dismissed findings");
+    expect(prompt).toContain("clip memory add");
+
+    const sharedMemory = fs.readFileSync(memoryMarkdownPath(task.memoryId!, stateDir), "utf8");
+    expect(sharedMemory).toContain("Added from the PTY session");
+  }, 15_000);
+
+  test("PTY session hides revoked sources, closes on sibling revocation, and refuses revoked attach and memory writes", async () => {
+    const stateDir = makeTempDir("clip-pty-revoked-memory-");
+    const emptyRoots = makeTempDir("clip-pty-revoked-roots-");
+    const scriptPath = path.join(stateDir, "revoked-harness.sh");
+    fs.writeFileSync(
+      scriptPath,
+      [
+        "#!/bin/sh",
+        'cat "$CLIP_MEMORY_FILE"',
+        'echo "CONTEXT_BEGIN"',
+        'cat "$CLIP_CONTEXT_FILE"',
+        'echo "REVOKE_DONE"',
+        "sleep 5",
+      ].join("\n"),
+      { encoding: "utf8", mode: 0o755 },
+    );
+    writeUserConfig(stateDir, {
+      harness: "test-sh",
+      harnessCommand: "/bin/sh",
+      harnessArgs: [scriptPath],
+      repoRoots: [emptyRoots],
+    });
+
+    const runtime = new TaskRuntime({ stateDir });
+    runtimes.push(runtime);
+    const url = `https://www.notion.so/acme/Plan-${"b".repeat(32)}`;
+    const { task } = await runtime.invoke("inv-plan", { url, title: "Plan | Notion" });
+    const sibling = (
+      await runtime.invoke("inv-ticket", {
+        url: "https://acme.atlassian.net/browse/SEC-7",
+        title: "SEC-7: Secret rollout - Jira",
+      })
+    ).task;
+    runtime.recordDecision(sibling.taskId, { text: "Secret sibling decision", status: "confirmed" });
+    linkArtifactToWorkstream(
+      stateDir,
+      { key: task.scopedKey, sessionId: task.memoryId!, label: task.label, kind: task.kind, url: task.returnUrl },
+      "Rollout",
+    );
+    linkArtifactToWorkstream(
+      stateDir,
+      {
+        key: sibling.scopedKey,
+        sessionId: sibling.memoryId!,
+        label: sibling.label,
+        kind: sibling.kind,
+        url: sibling.returnUrl,
+      },
+      "Rollout",
+    );
+
+    const manager = new PtyManager({
+      stateDir,
+      runtime,
+      idleTimeoutMs: 500,
+      shellEnv: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+    });
+    managers.push(manager);
+    const first = new MessageCollector();
+    await manager.attach(first.sink, { taskId: task.taskId, cols: 80, rows: 24 });
+    await first.waitForOutput(task.taskId, "REVOKE_DONE");
+    expect(first.outputFor(task.taskId)).toContain("Secret sibling decision");
+
+    runtime.revokeSource(sibling.scopedKey);
+    manager.closeRevoked(sibling.scopedKey);
+    expect(manager.list().find((s) => s.taskId === task.taskId)?.state).toBe("exited");
+
+    const second = new MessageCollector();
+    await manager.attach(second.sink, { taskId: task.taskId, cols: 80, rows: 24 });
+    await second.waitForOutput(task.taskId, "REVOKE_DONE");
+    const secondOutput = second.outputFor(task.taskId);
+    expect(secondOutput).not.toContain("Secret sibling decision");
+    expect(secondOutput).not.toContain("SEC-7: Secret rollout");
+
+    runtime.revokeSource(task.scopedKey);
+    await expect(
+      manager.attach(new MessageCollector().sink, { taskId: task.taskId, cols: 80, rows: 24 }),
+    ).rejects.toThrow(
+      "You removed Clip's access to this page. To use it again, run: clip restore <page-url>",
+    );
+
+    const cli = ensureCliLauncher(stateDir);
+    const env: Record<string, string | undefined> = {
+      ...process.env,
+      CLIP_STATE_DIR: stateDir,
+      CLIP_TASK_ID: task.taskId,
+      CLIP_ARTIFACT_KEY: task.scopedKey,
+      CLIP_ARTIFACT_ID: task.memoryId,
+      CLIP_ARTIFACT_KIND: task.kind,
+      CLIP_PAGE_TITLE: task.label,
+    };
+    delete env.CLIP_RUN_ID;
+    const res = Bun.spawnSync([cli, "memory", "add", "decisions", "Blocked write"], {
+      env,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(res.exitCode).not.toBe(0);
+    expect(new TextDecoder().decode(res.stderr)).toContain("removed Clip's access");
+    expect(fs.readFileSync(memoryMarkdownPath(task.memoryId!, stateDir), "utf8")).not.toContain(
+      "Blocked write",
+    );
+  }, 15_000);
 });

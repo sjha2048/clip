@@ -196,6 +196,12 @@ export class PtyManager {
 
   async attach(sink: ClientSink, msg: PtyAttachRequest): Promise<void> {
     const { taskId } = msg;
+    const task = this.runtime?.store.getTask(taskId);
+    if (task && this.runtime!.store.revocations()([task.scopedKey])) {
+      throw new Error(
+        "You removed Clip's access to this page. To use it again, run: clip restore <page-url>",
+      );
+    }
     const cols = clampCols(msg.cols);
     const rows = clampRows(msg.rows);
     const startSinkEpoch = this.getSinkEpoch(sink, taskId);
@@ -435,6 +441,7 @@ export class PtyManager {
     const taskInfo = this.runtime?.getTaskSnapshot(taskId);
     const task = taskInfo?.task;
     const snapshot = taskInfo?.snapshot;
+    const binding = this.runtime?.ptyBinding(taskId);
 
     const url = msg.url ?? snapshot?.url ?? task?.returnUrl;
     const title = msg.title ?? snapshot?.title ?? task?.label ?? taskId;
@@ -465,6 +472,8 @@ export class PtyManager {
       pageText: snapshot?.text,
       selection: snapshot?.selection,
       clipboardText: msg.clipboardText,
+      brief: binding?.brief,
+      memoryFile: binding?.memoryFile,
     });
 
     const shellEnv = this.shellEnvOverride ?? resolveShellEnv();
@@ -479,6 +488,7 @@ export class PtyManager {
       initialPrompt: msg.prompt,
     });
 
+    if (binding) Object.assign(resolved.env, binding.env);
     if (url) resolved.env.CLIP_PAGE_URL = url;
     if (title) resolved.env.CLIP_PAGE_TITLE = title;
     if (repoRoot) resolved.env.CLIP_REPO_ROOT = repoRoot;
@@ -604,13 +614,17 @@ export class PtyManager {
     pageText?: string;
     selection?: string;
     clipboardText?: string;
+    brief?: string;
+    memoryFile?: string;
   }): { contextFile?: string; promptFile?: string } {
     const hasContext = Boolean(
       info.url ||
         info.pageText ||
         info.selection ||
         info.clipboardText ||
-        info.repoRoot,
+        info.repoRoot ||
+        info.brief ||
+        info.memoryFile,
     );
     if (!hasContext) return {};
 
@@ -628,6 +642,9 @@ export class PtyManager {
     if (info.clipboardText?.trim()) {
       lines.push("", "## Clipboard", "", info.clipboardText.trim());
     }
+    if (info.brief?.trim()) {
+      lines.push("", "## Saved context", "", info.brief.trim());
+    }
 
     const artDir = artifactDir(info.safeId, this.stateDir);
     ensureDir(artDir);
@@ -642,6 +659,13 @@ export class PtyManager {
     ];
     if (info.url) promptLines.push(`Page URL: ${info.url}`);
     if (info.repoRoot) promptLines.push(`Working directory is local git repo: ${info.repoRoot}`);
+    if (info.memoryFile) {
+      promptLines.push(
+        `Persistent artifact memory ($CLIP_MEMORY_FILE): ${info.memoryFile}`,
+        "Read $CLIP_MEMORY_FILE to recall prior decisions and dismissed findings. Do not repeat dismissed findings.",
+        "After the user confirms a durable decision, save it with `clip memory add decisions <text>`.",
+      );
+    }
     const promptFile = promptFilePath(info.safeId, this.stateDir);
     fs.writeFileSync(promptFile, `${promptLines.join("\n")}\n`, { encoding: "utf8", mode: 0o600 });
 
