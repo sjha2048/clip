@@ -41,7 +41,7 @@ import {
   type HarnessStreamEvent,
   type PiRpcAdapterOptions,
 } from "./harness/index.ts";
-import { linkedKey, privateDirId, withoutProfile } from "./identity.ts";
+import { artifactDirId, linkedKey, privateDirId, withoutProfile } from "./identity.ts";
 import { findDiscrepancies, findPrDependencies, linkedKeys, materialVersion } from "./links.ts";
 import {
   appendMemoryEntry,
@@ -725,6 +725,69 @@ export class TaskRuntime {
   previewBrief(taskId: string): string {
     const task = this.requireTask(taskId);
     return buildBrief({ store: this.store, stateDir: this.stateDir, task, snapshot: this.snapshotOf(task) }).text;
+  }
+
+  /** Brief, filtered memory view, and environment for a Mac PTY session on a known task. */
+  ptyBinding(taskId: string): {
+    brief: string;
+    memoryFile: string;
+    env: Record<string, string>;
+  } | undefined {
+    const task = this.store.getTask(taskId);
+    if (!task) return undefined;
+    const access = this.store.access();
+    const ownRevoked = access.revoked([task.scopedKey]);
+    const brief = buildBrief({
+      store: this.store,
+      stateDir: this.stateDir,
+      task,
+      snapshot: this.snapshotOf(task),
+    });
+
+    const memoryId = task.memoryId ?? privateDirId(task.scopedKey);
+    let memory = "";
+    if (!ownRevoked) {
+      const memoryPath = ensureArtifactMemory(this.stateDir, memoryId, task.artifactKey, task.label);
+      const taskMemory = fs.readFileSync(memoryPath, "utf8");
+      memory = filterMemory(taskMemory, access.hidden);
+      const sideId = artifactDirId(task.scopedKey);
+      const sidePath = memoryMarkdownPath(sideId, this.stateDir);
+      if (sideId !== memoryId && fs.existsSync(sidePath)) {
+        const side = filterMemory(fs.readFileSync(sidePath, "utf8"), access.hidden);
+        const present = new Set(taskMemory.split("\n").filter((line) => line.startsWith("- ")));
+        const extra = side
+          .split("\n")
+          .filter((line) => line.startsWith("- ") && !present.has(line));
+        if (extra.length > 0) {
+          memory = `${memory.trimEnd()}\n\n## Side panel memory\n\n${extra.join("\n")}\n`;
+        }
+      }
+    }
+
+    const runDir = keyToSessionId(task.taskId);
+    ensureDir(artifactDir(runDir, this.stateDir));
+    const memoryFile = memoryViewPath(runDir, this.stateDir);
+    fs.writeFileSync(memoryFile, memory, { mode: 0o600 });
+
+    const workstream = ownRevoked ? undefined : getWorkstreamForArtifact(this.stateDir, task.scopedKey);
+    const env: Record<string, string> = {
+      CLIP_ARTIFACT_KEY: task.scopedKey,
+      CLIP_ARTIFACT_ID: memoryId,
+      CLIP_ARTIFACT_KIND: task.kind,
+      CLIP_MEMORY_FILE: memoryFile,
+    };
+    if (workstream) {
+      env.CLIP_WORKSTREAM = workstream.id;
+      env.CLIP_WORKSTREAM_FILE = workstream.memoryFile;
+    }
+
+    const sources = new Set(brief.sources);
+    for (const id of memoryEntryIds(memory)) {
+      for (const source of this.store.memoryEntrySources(id)) sources.add(source);
+    }
+    this.recordExposure(task, [...sources]);
+
+    return { brief: brief.text, memoryFile, env };
   }
 
   /**

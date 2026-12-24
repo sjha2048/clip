@@ -376,6 +376,14 @@ export async function main(args: string[]): Promise<void> {
         return;
       }
 
+      const denyRevoked = () => {
+        if (!access.revoked([cur.key])) return;
+        console.error(
+          "You removed Clip's access to this page. To use it again, run: clip restore <page-url>",
+        );
+        process.exit(1);
+      };
+
       if (sub === "add") {
         const rawSec = (args[2] || "").toLowerCase();
         const section = VALID_SECTIONS[rawSec];
@@ -383,12 +391,14 @@ export async function main(args: string[]): Promise<void> {
           console.error(`Invalid section "${args[2] ?? ""}". Use: decisions, dismissed, questions, notes`);
           process.exit(2);
         }
-        const text = taskId ? leadingText(args.slice(3)) : args.slice(3).join(" ").trim();
+        denyRevoked();
+        const text =
+          taskId && runId ? leadingText(args.slice(3)) : args.slice(3).join(" ").trim();
         if (!text) {
           console.error("Usage: clip memory add <section> <text>");
           process.exit(2);
         }
-        if (taskId) {
+        if (taskId && runId) {
           let entry: MemoryEntryInput;
           if (section === "questions") entry = { kind: "question", text };
           else if (section !== "decisions") entry = { kind: "note", section, text };
@@ -414,10 +424,11 @@ export async function main(args: string[]): Promise<void> {
       if (sub === "failed") {
         const text = leadingText(args.slice(2));
         const reason = getFlag(args, "--reason");
-        if (!taskId || !text || !reason) {
+        if (!taskId || !runId || !text || !reason) {
           console.error("Usage, inside a background run: clip memory failed <text> --reason <why> [--retry-when <condition>]");
           process.exit(2);
         }
+        denyRevoked();
         const entry: MemoryEntryInput = {
           kind: "failed-attempt",
           text,
@@ -445,7 +456,8 @@ export async function main(args: string[]): Promise<void> {
           process.exit(2);
         }
         const entry = reason ? `${finding} (reason: ${reason})` : finding;
-        if (taskId) {
+        denyRevoked();
+        if (taskId && runId) {
           const note: MemoryEntryInput = { kind: "note", section: "dismissed", text: entry };
           await askDaemon(stateDir, { type: "record_memory", taskId, runId, entry: note });
           console.log("Dismissed finding saved.");
