@@ -332,6 +332,95 @@ describe("daemon Unix socket survival", () => {
   });
 });
 
+describe("daemon Unix socket lifecycle events", () => {
+  test("routes pty_event messages through the socket and honors the live nonce", async () => {
+    const prevSkip = process.env.CLIP_SKIP_SHELL_ENV;
+    process.env.CLIP_SKIP_SHELL_ENV = "1";
+    const stateDir = createTempStateDir();
+    let stopDaemon: (() => void) | null = null;
+    const scriptPath = path.join(stateDir, "lifecycle-harness.sh");
+    fs.writeFileSync(
+      scriptPath,
+      [
+        "#!/bin/sh",
+        'echo "READY NONCE=$CLIP_SPAWN_NONCE"',
+        "while IFS= read -r line; do",
+        '  echo "ECHO:$line"',
+        "done",
+      ].join("\n"),
+      { encoding: "utf8", mode: 0o755 },
+    );
+    fs.writeFileSync(
+      configPath(stateDir),
+      JSON.stringify({ harness: { name: "life", command: "/bin/sh", args: [scriptPath] } }),
+      "utf8",
+    );
+    try {
+      const started = await startDaemon({ stateDir, registerSignals: false });
+      if (started.alreadyRunning) throw new Error("unexpected alreadyRunning");
+      stopDaemon = started.stop;
+      const taskId = "task-daemon-pty-event";
+      const client = await connectUnixClient(started.socketPath);
+      client.send({ type: "pty_attach", taskId, cols: 80, rows: 24 });
+      await client.queue.waitFor(
+        (m) => m.type === "pty_status" && m.taskId === taskId && m.state === "running",
+      );
+
+      let output = "";
+      let nonce = "";
+      while (!nonce) {
+        const msg = await client.queue.next();
+        if (msg.type === "pty_output" && msg.taskId === taskId) {
+          output += msg.data;
+          const match = output.match(/NONCE=([0-9a-f-]+)/);
+          if (match) nonce = match[1]!;
+        }
+      }
+
+      const reporter = await connectUnixClient(started.socketPath);
+      reporter.send({ type: "pty_event", taskId, nonce: "stale", event: "working" });
+      reporter.send({
+        type: "pty_event",
+        taskId,
+        nonce,
+        event: "permission",
+        requestId: "req-daemon-1",
+      });
+      const waiting = await client.queue.waitFor(
+        (m) => m.type === "pty_status" && m.taskId === taskId && m.activity === "permission",
+      );
+      if (waiting.type !== "pty_status") throw new Error("unreachable");
+      expect(waiting.state).toBe("idle");
+      expect(waiting.activity).toBe("permission");
+
+      reporter.send({
+        type: "pty_event",
+        taskId,
+        nonce,
+        event: "resolved",
+        requestId: "req-daemon-1",
+      });
+      const resumed = await client.queue.waitFor(
+        (m) =>
+          m.type === "pty_status" &&
+          m.taskId === taskId &&
+          m.state === "running" &&
+          m.activity === "working",
+      );
+      if (resumed.type !== "pty_status") throw new Error("unreachable");
+      expect(resumed.activity).toBe("working");
+
+      await reporter.close();
+      await client.close();
+    } finally {
+      stopDaemon?.();
+      if (prevSkip === undefined) delete process.env.CLIP_SKIP_SHELL_ENV;
+      else process.env.CLIP_SKIP_SHELL_ENV = prevSkip;
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("native host shim end-to-end", () => {
   test("auto-spawns daemon, survives host exit, and replays on second host attach", async () => {
     const stateDir = createTempStateDir();

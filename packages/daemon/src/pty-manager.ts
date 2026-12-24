@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { Terminal, type ITerminalAddon } from "@xterm/headless";
@@ -7,6 +8,8 @@ import {
   keyToSessionId,
   parseArtifact,
   type Artifact,
+  type PtyActivity,
+  type PtyEventName,
   type PtySessionInfo,
   type PtySessionState,
   type RepoRef,
@@ -100,6 +103,7 @@ interface ManagedPtySession {
   cwd: string;
   repoRoot?: string;
   state: PtySessionState;
+  activity?: PtyActivity;
   exitCode: number | null;
   createdAt: number;
   lastActivityAt: number;
@@ -117,6 +121,11 @@ interface ManagedPtySession {
   idleTimer: Timer | null;
   epoch: number;
   disposed: boolean;
+  nonce: string;
+  lifecycle: boolean;
+  pending: Map<string, "permission" | "question">;
+  deferredActivity: PtyActivity | null;
+  childSessions: Set<string>;
 }
 
 const DEFAULT_IDLE_TIMEOUT_MS = 4_000;
@@ -331,6 +340,17 @@ export class PtyManager {
       }
 
       const scope = this.resolveAttachScope(msg);
+      if (
+        !scope.isGithubPr ||
+        !scope.prRepo ||
+        scope.prNumber === undefined ||
+        !scope.repoRoot ||
+        !scope.scopedKey
+      ) {
+        this.spawnSession(sink, { ...msg, cols, rows }, scope, {});
+        return;
+      }
+
       const deferred = Promise.withResolvers<void>();
       const controller = new AbortController();
       const next: PendingPtyAttach = {
@@ -491,6 +511,113 @@ export class PtyManager {
 
     this.broadcastStatus(session);
     this.broadcastSessions();
+  }
+
+  /**
+   * Apply one lifecycle event reported by a harness plugin. Stale nonces, exited sessions,
+   * and child-session completions are dropped. Waiting stays active until every pending
+   * request id is resolved.
+   */
+  reportEvent(
+    taskId: string,
+    nonce: string,
+    event: PtyEventName,
+    requestId?: string,
+    sessionId?: string,
+    parentId?: string,
+  ): boolean {
+    const session = this.sessions.get(taskId);
+    if (!session || session.disposed || session.state === "exited") return false;
+    if (session.nonce !== nonce) return false;
+
+    if (event === "session_created") {
+      if (typeof sessionId === "string" && sessionId.length > 0) {
+        if (typeof parentId === "string" && parentId.length > 0) {
+          session.childSessions.add(sessionId);
+        } else {
+          session.childSessions.delete(sessionId);
+        }
+      }
+      return true;
+    }
+
+    if (
+      typeof sessionId === "string" &&
+      session.childSessions.has(sessionId) &&
+      (event === "working" ||
+        event === "finished" ||
+        event === "failed" ||
+        event === "interrupted")
+    ) {
+      return false;
+    }
+
+    if (event === "permission" || event === "question") {
+      if (!requestId) return false;
+      this.markLifecycle(session);
+      // Remember the settled activity on the first pending prompt so the last resolve restores
+      // it; a further prompt must not clear an activity deferred while a prompt was open.
+      if (session.pending.size === 0) {
+        session.deferredActivity = session.activity ?? null;
+      }
+      session.pending.set(requestId, event);
+      this.applyActivity(session, this.waitingActivity(session));
+      return true;
+    }
+
+    if (event === "resolved") {
+      if (!requestId || !session.pending.has(requestId)) return false;
+      this.markLifecycle(session);
+      session.pending.delete(requestId);
+      if (session.pending.size > 0) {
+        this.applyActivity(session, this.waitingActivity(session));
+      } else if (session.deferredActivity) {
+        const deferred = session.deferredActivity;
+        session.deferredActivity = null;
+        this.applyActivity(session, deferred);
+      } else {
+        this.applyActivity(session, "working");
+      }
+      return true;
+    }
+
+    this.markLifecycle(session);
+    // A root interrupt or failure abandons open prompts even when no resolved event arrives.
+    if (event === "interrupted" || event === "failed") {
+      session.pending.clear();
+      session.deferredActivity = null;
+      this.applyActivity(session, event);
+      return true;
+    }
+    if (session.pending.size > 0) {
+      session.deferredActivity = event === "working" ? null : event;
+      session.lastActivityAt = Date.now();
+      return true;
+    }
+    this.applyActivity(session, event);
+    return true;
+  }
+
+  private markLifecycle(session: ManagedPtySession): void {
+    if (session.lifecycle) return;
+    session.lifecycle = true;
+    this.clearIdleTimer(session);
+  }
+
+  private waitingActivity(session: ManagedPtySession): "permission" | "question" {
+    for (const kind of session.pending.values()) {
+      if (kind === "permission") return "permission";
+    }
+    return "question";
+  }
+
+  private applyActivity(session: ManagedPtySession, activity: PtyActivity): void {
+    const nextState: PtySessionState = activity === "working" ? "running" : "idle";
+    const changed = session.state !== nextState || session.activity !== activity;
+    session.state = nextState;
+    session.activity = activity;
+    session.lastActivityAt = Date.now();
+    if (changed) this.broadcastStatus(session);
   }
 
   closeRevoked(sourceKey?: string): void {
@@ -713,6 +840,8 @@ export class PtyManager {
       brief: binding?.brief,
       memoryFile: binding?.memoryFile,
     });
+
+    const eventNonce = crypto.randomUUID();
     const resolved = resolvePtyHarnessCommand({
       harnessId: msg.harness,
       stateDir: this.stateDir,
@@ -723,6 +852,7 @@ export class PtyManager {
       promptFile,
       contextFile,
       initialPrompt: msg.prompt,
+      eventNonce,
     });
 
     if (binding) Object.assign(resolved.env, binding.env);
@@ -808,6 +938,11 @@ export class PtyManager {
       idleTimer: null,
       epoch: 0,
       disposed: false,
+      nonce: eventNonce,
+      lifecycle: false,
+      pending: new Map<string, "permission" | "question">(),
+      deferredActivity: null,
+      childSessions: new Set<string>(),
     };
 
     this.sessions.set(taskId, session);
@@ -953,20 +1088,22 @@ export class PtyManager {
 
     if (updateActivity && session.state !== "exited") {
       session.lastActivityAt = Date.now();
-      if (session.state === "idle") {
-        session.state = "running";
-        this.broadcastStatus(session);
+      if (!session.lifecycle) {
+        if (session.state === "idle") {
+          session.state = "running";
+          this.broadcastStatus(session);
+        }
+        this.armIdleTimer(session);
       }
-      this.armIdleTimer(session);
     }
   }
 
   private armIdleTimer(session: ManagedPtySession): void {
     this.clearIdleTimer(session);
-    if (session.state === "exited" || session.disposed) return;
+    if (session.state === "exited" || session.disposed || session.lifecycle) return;
     session.idleTimer = setTimeout(() => {
       session.idleTimer = null;
-      if (session.disposed || session.state !== "running") return;
+      if (session.disposed || session.lifecycle || session.state !== "running") return;
       session.state = "idle";
       this.broadcastStatus(session);
     }, this.idleTimeoutMs);
@@ -1024,6 +1161,7 @@ export class PtyManager {
       cwd: session.cwd,
       ...(session.repoRoot ? { repoRoot: session.repoRoot } : {}),
       state: session.state,
+      ...(session.activity ? { activity: session.activity } : {}),
       exitCode: session.exitCode,
       createdAt: session.createdAt,
       lastActivityAt: session.lastActivityAt,
@@ -1035,6 +1173,7 @@ export class PtyManager {
       type: "pty_status",
       taskId: session.taskId,
       state: session.state,
+      ...(session.activity ? { activity: session.activity } : {}),
       exitCode: session.exitCode,
       harness: session.harness,
       cwd: session.cwd,

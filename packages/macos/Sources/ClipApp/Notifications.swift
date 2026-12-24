@@ -58,32 +58,55 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
             info: ["taskId": taskId])
     }
 
-    /// Posts a notification when a background PTY session finishes a turn or exits.
-    func deliverPtyFinished(
+    /// Posts a notification when a background PTY session changes lifecycle activity.
+    func deliverPtyActivity(
         taskId: String,
         title: String?,
         url: String?,
-        state: PtySessionState,
-        exitCode: Int?
+        activity: PtyActivity
     ) {
-        let heading = (title?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
-            ?? "Clip session"
         let body: String
-        switch state {
-        case .idle:
-            body = "Task finished — ready for input"
-        case .exited:
-            if let exitCode, exitCode != 0 {
-                body = "Session exited (code \(exitCode))"
-            } else {
-                body = "Session completed"
-            }
-        case .running:
+        switch activity {
+        case .finished:
+            body = "Finished, ready for you"
+        case .permission:
+            body = "Needs your approval"
+        case .question:
+            body = "Has a question for you"
+        case .failed:
+            body = "Stopped with an error"
+        case .interrupted, .working:
             return
         }
+        postPty(taskId: taskId, title: title, url: url, body: body)
+    }
+
+    /// Posts a notification when a background PTY session exits.
+    func deliverPtyExit(
+        taskId: String,
+        title: String?,
+        url: String?,
+        exitCode: Int?
+    ) {
+        let body: String
+        if let exitCode, exitCode != 0 {
+            body = "Session exited (code \(exitCode))"
+        } else {
+            body = "Session completed"
+        }
+        postPty(taskId: taskId, title: title, url: url, body: body)
+    }
+
+    private func postPty(taskId: String, title: String?, url: String?, body: String) {
+        let heading = (title?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+            ?? "Clip session"
         var info: [String: String] = ["taskId": taskId]
         if let url, !url.isEmpty { info["returnUrl"] = url }
-        post(identifier: "pty.\(taskId).\(Int(Date().timeIntervalSince1970))", title: heading, body: body, info: info)
+        post(
+            identifier: "pty.\(taskId).\(Int(Date().timeIntervalSince1970 * 1000))",
+            title: heading,
+            body: body,
+            info: info)
     }
 
     private func post(identifier: String, title: String, body: String, info: [String: String]) {

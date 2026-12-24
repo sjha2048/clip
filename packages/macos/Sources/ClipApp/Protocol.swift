@@ -100,6 +100,15 @@ enum PtySessionState: String, Codable, Sendable {
     case exited
 }
 
+enum PtyActivity: String, Codable, Sendable {
+    case working
+    case permission
+    case question
+    case finished
+    case failed
+    case interrupted
+}
+
 struct PtySessionInfo: Codable, Sendable, Equatable {
     let taskId: String
     let title: String
@@ -108,6 +117,7 @@ struct PtySessionInfo: Codable, Sendable, Equatable {
     let cwd: String
     let repoRoot: String?
     let state: PtySessionState
+    let activity: PtyActivity?
     let exitCode: Int?
     let createdAt: Double
     let lastActivityAt: Double
@@ -380,6 +390,7 @@ enum ServerMessage: Sendable {
     case ptyStatus(
         taskId: String,
         state: PtySessionState,
+        activity: PtyActivity?,
         exitCode: Int?,
         harness: String?,
         cwd: String?,
@@ -397,7 +408,7 @@ enum ServerMessage: Sendable {
 extension ServerMessage: Decodable {
     private enum Key: String, CodingKey {
         case type, result, submissionId, taskId, run, status, task, runs, notification, key, approvals, brief
-        case data, replay, state, exitCode, harness, cwd, repoRoot, title, url, lastActivityAt, sessions
+        case data, replay, state, activity, exitCode, harness, cwd, repoRoot, title, url, lastActivityAt, sessions
     }
 
     init(from decoder: Decoder) throws {
@@ -439,6 +450,7 @@ extension ServerMessage: Decodable {
             self = .ptyStatus(
                 taskId: try c.decode(String.self, forKey: .taskId),
                 state: try c.decode(PtySessionState.self, forKey: .state),
+                activity: try c.decodeIfPresent(PtyActivity.self, forKey: .activity),
                 exitCode: try c.decodeIfPresent(Int.self, forKey: .exitCode),
                 harness: try c.decodeIfPresent(String.self, forKey: .harness),
                 cwd: try c.decodeIfPresent(String.self, forKey: .cwd),

@@ -12,7 +12,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var benchmark: WarmBenchmark?
     private var runStatuses: [String: String] = [:]
     private var ptyStates: [String: PtySessionState] = [:]
-    private var ptyRunningSince: [String: Date] = [:]
+    private var ptyActivities: [String: PtyActivity] = [:]
     private var ptyMetadata: [String: (title: String?, url: String?)] = [:]
 
     init(benchmarkIterations: Int?) {
@@ -115,49 +115,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .invoked, .approvals, .taskDetail, .runAccepted:
             refreshMenu()
         case let .ptySessions(sessions):
+            // Initial state lists only seed caches; never notify from a reconnect snapshot.
             for session in sessions {
                 if ptyStates[session.taskId] == nil {
                     ptyStates[session.taskId] = session.state
-                    if session.state == .running {
-                        ptyRunningSince[session.taskId] = Date()
-                    }
+                }
+                if let activity = session.activity {
+                    ptyActivities[session.taskId] = activity
+                } else {
+                    ptyActivities.removeValue(forKey: session.taskId)
                 }
                 ptyMetadata[session.taskId] = (title: session.title, url: session.url)
             }
-        case let .ptyStatus(taskId, state, exitCode, _, _, _, title, url, _):
-            let previous = ptyStates[taskId]
+        case let .ptyStatus(taskId, state, activity, exitCode, _, _, _, title, url, _):
+            let previousState = ptyStates[taskId]
+            let previousActivity = ptyActivities[taskId]
             ptyStates[taskId] = state
+            if let activity {
+                ptyActivities[taskId] = activity
+            } else {
+                ptyActivities.removeValue(forKey: taskId)
+            }
             let mergedTitle = title ?? ptyMetadata[taskId]?.title
             let mergedUrl = url ?? ptyMetadata[taskId]?.url
             ptyMetadata[taskId] = (title: mergedTitle, url: mergedUrl)
-            switch state {
-            case .running:
-                if previous != .running {
-                    ptyRunningSince[taskId] = Date()
-                }
-            case .idle:
-                let started = ptyRunningSince.removeValue(forKey: taskId)
-                let ranLongEnough = started.map { Date().timeIntervalSince($0) >= 2.0 } ?? false
-                if previous == .running, ranLongEnough, !panel.isViewing(taskId: taskId) {
-                    notifier?.deliverPtyFinished(
-                        taskId: taskId,
-                        title: mergedTitle,
-                        url: mergedUrl,
-                        state: .idle,
-                        exitCode: nil
-                    )
-                }
-            case .exited:
-                ptyRunningSince.removeValue(forKey: taskId)
-                if previous == .running || previous == .idle, !panel.isViewing(taskId: taskId) {
-                    notifier?.deliverPtyFinished(
-                        taskId: taskId,
-                        title: mergedTitle,
-                        url: mergedUrl,
-                        state: .exited,
-                        exitCode: exitCode
-                    )
-                }
+            if let activity, activity != previousActivity, !panel.isViewing(taskId: taskId) {
+                notifier?.deliverPtyActivity(
+                    taskId: taskId,
+                    title: mergedTitle,
+                    url: mergedUrl,
+                    activity: activity
+                )
+            }
+            if state == .exited, previousState == .running || previousState == .idle,
+               !panel.isViewing(taskId: taskId) {
+                notifier?.deliverPtyExit(
+                    taskId: taskId,
+                    title: mergedTitle,
+                    url: mergedUrl,
+                    exitCode: exitCode
+                )
             }
         case .ptyOutput, .briefPreview, .error, .other:
             break

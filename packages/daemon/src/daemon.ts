@@ -426,6 +426,16 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<StartD
         if (!ptySubscriptions.has(sink)) ptySubscriptions.set(sink, ptyManager.subscribe(sink));
         sink({ type: "pty_sessions", sessions: ptyManager.list() });
         break;
+      case "pty_event":
+        ptyManager.reportEvent(
+          msg.taskId,
+          msg.nonce,
+          msg.event,
+          msg.requestId,
+          msg.sessionId,
+          msg.parentId,
+        );
+        break;
       case "ping":
         sink({ type: "pong" });
         break;

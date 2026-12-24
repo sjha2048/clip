@@ -10,7 +10,10 @@ import {
   writeUserConfig,
 } from "../src/config.ts";
 import { PiRpcAdapter } from "../src/harness/index.ts";
+import { ensureHarnessPlugins } from "../src/harness/plugins.ts";
 import {
+  opencodeSupportsStandalone,
+  resetOpenCodeCapabilityCache,
   resolvePtyHarnessCommand,
   taskIdToOpenCodeSessionId,
   taskIdToUuid,
@@ -397,6 +400,7 @@ describe("pty-adapters: resolvePtyHarnessCommand", () => {
       promptFile,
       initialPrompt: "--help",
     });
+    const pluginPaths = ensureHarnessPlugins(stateDir);
     expect(omp.harnessId).toBe("omp");
     expect(omp.command).toEqual([
       "omp",
@@ -404,6 +408,8 @@ describe("pty-adapters: resolvePtyHarnessCommand", () => {
       taskIdToUuid(taskId),
       "--append-system-prompt",
       promptFile,
+      "-e",
+      pluginPaths.ompExtensionPath,
       "--",
       "--help",
     ]);
@@ -424,6 +430,8 @@ describe("pty-adapters: resolvePtyHarnessCommand", () => {
       keyToSessionId(taskId),
       "--append-system-prompt",
       promptFile,
+      "-e",
+      pluginPaths.piExtensionPath,
       "--",
       "--help",
     ]);
@@ -436,6 +444,7 @@ describe("pty-adapters: resolvePtyHarnessCommand", () => {
       cwd,
       contextFile,
       initialPrompt: "fix tests",
+      opencodeStandalone: false,
     });
     expect(opencode.harnessId).toBe("opencode");
     expect(opencode.command).toEqual([
@@ -445,6 +454,314 @@ describe("pty-adapters: resolvePtyHarnessCommand", () => {
       "--prompt",
       `fix tests\n\n(Page context: ${contextFile})`,
       cwd,
+    ]);
+    expect(opencode.env.OPENCODE_CONFIG).toBeUndefined();
+    expect(opencode.env.CLIP_SOCKET_PATH).toBe(path.join(stateDir, "daemon.sock"));
+  });
+
+  test("opencode 2.x adds --standalone and generated OPENCODE_CONFIG, and respects existing flags and config", () => {
+    const stateDir = makeTempDir("clip-adapt-oc-v2-");
+    const taskId = "task-oc-v2";
+    const pluginPaths = ensureHarnessPlugins(stateDir);
+    const v2 = resolvePtyHarnessCommand({
+      harnessId: "opencode",
+      stateDir,
+      shellEnv: baseEnv,
+      taskId,
+      cwd: "/tmp/oc-repo",
+      initialPrompt: "hello",
+      opencodeStandalone: true,
+      eventNonce: "nonce-1",
+    });
+    expect(v2.command).toEqual([
+      "opencode",
+      "--standalone",
+      "--session",
+      taskIdToOpenCodeSessionId(taskId),
+      "--prompt",
+      "hello",
+      "/tmp/oc-repo",
+    ]);
+    expect(v2.env.OPENCODE_CONFIG).toBe(pluginPaths.opencodeConfigPath);
+    expect(v2.env.CLIP_SPAWN_NONCE).toBe("nonce-1");
+    expect(v2.env.CLIP_SOCKET_PATH).toBe(path.join(stateDir, "daemon.sock"));
+    const configText = fs.readFileSync(pluginPaths.opencodeConfigPath, "utf8");
+    expect(JSON.parse(configText).plugins).toEqual([pluginPaths.opencodePluginDir]);
+    expect(fs.existsSync(path.join(pluginPaths.opencodePluginDir, "server.js"))).toBe(true);
+
+    const oneNine = resolvePtyHarnessCommand({
+      harnessId: "opencode",
+      stateDir,
+      shellEnv: baseEnv,
+      taskId,
+      cwd: "/tmp/oc-repo",
+      opencodeStandalone: false,
+    });
+    expect(oneNine.command).not.toContain("--standalone");
+    expect(oneNine.env.OPENCODE_CONFIG).toBeUndefined();
+
+    const userConfig = "/tmp/user-opencode.json";
+    const preserved = resolvePtyHarnessCommand({
+      harnessId: "opencode",
+      stateDir,
+      shellEnv: { ...baseEnv, OPENCODE_CONFIG: userConfig },
+      taskId,
+      cwd: "/tmp/oc-repo",
+      opencodeStandalone: true,
+    });
+    expect(preserved.command).toContain("--standalone");
+    expect(preserved.env.OPENCODE_CONFIG).toBe(userConfig);
+
+    writeUserConfig(stateDir, {
+      harness: "opencode",
+      harnessArgs: ["--session", "{sessionId}", "--server", "http://127.0.0.1:4096", "{workspace}"],
+    });
+    const withServer = resolvePtyHarnessCommand({
+      harnessId: "opencode",
+      stateDir,
+      shellEnv: baseEnv,
+      taskId,
+      cwd: "/tmp/oc-repo",
+      opencodeStandalone: true,
+    });
+    expect(withServer.command).not.toContain("--standalone");
+    expect(withServer.command).toContain("--server");
+
+    writeUserConfig(stateDir, {
+      harness: "opencode",
+      harnessArgs: ["--session", "{sessionId}", "{workspace}"],
+    });
+    const customV2 = resolvePtyHarnessCommand({
+      harnessId: "opencode",
+      stateDir,
+      shellEnv: baseEnv,
+      taskId,
+      cwd: "/tmp/oc-repo",
+      initialPrompt: "hi",
+      opencodeStandalone: true,
+    });
+    expect(customV2.command.slice(0, 2)).toEqual(["opencode", "--standalone"]);
+    expect(customV2.command).toContain("--prompt");
+  });
+
+  test("opencode capability probe is synchronous, cached by real path/mtime/size, and re-probes replaced binaries", () => {
+    resetOpenCodeCapabilityCache();
+    const stateDir = makeTempDir("clip-adapt-oc-cap-");
+    const binDir = makeTempDir("clip-adapt-oc-bin-");
+    const counter = path.join(stateDir, "count.txt");
+    const helper = path.join(binDir, "opencode");
+    fs.writeFileSync(
+      helper,
+      [
+        "#!/bin/sh",
+        `echo x >> "${counter}"`,
+        'printf "%s\\n" "--standalone Run with a private server"',
+      ].join("\n"),
+      { encoding: "utf8", mode: 0o755 },
+    );
+    const env = { PATH: `${binDir}:/usr/bin:/bin` };
+    const first = opencodeSupportsStandalone("opencode", env);
+    const second = opencodeSupportsStandalone("opencode", env);
+    expect(first).toBe(true);
+    expect(second).toBe(true);
+    expect(fs.readFileSync(counter, "utf8").trim().split("\n")).toHaveLength(1);
+
+    // Symlinks share the cache key of the real binary.
+    const alias = path.join(binDir, "opencode-alias");
+    fs.symlinkSync(helper, alias);
+    expect(opencodeSupportsStandalone(alias, env)).toBe(true);
+    expect(fs.readFileSync(counter, "utf8").trim().split("\n")).toHaveLength(1);
+
+    // Replacing the binary changes its mtime/size and forces a fresh probe.
+    fs.writeFileSync(
+      helper,
+      ["#!/bin/sh", `echo x >> "${counter}"`, "echo '--session --prompt'"].join("\n"),
+      { encoding: "utf8", mode: 0o755 },
+    );
+    expect(opencodeSupportsStandalone("opencode", env)).toBe(false);
+    expect(fs.readFileSync(counter, "utf8").trim().split("\n")).toHaveLength(2);
+
+    const oldBin = path.join(binDir, "opencode-old");
+    fs.writeFileSync(oldBin, "#!/bin/sh\necho '--session --prompt'\n", { encoding: "utf8", mode: 0o755 });
+    expect(opencodeSupportsStandalone(oldBin, env)).toBe(false);
+  });
+
+  test("opencode capability probe never caches spawn failures or timeouts", () => {
+    resetOpenCodeCapabilityCache();
+    const stateDir = makeTempDir("clip-adapt-oc-fail-");
+    const binDir = makeTempDir("clip-adapt-oc-fail-bin-");
+    const env = { PATH: `${binDir}:/usr/bin:/bin` };
+
+    const nonExec = path.join(binDir, "opencode-noexec");
+    fs.writeFileSync(nonExec, "#!/bin/sh\necho --standalone\n", {
+      encoding: "utf8",
+      mode: 0o644,
+    });
+    expect(opencodeSupportsStandalone(nonExec, env)).toBe(false);
+    // chmod keeps mtime and size, so a cached spawn failure would mask this recovery.
+    fs.chmodSync(nonExec, 0o755);
+    expect(opencodeSupportsStandalone(nonExec, env)).toBe(true);
+
+    const flag = path.join(stateDir, "slow.flag");
+    const slow = path.join(binDir, "opencode-timeout");
+    fs.writeFileSync(
+      slow,
+      [
+        "#!/bin/sh",
+        `if [ -f "${flag}" ]; then exec sleep 5; fi`,
+        'echo "--standalone"',
+      ].join("\n"),
+      { encoding: "utf8", mode: 0o755 },
+    );
+    fs.writeFileSync(flag, "1", "utf8");
+    expect(opencodeSupportsStandalone(slow, env)).toBe(false);
+    // The binary is unchanged; only the external flag changed, so the timeout result must not be cached.
+    fs.rmSync(flag);
+    expect(opencodeSupportsStandalone(slow, env)).toBe(true);
+  });
+
+  test("omp and pi custom harnessArgs keep working and unknown harnesses get no extension", () => {
+    const stateDir = makeTempDir("clip-adapt-ext-custom-");
+    const pluginPaths = ensureHarnessPlugins(stateDir);
+    writeUserConfig(stateDir, {
+      harness: "omp",
+      harnessArgs: ["--session-id", "{sessionUuid}", "{workspace}"],
+    });
+    const omp = resolvePtyHarnessCommand({
+      harnessId: "omp",
+      stateDir,
+      shellEnv: baseEnv,
+      taskId: "task-omp-custom",
+      cwd: "/tmp/repo",
+      initialPrompt: "hi",
+    });
+    expect(omp.command).toEqual([
+      "omp",
+      "--session-id",
+      taskIdToUuid("task-omp-custom"),
+      "/tmp/repo",
+      "-e",
+      pluginPaths.ompExtensionPath,
+      "--",
+      "hi",
+    ]);
+
+    writeUserConfig(stateDir, {
+      harness: "pi",
+      harnessArgs: ["--session-id", "{sessionId}", "{workspace}"],
+    });
+    const pi = resolvePtyHarnessCommand({
+      harnessId: "pi",
+      stateDir,
+      shellEnv: baseEnv,
+      taskId: "task-pi-custom",
+      cwd: "/tmp/repo",
+      initialPrompt: "hi",
+    });
+    expect(pi.command).toEqual([
+      "pi",
+      "--session-id",
+      keyToSessionId("task-pi-custom"),
+      "/tmp/repo",
+      "-e",
+      pluginPaths.piExtensionPath,
+      "--",
+      "hi",
+    ]);
+
+    writeUserConfig(stateDir, {
+      harness: "custom-bot",
+      harnessArgs: ["--x", "{taskId}"],
+    });
+    const custom = resolvePtyHarnessCommand({
+      stateDir,
+      shellEnv: baseEnv,
+      taskId: "task-custom-noext",
+      cwd: "/tmp/repo",
+      initialPrompt: "hi",
+    });
+    expect(custom.command).toEqual(["custom-bot", "--x", "task-custom-noext", "hi"]);
+  });
+
+  test("omp and pi pass -e after wrapper args and before the prompt separator", () => {
+    const stateDir = makeTempDir("clip-adapt-ext-wrapper-");
+    const pluginPaths = ensureHarnessPlugins(stateDir);
+
+    writeUserConfig(stateDir, {
+      harness: "omp",
+      harnessCommand: "npx",
+      harnessArgs: ["-y", "@example/omp", "--session-id", "{sessionUuid}", "{workspace}"],
+    });
+    const npxOmp = resolvePtyHarnessCommand({
+      harnessId: "omp",
+      stateDir,
+      shellEnv: baseEnv,
+      taskId: "task-omp-npx",
+      cwd: "/tmp/repo",
+      initialPrompt: "hi",
+    });
+    expect(npxOmp.command).toEqual([
+      "npx",
+      "-y",
+      "@example/omp",
+      "--session-id",
+      taskIdToUuid("task-omp-npx"),
+      "/tmp/repo",
+      "-e",
+      pluginPaths.ompExtensionPath,
+      "--",
+      "hi",
+    ]);
+
+    writeUserConfig(stateDir, {
+      harness: "omp",
+      harnessCommand: "mise",
+      harnessArgs: ["exec", "--", "omp", "--session-id", "{sessionUuid}", "{workspace}"],
+    });
+    const miseOmp = resolvePtyHarnessCommand({
+      harnessId: "omp",
+      stateDir,
+      shellEnv: baseEnv,
+      taskId: "task-omp-mise",
+      cwd: "/tmp/repo",
+      initialPrompt: "hi",
+    });
+    expect(miseOmp.command).toEqual([
+      "mise",
+      "exec",
+      "--",
+      "omp",
+      "--session-id",
+      taskIdToUuid("task-omp-mise"),
+      "/tmp/repo",
+      "-e",
+      pluginPaths.ompExtensionPath,
+      "--",
+      "hi",
+    ]);
+
+    writeUserConfig(stateDir, {
+      harness: "pi",
+      harnessCommand: "npx",
+      harnessArgs: ["-y", "@example/pi", "--"],
+    });
+    const trailing = resolvePtyHarnessCommand({
+      harnessId: "pi",
+      stateDir,
+      shellEnv: baseEnv,
+      taskId: "task-pi-trailing",
+      cwd: "/tmp/repo",
+      initialPrompt: "hi",
+    });
+    expect(trailing.command).toEqual([
+      "npx",
+      "-y",
+      "@example/pi",
+      "--",
+      "-e",
+      pluginPaths.piExtensionPath,
+      "--",
+      "hi",
     ]);
   });
 
@@ -464,6 +781,7 @@ describe("pty-adapters: resolvePtyHarnessCommand", () => {
       cwd: "/tmp/oc-repo",
       contextFile: "/tmp/oc-context.md",
       initialPrompt: "summarize diff",
+      opencodeStandalone: false,
     });
 
     expect(resolved.harnessId).toBe("opencode");
@@ -1563,6 +1881,91 @@ describe("PtyManager PTY lifecycle", () => {
     expect(listed?.state).toBe("exited");
   });
 
+  test("opencode probe is synchronous so attach, input, resize, detach, and closeRevoked see the session immediately", async () => {
+    resetOpenCodeCapabilityCache();
+    const stateDir = makeTempDir("clip-pty-oc-sync-");
+    const binDir = makeTempDir("clip-pty-oc-bin-");
+    const startedLog = path.join(stateDir, "started.txt");
+    const helper = path.join(binDir, "opencode");
+    fs.writeFileSync(
+      helper,
+      [
+        "#!/bin/sh",
+        'if [ "$1" = "--help" ]; then',
+        "  sleep 0.2",
+        '  echo "--standalone"',
+        "  exit 0",
+        "fi",
+        `printf '%s\\n' "$*" > "${startedLog}"`,
+        "echo READY_OC",
+        "while IFS= read -r line; do",
+        '  echo "OC:$line"',
+        "done",
+      ].join("\n"),
+      { encoding: "utf8", mode: 0o755 },
+    );
+    writeUserConfig(stateDir, {
+      harness: "opencode",
+      repoRoots: [makeTempDir("clip-pty-oc-roots-")],
+    });
+    const manager = new PtyManager({
+      stateDir,
+      idleTimeoutMs: 5000,
+      shellEnv: { PATH: `${binDir}:/usr/bin:/bin` },
+    });
+    managers.push(manager);
+
+    // The delayed probe blocks attach, so the session is live before attach yields.
+    const taskId = "task-oc-sync";
+    const c1 = new MessageCollector();
+    const attach1 = manager.attach(c1.sink, {
+      taskId,
+      cols: 80,
+      rows: 24,
+      prompt: "first prompt",
+    });
+    expect(manager.hasSession(taskId)).toBe(true);
+    expect(manager.input(taskId, "typed-early\r")).toEqual({ ok: true });
+    manager.resize(taskId, 100, 30);
+    await attach1;
+    await c1.waitForOutput(taskId, "OC:typed-early");
+    expect(fs.readFileSync(startedLog, "utf8")).toContain("first prompt");
+
+    // Detach during the probe must not drop the session or its prompt.
+    resetOpenCodeCapabilityCache();
+    const detachTaskId = "task-oc-detach";
+    const c2 = new MessageCollector();
+    const attach2 = manager.attach(c2.sink, {
+      taskId: detachTaskId,
+      cols: 80,
+      rows: 24,
+      prompt: "prompt-survives-detach",
+    });
+    manager.detach(c2.sink, detachTaskId);
+    await attach2;
+    expect(manager.list().find((s) => s.taskId === detachTaskId)?.state).toBe("running");
+    expect(manager.input(detachTaskId, "still-alive\r")).toEqual({ ok: true });
+    const c2b = new MessageCollector();
+    await manager.attach(c2b.sink, { taskId: detachTaskId, cols: 80, rows: 24 });
+    await c2b.waitForOutput(detachTaskId, "OC:still-alive");
+    expect(fs.readFileSync(startedLog, "utf8")).toContain("prompt-survives-detach");
+
+    // closeRevoked during the probe must still kill the session that was just spawned.
+    resetOpenCodeCapabilityCache();
+    const revokedTaskId = "task-oc-revoked";
+    const c3 = new MessageCollector();
+    const attach3 = manager.attach(c3.sink, {
+      taskId: revokedTaskId,
+      cols: 80,
+      rows: 24,
+      url: "https://acme.atlassian.net/browse/SEC-99",
+      title: "SEC-99: Confidential",
+    });
+    manager.closeRevoked("t=acme.atlassian.net|jira:SEC-99");
+    await attach3;
+    expect(manager.list().find((s) => s.taskId === revokedTaskId)?.state).toBe("exited");
+  });
+
   test("closeRevoked kills matching overlay PTY session and deletes workspace context.md", async () => {
     const stateDir = makeTempDir("clip-pty-revoke-");
     writeUserConfig(stateDir, {
@@ -1831,6 +2234,385 @@ describe("PtyManager PTY lifecycle", () => {
     );
   }, 15_000);
 
+  function writeLifecycleHarness(stateDir: string): void {
+    const scriptPath = path.join(stateDir, "lifecycle-harness.sh");
+    fs.writeFileSync(
+      scriptPath,
+      [
+        "#!/bin/sh",
+        'echo "READY NONCE=$CLIP_SPAWN_NONCE"',
+        "while IFS= read -r line; do",
+        '  echo "ECHO:$line"',
+        "done",
+      ].join("\n"),
+      { encoding: "utf8", mode: 0o755 },
+    );
+    writeUserConfig(stateDir, {
+      harness: "life-harness",
+      harnessCommand: "/bin/sh",
+      harnessArgs: [scriptPath],
+    });
+  }
+
+  function nonceFrom(output: string): string {
+    const match = output.match(/NONCE=([0-9a-f-]+)/);
+    if (!match) throw new Error(`No nonce in output: ${output}`);
+    return match[1]!;
+  }
+
+  test("drops stale nonce events after kill and respawn", async () => {
+    const stateDir = makeTempDir("clip-pty-nonce-");
+    writeLifecycleHarness(stateDir);
+    const manager = new PtyManager({
+      stateDir,
+      idleTimeoutMs: 5000,
+      shellEnv: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+    });
+    managers.push(manager);
+    const taskId = "task-lifecycle-nonce";
+    const c1 = new MessageCollector();
+    await manager.attach(c1.sink, { taskId, cols: 80, rows: 24 });
+    await c1.waitForOutput(taskId, "READY NONCE=");
+    const nonce1 = nonceFrom(c1.outputFor(taskId));
+
+    expect(manager.reportEvent(taskId, "wrong-nonce", "working")).toBe(false);
+    expect(manager.list().find((s) => s.taskId === taskId)?.activity).toBeUndefined();
+
+    expect(manager.reportEvent(taskId, nonce1, "permission", "req-stale")).toBe(true);
+    await c1.waitFor(
+      (m) => m.type === "pty_status" && m.taskId === taskId && m.activity === "permission",
+    );
+
+    manager.kill(taskId);
+    expect(manager.reportEvent(taskId, nonce1, "finished")).toBe(false);
+    expect(manager.list().find((s) => s.taskId === taskId)?.state).toBe("exited");
+
+    const c2 = new MessageCollector();
+    await manager.attach(c2.sink, { taskId, cols: 80, rows: 24 });
+    await c2.waitForOutput(taskId, "READY NONCE=");
+    const nonce2 = nonceFrom(c2.outputFor(taskId));
+    expect(nonce2).not.toBe(nonce1);
+    expect(manager.reportEvent(taskId, nonce1, "finished")).toBe(false);
+    expect(manager.reportEvent(taskId, nonce2, "working")).toBe(true);
+    await c2.waitFor(
+      (m) =>
+        m.type === "pty_status" &&
+        m.taskId === taskId &&
+        m.state === "running" &&
+        m.activity === "working",
+    );
+  });
+
+  test("output and the idle timer do not override waiting or recorded activity", async () => {
+    const stateDir = makeTempDir("clip-pty-wait-");
+    writeLifecycleHarness(stateDir);
+    const manager = new PtyManager({
+      stateDir,
+      idleTimeoutMs: 120,
+      shellEnv: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+    });
+    managers.push(manager);
+    const taskId = "task-lifecycle-wait";
+    const c1 = new MessageCollector();
+    await manager.attach(c1.sink, { taskId, cols: 80, rows: 24 });
+    await c1.waitForOutput(taskId, "READY NONCE=");
+    const nonce = nonceFrom(c1.outputFor(taskId));
+
+    expect(manager.reportEvent(taskId, nonce, "permission", "req-1")).toBe(true);
+    await c1.waitFor(
+      (m) => m.type === "pty_status" && m.taskId === taskId && m.activity === "permission",
+    );
+    const permissionIndex = c1.messages.findIndex(
+      (m) => m.type === "pty_status" && m.activity === "permission",
+    );
+
+    manager.input(taskId, "during-waiting\n");
+    await c1.waitForOutput(taskId, "ECHO:during-waiting");
+    // Real PTY integration test: wait past the configured idle timeout to prove it does not fire.
+    await Bun.sleep(220);
+    expect(manager.list().find((s) => s.taskId === taskId)).toMatchObject({
+      state: "idle",
+      activity: "permission",
+    });
+    const afterPermission = c1.messages
+      .slice(permissionIndex + 1)
+      .filter(
+        (m): m is Extract<ServerMessage, { type: "pty_status" }> =>
+          m.type === "pty_status" && m.taskId === taskId,
+      );
+    expect(afterPermission.every((m) => m.activity === "permission" && m.state === "idle")).toBe(true);
+
+    expect(manager.reportEvent(taskId, nonce, "resolved", "req-1")).toBe(true);
+    await c1.waitFor(
+      (m) =>
+        m.type === "pty_status" &&
+        m.taskId === taskId &&
+        m.state === "running" &&
+        m.activity === "working",
+    );
+
+    manager.input(taskId, "after-resolve\n");
+    await c1.waitForOutput(taskId, "ECHO:after-resolve");
+    // Real PTY integration test: wait past the configured idle timeout to prove it does not fire.
+    await Bun.sleep(180);
+    expect(manager.list().find((s) => s.taskId === taskId)).toMatchObject({
+      state: "running",
+      activity: "working",
+    });
+
+    expect(manager.reportEvent(taskId, nonce, "finished")).toBe(true);
+    await c1.waitFor(
+      (m) =>
+        m.type === "pty_status" &&
+        m.taskId === taskId &&
+        m.state === "idle" &&
+        m.activity === "finished",
+    );
+    manager.input(taskId, "after-finished\n");
+    await c1.waitForOutput(taskId, "ECHO:after-finished");
+    // Real PTY integration test: wait past the configured idle timeout to prove it does not fire.
+    await Bun.sleep(180);
+    expect(manager.list().find((s) => s.taskId === taskId)).toMatchObject({
+      state: "idle",
+      activity: "finished",
+    });
+  });
+
+  test("keeps waiting until every pending request id is resolved", async () => {
+    const stateDir = makeTempDir("clip-pty-pending-");
+    writeLifecycleHarness(stateDir);
+    const manager = new PtyManager({
+      stateDir,
+      idleTimeoutMs: 5000,
+      shellEnv: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+    });
+    managers.push(manager);
+    const taskId = "task-lifecycle-pending";
+    const c1 = new MessageCollector();
+    await manager.attach(c1.sink, { taskId, cols: 80, rows: 24 });
+    await c1.waitForOutput(taskId, "READY NONCE=");
+    const nonce = nonceFrom(c1.outputFor(taskId));
+
+    expect(manager.reportEvent(taskId, nonce, "working")).toBe(true);
+    expect(manager.reportEvent(taskId, nonce, "permission", "req-perm")).toBe(true);
+    expect(manager.reportEvent(taskId, nonce, "question", "req-question")).toBe(true);
+    expect(manager.list().find((s) => s.taskId === taskId)).toMatchObject({
+      state: "idle",
+      activity: "permission",
+    });
+
+    expect(manager.reportEvent(taskId, nonce, "resolved", "req-perm")).toBe(true);
+    await c1.waitFor(
+      (m) =>
+        m.type === "pty_status" &&
+        m.taskId === taskId &&
+        m.state === "idle" &&
+        m.activity === "question",
+    );
+    expect(manager.reportEvent(taskId, nonce, "resolved", "unknown-id")).toBe(false);
+    expect(manager.list().find((s) => s.taskId === taskId)?.activity).toBe("question");
+
+    expect(manager.reportEvent(taskId, nonce, "resolved", "req-question")).toBe(true);
+    await c1.waitFor(
+      (m) =>
+        m.type === "pty_status" &&
+        m.taskId === taskId &&
+        m.state === "running" &&
+        m.activity === "working",
+    );
+
+    expect(manager.reportEvent(taskId, nonce, "question", "req-terminal")).toBe(true);
+    expect(manager.reportEvent(taskId, nonce, "finished")).toBe(true);
+    expect(manager.list().find((s) => s.taskId === taskId)).toMatchObject({
+      state: "idle",
+      activity: "question",
+    });
+    expect(manager.reportEvent(taskId, nonce, "resolved", "req-terminal")).toBe(true);
+    await c1.waitFor(
+      (m) =>
+        m.type === "pty_status" &&
+        m.taskId === taskId &&
+        m.state === "idle" &&
+        m.activity === "finished",
+    );
+  });
+
+  test("root interrupted and failed clear pending prompts", async () => {
+    const stateDir = makeTempDir("clip-pty-clear-pending-");
+    writeLifecycleHarness(stateDir);
+    const manager = new PtyManager({
+      stateDir,
+      idleTimeoutMs: 5000,
+      shellEnv: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+    });
+    managers.push(manager);
+    const taskId = "task-lifecycle-clear-pending";
+    const c1 = new MessageCollector();
+    await manager.attach(c1.sink, { taskId, cols: 80, rows: 24 });
+    await c1.waitForOutput(taskId, "READY NONCE=");
+    const nonce = nonceFrom(c1.outputFor(taskId));
+
+    expect(manager.reportEvent(taskId, nonce, "permission", "req-interrupt")).toBe(true);
+    expect(manager.reportEvent(taskId, nonce, "interrupted")).toBe(true);
+    await c1.waitFor(
+      (m) =>
+        m.type === "pty_status" &&
+        m.taskId === taskId &&
+        m.state === "idle" &&
+        m.activity === "interrupted",
+    );
+    expect(manager.reportEvent(taskId, nonce, "resolved", "req-interrupt")).toBe(false);
+    expect(manager.list().find((s) => s.taskId === taskId)?.activity).toBe("interrupted");
+
+    expect(manager.reportEvent(taskId, nonce, "question", "req-failed")).toBe(true);
+    expect(manager.list().find((s) => s.taskId === taskId)?.activity).toBe("question");
+    expect(manager.reportEvent(taskId, nonce, "failed")).toBe(true);
+    await c1.waitFor(
+      (m) =>
+        m.type === "pty_status" &&
+        m.taskId === taskId &&
+        m.state === "idle" &&
+        m.activity === "failed",
+    );
+    expect(manager.reportEvent(taskId, nonce, "resolved", "req-failed")).toBe(false);
+    expect(manager.list().find((s) => s.taskId === taskId)?.activity).toBe("failed");
+  });
+
+  test("child prompt stays waiting while root finishes, then resolves to finished", async () => {
+    const stateDir = makeTempDir("clip-pty-children-");
+    writeLifecycleHarness(stateDir);
+    const manager = new PtyManager({
+      stateDir,
+      idleTimeoutMs: 5000,
+      shellEnv: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+    });
+    managers.push(manager);
+    const taskId = "task-lifecycle-children";
+    const c1 = new MessageCollector();
+    await manager.attach(c1.sink, { taskId, cols: 80, rows: 24 });
+    await c1.waitForOutput(taskId, "READY NONCE=");
+    const nonce = nonceFrom(c1.outputFor(taskId));
+
+    expect(manager.reportEvent(taskId, nonce, "session_created", undefined, "ses_root")).toBe(true);
+    expect(manager.reportEvent(taskId, nonce, "working", undefined, "ses_root")).toBe(true);
+    await c1.waitFor(
+      (m) =>
+        m.type === "pty_status" &&
+        m.taskId === taskId &&
+        m.state === "running" &&
+        m.activity === "working",
+    );
+
+    expect(
+      manager.reportEvent(taskId, nonce, "session_created", undefined, "ses_child", "ses_root"),
+    ).toBe(true);
+    expect(manager.reportEvent(taskId, nonce, "finished", undefined, "ses_child")).toBe(false);
+    expect(manager.reportEvent(taskId, nonce, "failed", undefined, "ses_child")).toBe(false);
+    expect(manager.list().find((s) => s.taskId === taskId)).toMatchObject({
+      state: "running",
+      activity: "working",
+    });
+
+    expect(manager.reportEvent(taskId, nonce, "permission", "req-child", "ses_child")).toBe(true);
+    await c1.waitFor(
+      (m) => m.type === "pty_status" && m.taskId === taskId && m.activity === "permission",
+    );
+    expect(manager.reportEvent(taskId, nonce, "finished", undefined, "ses_root")).toBe(true);
+    expect(manager.list().find((s) => s.taskId === taskId)).toMatchObject({
+      state: "idle",
+      activity: "permission",
+    });
+    expect(manager.reportEvent(taskId, nonce, "resolved", "req-child", "ses_child")).toBe(true);
+    await c1.waitFor(
+      (m) =>
+        m.type === "pty_status" &&
+        m.taskId === taskId &&
+        m.state === "idle" &&
+        m.activity === "finished",
+    );
+    expect(manager.reportEvent(taskId, nonce, "failed", undefined, "ses_child")).toBe(false);
+    expect(manager.list().find((s) => s.taskId === taskId)?.activity).toBe("finished");
+
+    expect(manager.reportEvent(taskId, nonce, "session_created", undefined, "ses_new")).toBe(true);
+    expect(manager.reportEvent(taskId, nonce, "working", undefined, "ses_new")).toBe(true);
+    await c1.waitFor(
+      (m) =>
+        m.type === "pty_status" &&
+        m.taskId === taskId &&
+        m.state === "running" &&
+        m.activity === "working",
+    );
+    expect(manager.reportEvent(taskId, nonce, "finished", undefined, "ses_new")).toBe(true);
+    await c1.waitFor(
+      (m) =>
+        m.type === "pty_status" &&
+        m.taskId === taskId &&
+        m.state === "idle" &&
+        m.activity === "finished",
+    );
+  });
+
+  test("prompts opened while idle restore settled activity and a working event wins", async () => {
+    const stateDir = makeTempDir("clip-pty-idle-prompt-");
+    writeLifecycleHarness(stateDir);
+    const manager = new PtyManager({
+      stateDir,
+      idleTimeoutMs: 5000,
+      shellEnv: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+    });
+    managers.push(manager);
+    const taskId = "task-lifecycle-idle-prompt";
+    const c1 = new MessageCollector();
+    await manager.attach(c1.sink, { taskId, cols: 80, rows: 24 });
+    await c1.waitForOutput(taskId, "READY NONCE=");
+    const nonce = nonceFrom(c1.outputFor(taskId));
+
+    expect(manager.reportEvent(taskId, nonce, "working")).toBe(true);
+    expect(manager.reportEvent(taskId, nonce, "finished")).toBe(true);
+    expect(manager.reportEvent(taskId, nonce, "question", "req-idle")).toBe(true);
+    expect(manager.list().find((s) => s.taskId === taskId)).toMatchObject({
+      state: "idle",
+      activity: "question",
+    });
+    expect(manager.reportEvent(taskId, nonce, "resolved", "req-idle")).toBe(true);
+    expect(manager.list().find((s) => s.taskId === taskId)).toMatchObject({
+      state: "idle",
+      activity: "finished",
+    });
+
+    expect(manager.reportEvent(taskId, nonce, "working")).toBe(true);
+    expect(manager.reportEvent(taskId, nonce, "permission", "req-first")).toBe(true);
+    expect(manager.reportEvent(taskId, nonce, "finished")).toBe(true);
+    expect(manager.reportEvent(taskId, nonce, "question", "req-second")).toBe(true);
+    expect(manager.reportEvent(taskId, nonce, "resolved", "req-first")).toBe(true);
+    expect(manager.list().find((s) => s.taskId === taskId)).toMatchObject({
+      state: "idle",
+      activity: "question",
+    });
+    expect(manager.reportEvent(taskId, nonce, "resolved", "req-second")).toBe(true);
+    expect(manager.list().find((s) => s.taskId === taskId)).toMatchObject({
+      state: "idle",
+      activity: "finished",
+    });
+
+    expect(manager.reportEvent(taskId, nonce, "working")).toBe(true);
+    expect(manager.reportEvent(taskId, nonce, "permission", "req-mid-turn")).toBe(true);
+    expect(manager.reportEvent(taskId, nonce, "resolved", "req-mid-turn")).toBe(true);
+    expect(manager.list().find((s) => s.taskId === taskId)).toMatchObject({
+      state: "running",
+      activity: "working",
+    });
+
+    expect(manager.reportEvent(taskId, nonce, "finished")).toBe(true);
+    expect(manager.reportEvent(taskId, nonce, "question", "req-real-working")).toBe(true);
+    expect(manager.reportEvent(taskId, nonce, "working")).toBe(true);
+    expect(manager.reportEvent(taskId, nonce, "resolved", "req-real-working")).toBe(true);
+    expect(manager.list().find((s) => s.taskId === taskId)).toMatchObject({
+      state: "running",
+      activity: "working",
+    });
+  });
+
   test("Mac PTY rotation keeps a separate persisted session across background runs", async () => {
     const stateDir = makeTempDir("clip-pty-rotation-state-");
     const emptyRoots = makeTempDir("clip-pty-rotation-roots-");
@@ -2077,4 +2859,4 @@ describe("PtyManager PTY lifecycle", () => {
     expect(restoredView).toContain("Mac dismissed finding");
     expect(restoredView).toContain("Mac session decision");
   }, 15_000);
- });
+});
