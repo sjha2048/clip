@@ -8,8 +8,8 @@ import path from "node:path";
 export class DaemonLock {
   private constructor(private readonly db: Database) {}
 
-  static tryAcquire(stateDir: string): DaemonLock | undefined {
-    const db = new Database(path.join(stateDir, "daemon.lock"), { create: true });
+  static tryAcquire(stateDir: string, fileName = "daemon.lock"): DaemonLock | undefined {
+    const db = new Database(path.join(stateDir, fileName), { create: true });
     try {
       db.exec("PRAGMA busy_timeout = 0; BEGIN EXCLUSIVE");
       return new DaemonLock(db);

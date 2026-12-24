@@ -207,7 +207,7 @@ bash packages/macos/build.sh --dev  # dev app in packages/macos/.build/dev/Clip.
 bun run package:mac            # disk image, extension zip and checksums in release-assets/
 ```
 
-`bun run dev` builds the dev app and watches the checkout. It looks and behaves like Clip, keeps its own state in `~/.clip-dev`, and runs the daemon from this checkout without installing anything to Applications. If the release Clip is running, it quits only the app process so ⌥Space is free, and reopens it when you exit. Edits to the Swift app, `Info.plist` or `build.sh` rebuild and relaunch on success; `Resources/xterm` changes relaunch; daemon and shared-source changes restart the dev daemon when no terminal session or task is live, or stay pending until you press `r`. Press `q` or Ctrl-C to stop.
+`bun run dev` builds the dev app and watches the checkout. It looks and behaves like Clip, keeps its own state in `~/.clip-dev`, and runs the daemon from this checkout without installing anything to Applications. If the release Clip is running, it quits only the app process so ⌥Space is free, and reopens it when you exit. Edits to the Swift app, `Info.plist` or `build.sh` rebuild and relaunch on success; `Resources/xterm` changes relaunch; daemon and shared-source changes restart the dev daemon when no terminal session or task is live, or stay pending until you press `r`. Press `q` or Ctrl-C to stop. Only one `bun run dev` can run at a time.
 
 `package:mac` signs ad hoc unless `CODESIGN_IDENTITY` (and `NOTARY_PROFILE`, for notarization) is set. It publishes nothing.
 

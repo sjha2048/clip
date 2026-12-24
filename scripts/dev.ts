@@ -11,6 +11,7 @@ import type { Dirent } from "node:fs";
 import { createConnection } from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { DaemonLock } from "../packages/daemon/src/lock.ts";
 
 const root = path.resolve(import.meta.dir, "..");
 const devStateDir = path.join(os.homedir(), ".clip-dev");
@@ -44,6 +45,7 @@ interface DaemonHandle extends RunningChild {
 }
 
 let daemon: DaemonHandle | null = null;
+let devLock: DaemonLock | undefined;
 let releaseWasRunning = false;
 let releaseQuitByUs = false;
 let shuttingDown = false;
@@ -148,11 +150,6 @@ function isBunCommand(command: string): boolean {
   return runner.startsWith("bun");
 }
 
-function isCurrentCheckoutDaemonCommand(command: string): boolean {
-  if (!isBunCommand(command)) return false;
-  return command.trim().split(/\s+/).includes(daemonScript);
-}
-
 function isDevDaemonCommand(command: string): boolean {
   if (!isBunCommand(command)) return false;
   return command
@@ -167,9 +164,6 @@ function isDevDaemonCommand(command: string): boolean {
 }
 
 async function stopExternalDaemon(pid: number): Promise<void> {
-  if (!isPidAlive(pid)) return;
-  const command = processCommand(pid);
-  if (!command || !isDevDaemonCommand(command)) return;
   console.log(`[dev] Stopping stale dev daemon (pid ${pid})...`);
   signalPid(pid, "SIGTERM");
   if (!(await waitForPidsExit([pid], 15_000))) {
@@ -181,24 +175,27 @@ async function stopExternalDaemon(pid: number): Promise<void> {
   }
 }
 
-/** Stops a dev daemon left behind by an earlier run of this checkout. */
+/**
+ * Stops a dev daemon left behind by an earlier run. Its pid file is trusted only while a daemon
+ * still holds the dev lock; otherwise the pid may have been reused.
+ */
 async function stopStaleDevDaemon(): Promise<void> {
-  const candidates = new Set<number>();
+  if (!fs.existsSync(devStateDir)) return;
+  const lock = DaemonLock.tryAcquire(devStateDir);
+  if (lock) {
+    lock.release();
+    return;
+  }
+  let pid: number;
   try {
-    const pid = Number.parseInt(fs.readFileSync(pidPath, "utf8").trim(), 10);
-    if (Number.isFinite(pid) && pid > 0) {
-      const command = processCommand(pid);
-      if (command && isDevDaemonCommand(command)) candidates.add(pid);
-    }
+    pid = Number.parseInt(fs.readFileSync(pidPath, "utf8").trim(), 10);
   } catch {
-    // No pid file.
+    return;
   }
-  for (const process of listProcesses()) {
-    if (isCurrentCheckoutDaemonCommand(process.command)) candidates.add(process.pid);
-  }
-  for (const pid of candidates) {
-    await stopExternalDaemon(pid);
-  }
+  if (!Number.isFinite(pid) || pid <= 0) return;
+  const command = processCommand(pid);
+  if (!command || !isDevDaemonCommand(command)) return;
+  await stopExternalDaemon(pid);
 }
 
 function cleanEnv(extra: Record<string, string> = {}): Record<string, string> {
@@ -757,6 +754,13 @@ async function runStartup(): Promise<boolean> {
 }
 
 async function main(): Promise<void> {
+  fs.mkdirSync(devStateDir, { recursive: true, mode: 0o700 });
+  devLock = DaemonLock.tryAcquire(devStateDir, "dev.lock");
+  if (!devLock) {
+    console.error("[dev] Another bun run dev is already running.");
+    process.exit(1);
+  }
+
   installSignalHandlers();
   setupInput();
 
