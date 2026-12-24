@@ -123,6 +123,7 @@ final class PanelController: NSObject, NSTextViewDelegate, NSWindowDelegate {
     private let badgeLabel = Views.label(12, weight: .medium, color: Palette.primary)
     private var clipboardButton: ActionButton!
     private var insertDraftButton: ActionButton!
+    private var compactButton: ActionButton!
     private var dockButton: ActionButton!
     private var closeButton: ActionButton!
     private let terminalView = TerminalWebView()
@@ -305,7 +306,10 @@ final class PanelController: NSObject, NSTextViewDelegate, NSWindowDelegate {
                 )
             }
             render()
-            if !offscreen { terminalView.focusTerminal() }
+            if !offscreen {
+                terminalView.focusTerminal()
+                terminalView.fit()
+            }
         }
     }
 
@@ -1183,6 +1187,11 @@ final class PanelController: NSObject, NSTextViewDelegate, NSWindowDelegate {
         clipboardButton.font = .systemFont(ofSize: 11.5, weight: .medium)
         clipboardButton.toolTip = "Send clipboard text to active terminal"
 
+        compactButton = ActionButton("Compact ⌘D") { [weak self] in self?.toggleDetails() }
+        compactButton.makeQuiet(Palette.secondary)
+        compactButton.font = .systemFont(ofSize: 11.5, weight: .medium)
+        compactButton.toolTip = "Return to compact prompt"
+
         dockButton = ActionButton("Dock") { [weak self] in self?.toggleDock() }
         dockButton.makeQuiet(Palette.secondary)
         dockButton.font = .systemFont(ofSize: 11.5, weight: .medium)
@@ -1196,7 +1205,8 @@ final class PanelController: NSObject, NSTextViewDelegate, NSWindowDelegate {
         badgeLabel.lineBreakMode = .byTruncatingTail
 
         let topRow = Views.row(
-            [railButton, badgeLabel, Views.spacer(), insertDraftButton, clipboardButton, dockButton, closeButton], spacing: 6)
+            [railButton, badgeLabel, Views.spacer(), insertDraftButton, clipboardButton, compactButton, dockButton, closeButton],
+            spacing: 6)
         topRow.edgeInsets = NSEdgeInsets(top: 0, left: 8, bottom: 0, right: 6)
         topRow.translatesAutoresizingMaskIntoConstraints = false
         adeTopBar.addSubview(topRow)
