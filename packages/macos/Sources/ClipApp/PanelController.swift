@@ -12,9 +12,11 @@ final class Invocation {
     var capture: Capture?
     var result: InvocationResult?
     var task: DurableTask?
-    /// Return was pressed before binding finished.
+    /// A compact action ran before binding finished.
     var queued = false
+    /// Prompt submitted with a queued Return; nil for a queued Terminal open.
     var queuedPrompt: String?
+    var queuedSubmits = false
     var bindingError: String?
     var bindingAttempt = 0
 
@@ -31,6 +33,12 @@ final class Invocation {
     }
 
     var boundTaskId: String? { task?.taskId ?? requestedTaskId ?? result?.task.taskId }
+
+    func clearQueued() {
+        queued = false
+        queuedPrompt = nil
+        queuedSubmits = false
+    }
 
     var captureURL: String? {
         if case .tab(let url, _) = capture { return url }
@@ -82,6 +90,8 @@ final class PanelController: NSObject, NSTextViewDelegate, NSWindowDelegate {
     private var activeCwd: String?
     private var activeHarness: String?
     private var clipboardResetTask: Task<Void, Never>?
+    /// Unsent compact prompts kept per task while the terminal is showing.
+    private var keptDrafts: [String: String] = [:]
 
     // Views, built once so that opening is warm.
     private let sessionRail = SessionRailView()
@@ -110,6 +120,7 @@ final class PanelController: NSObject, NSTextViewDelegate, NSWindowDelegate {
     private var railButton: ActionButton!
     private let badgeLabel = Views.label(12, weight: .medium, color: Palette.primary)
     private var clipboardButton: ActionButton!
+    private var insertDraftButton: ActionButton!
     private var dockButton: ActionButton!
     private var closeButton: ActionButton!
     private let terminalView = TerminalWebView()
@@ -256,8 +267,7 @@ final class PanelController: NSObject, NSTextViewDelegate, NSWindowDelegate {
     /// Hides the overlay without killing the background PTY session.
     func hide(restoreFocus: Bool) {
         guard panel.isVisible else { return }
-        current.queued = false
-        current.queuedPrompt = nil
+        current.clearQueued()
         if let taskId = activePtyTaskId {
             daemon?.send(.ptyDetach(taskId: taskId))
             activePtyTaskId = nil
@@ -268,16 +278,20 @@ final class PanelController: NSObject, NSTextViewDelegate, NSWindowDelegate {
 
     func toggleDetails() {
         if expanded {
+            let compactTaskId = current.boundTaskId
+                ?? (activePtyTaskId?.hasPrefix("scratch-") == true ? activePtyTaskId : nil)
             if !isDocked, panel.isVisible { savedAdeFrame = panel.frame }
             if let taskId = activePtyTaskId {
                 daemon?.send(.ptyDetach(taskId: taskId))
                 activePtyTaskId = nil
             }
             expanded = false
+            if let compactTaskId { restoreDraft(for: compactTaskId) }
             if !offscreen { positionPanel(forExpanded: false) }
             render()
             panel.makeFirstResponder(textView)
         } else {
+            stashDraft(for: current.boundTaskId)
             expanded = true
             if !offscreen { positionPanel(forExpanded: true) }
             if let taskId = current.boundTaskId {
@@ -302,7 +316,10 @@ final class PanelController: NSObject, NSTextViewDelegate, NSWindowDelegate {
     }
 
     private func toggleDock() {
-        if !expanded { expanded = true }
+        if !expanded {
+            stashDraft(for: current.boundTaskId)
+            expanded = true
+        }
         isDocked.toggle()
         if !offscreen { positionPanel(forExpanded: true) }
         render()
@@ -432,8 +449,7 @@ final class PanelController: NSObject, NSTextViewDelegate, NSWindowDelegate {
         invocation.bindingError = nil
 
         if result.bindingStatus == "ambiguous" {
-            invocation.queued = false
-            invocation.queuedPrompt = nil
+            invocation.clearQueued()
             notice = "Multiple browser profiles match this page — pick a session from Agents or open the target profile."
             if isShown { render() }
             return
@@ -441,17 +457,20 @@ final class PanelController: NSObject, NSTextViewDelegate, NSWindowDelegate {
 
         invocation.task = result.task
 
-        guard panel.isVisible else {
-            invocation.queued = false
-            invocation.queuedPrompt = nil
-            if offscreen { render() }
+        guard isShown else {
+            invocation.clearQueued()
             return
         }
 
         if invocation.queued {
-            invocation.queued = false
-            let prompt = invocation.queuedPrompt
-            invocation.queuedPrompt = nil
+            let submits = invocation.queuedSubmits
+            let prompt = submits ? invocation.queuedPrompt : nil
+            invocation.clearQueued()
+            if submits {
+                dropDraft(for: result.task.taskId)
+            } else {
+                stashDraft(for: result.task.taskId)
+            }
             launchOverlay(
                 taskId: result.task.taskId,
                 prompt: prompt?.isBlank == false ? prompt : nil,
@@ -461,13 +480,20 @@ final class PanelController: NSObject, NSTextViewDelegate, NSWindowDelegate {
             return
         }
 
+        if expanded {
+            stashDraft(for: result.task.taskId)
+        } else {
+            restoreDraft(for: result.task.taskId)
+        }
+
         let hasExistingSession =
             ptySessions.contains(where: { $0.taskId == result.task.taskId })
             || result.task.harnessSessionId != nil
             || !(result.task.runIds ?? []).isEmpty
             || result.activeRun != nil
 
-        if !offscreen, !expanded, hasExistingSession {
+        if !offscreen, !expanded, hasExistingSession,
+           textView.string.isBlank, keptDrafts[result.task.taskId] == nil {
             launchOverlay(
                 taskId: result.task.taskId,
                 prompt: nil,
@@ -486,12 +512,14 @@ final class PanelController: NSObject, NSTextViewDelegate, NSWindowDelegate {
 
     // MARK: - PTY Session Lifecycle
 
+    /// Return submits the compact prompt to the task's harness.
     private func launchFromCompact() {
         guard daemon != nil else { return }
         let rawPrompt = textView.string.trimmed
         let prompt: String? = rawPrompt.isEmpty ? nil : rawPrompt
 
         if let task = current.task {
+            dropDraft(for: task.taskId)
             launchOverlay(
                 taskId: task.taskId,
                 prompt: prompt,
@@ -503,6 +531,7 @@ final class PanelController: NSObject, NSTextViewDelegate, NSWindowDelegate {
 
         if current.bindingError != nil {
             let scratchId = "scratch-\(UUID().uuidString.lowercased().prefix(8))"
+            dropDraft(for: scratchId)
             launchOverlay(
                 taskId: scratchId,
                 prompt: prompt,
@@ -514,7 +543,60 @@ final class PanelController: NSObject, NSTextViewDelegate, NSWindowDelegate {
 
         current.queued = true
         current.queuedPrompt = prompt
+        current.queuedSubmits = true
         render()
+    }
+
+    /// The Terminal button opens the terminal without submitting; typed text becomes a kept draft.
+    private func openTerminalFromCompact() {
+        guard daemon != nil else { return }
+
+        if let task = current.task {
+            stashDraft(for: task.taskId)
+            launchOverlay(
+                taskId: task.taskId,
+                prompt: nil,
+                url: current.captureURL ?? task.returnUrl,
+                title: current.captureTitle ?? task.label
+            )
+            return
+        }
+
+        if current.bindingError != nil {
+            let scratchId = "scratch-\(UUID().uuidString.lowercased().prefix(8))"
+            stashDraft(for: scratchId)
+            launchOverlay(
+                taskId: scratchId,
+                prompt: nil,
+                url: current.captureURL,
+                title: current.captureTitle ?? "Scratch"
+            )
+            return
+        }
+
+        current.queued = true
+        current.queuedPrompt = nil
+        current.queuedSubmits = false
+        render()
+    }
+
+    /// Keeps a non-blank compact prompt for the task and clears the field.
+    private func stashDraft(for taskId: String?) {
+        guard let taskId, !textView.string.isBlank else { return }
+        keptDrafts[taskId] = textView.string
+        setText("")
+        updateDraftButton()
+    }
+
+    /// Restores a kept draft into an empty compact field.
+    private func restoreDraft(for taskId: String) {
+        guard textView.string.isEmpty, let draft = keptDrafts[taskId] else { return }
+        setText(draft)
+    }
+
+    private func dropDraft(for taskId: String) {
+        keptDrafts.removeValue(forKey: taskId)
+        updateDraftButton()
     }
 
     private func launchOverlay(taskId: String, prompt: String?, url: String?, title: String?) {
@@ -567,6 +649,7 @@ final class PanelController: NSObject, NSTextViewDelegate, NSWindowDelegate {
         ))
         daemon?.send(.ptyList)
         updateBadge()
+        updateDraftButton()
         sessionRail.update(sessions: ptySessions, activeTaskId: activePtyTaskId)
     }
 
@@ -606,6 +689,21 @@ final class PanelController: NSObject, NSTextViewDelegate, NSWindowDelegate {
         guard activePtyTaskId != nil, let text = clipboardText(), !text.isEmpty else { return false }
         terminalView.paste(text)
         return true
+    }
+
+    private func insertDraftButtonTapped() {
+        guard let taskId = activePtyTaskId, let draft = keptDrafts[taskId] else { return }
+        terminalView.paste(draft)
+        dropDraft(for: taskId)
+        terminalView.focusTerminal()
+    }
+
+    private func updateDraftButton() {
+        guard let taskId = activePtyTaskId else {
+            insertDraftButton?.isHidden = true
+            return
+        }
+        insertDraftButton?.isHidden = keptDrafts[taskId] == nil
     }
 
     private func injectClipboardButtonTapped() {
@@ -775,6 +873,14 @@ final class PanelController: NSObject, NSTextViewDelegate, NSWindowDelegate {
 
     func textDidChange(_ notification: Notification) {
         notice = nil
+        if let taskId = current.boundTaskId, keptDrafts[taskId] != nil {
+            if textView.string.isBlank {
+                dropDraft(for: taskId)
+            } else {
+                keptDrafts[taskId] = textView.string
+                updateDraftButton()
+            }
+        }
         updateInputHeight()
         renderCompactFooter()
         resizeCompactPanel()
@@ -800,6 +906,7 @@ final class PanelController: NSObject, NSTextViewDelegate, NSWindowDelegate {
     // MARK: - Rendering
 
     private func render() {
+        updateDraftButton()
         let railActive = expanded && showRail
         sessionRail.isHidden = !railActive
         railWidthConstraint.constant = railActive ? Self.railWidth : 0
@@ -958,7 +1065,7 @@ final class PanelController: NSObject, NSTextViewDelegate, NSWindowDelegate {
 
         compactSourceLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
         compactCoverageLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
-        compactOpenAdeButton = ActionButton("Terminal") { [weak self] in self?.launchFromCompact() }
+        compactOpenAdeButton = ActionButton("Terminal") { [weak self] in self?.openTerminalFromCompact() }
         compactOpenAdeButton.makeQuiet(Palette.secondary)
         compactOpenAdeButton.toolTip = "Open embedded harness terminal"
 
@@ -1051,6 +1158,12 @@ final class PanelController: NSObject, NSTextViewDelegate, NSWindowDelegate {
         railButton.font = .systemFont(ofSize: 11.5, weight: .medium)
         railButton.toolTip = "Toggle sessions rail (⌘\\)"
 
+        insertDraftButton = ActionButton("Insert draft") { [weak self] in self?.insertDraftButtonTapped() }
+        insertDraftButton.makeQuiet(Palette.secondary)
+        insertDraftButton.font = .systemFont(ofSize: 11.5, weight: .medium)
+        insertDraftButton.toolTip = "Insert kept draft into active terminal"
+        insertDraftButton.isHidden = true
+
         clipboardButton = ActionButton("+ Clipboard") { [weak self] in self?.injectClipboardButtonTapped() }
         clipboardButton.makeQuiet(Palette.secondary)
         clipboardButton.font = .systemFont(ofSize: 11.5, weight: .medium)
@@ -1068,7 +1181,8 @@ final class PanelController: NSObject, NSTextViewDelegate, NSWindowDelegate {
 
         badgeLabel.lineBreakMode = .byTruncatingTail
 
-        let topRow = Views.row([railButton, badgeLabel, Views.spacer(), clipboardButton, dockButton, closeButton], spacing: 6)
+        let topRow = Views.row(
+            [railButton, badgeLabel, Views.spacer(), insertDraftButton, clipboardButton, dockButton, closeButton], spacing: 6)
         topRow.edgeInsets = NSEdgeInsets(top: 0, left: 8, bottom: 0, right: 6)
         topRow.translatesAutoresizingMaskIntoConstraints = false
         adeTopBar.addSubview(topRow)
