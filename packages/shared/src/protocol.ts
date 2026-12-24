@@ -35,6 +35,63 @@ export interface HarnessDescriptor {
   label: string;
 }
 
+/** One provider Clip may use. Ordered by preference. Empty hosts never match. */
+export interface ApprovedProvider {
+  id: string;
+  /** Hostnames only, no scheme, port or path. Supports a leading `*.` wildcard. */
+  hosts: string[];
+  defaultModel?: string;
+}
+
+export interface ProviderModels {
+  provider: string;
+  models: string[];
+  error?: string;
+}
+
+export interface DroppedExtension {
+  /** Extension or package name; acceptable as an entry in config.json allowedExtensions. */
+  name: string;
+  path: string;
+  reason: string;
+}
+
+export interface SavedModelChoice {
+  harness?: string;
+  model?: string;
+}
+
+export interface EffectiveModelChoice {
+  harness: string;
+  provider: string;
+  model: string;
+  selector: string;
+}
+
+export interface ModelState {
+  /** Ordered approved providers from config, or the fail-closed default. */
+  approvedProviders: ApprovedProvider[];
+  /** Built-in harnesses installed on this machine, in automatic pick order. */
+  harnesses: HarnessDescriptor[];
+  /** Models for each approved provider under the effective harness. */
+  models: ProviderModels[];
+  /** Cached per-harness model lists, keyed by harness id. */
+  modelsByHarness?: Record<string, ProviderModels[]>;
+  /** The persisted user choice, when present. */
+  saved: SavedModelChoice;
+  /** The choice a new session would use now. */
+  effective?: EffectiveModelChoice;
+  /** Why the effective choice differs from the saved one, or why no launch is possible. */
+  reason?: string;
+  /** True while a background model listing is running. */
+  loading?: boolean;
+  /** Global extensions explicitly loaded or dropped for each harness. */
+  droppedExtensions?: Record<string, DroppedExtension[]>;
+  /** Loaded global extension paths, for transparency in Settings and tests. */
+  loadedExtensions?: Record<string, string[]>;
+  updatedAt: number;
+}
+
 export interface LocalRepoDescriptor {
   path: string;
   name: string;
@@ -133,6 +190,10 @@ export interface SessionInfo {
   sessionId: string;
   /** Harness ID (e.g. "pi"). */
   harness: string;
+  /** Provider and model selected for this session, when one was resolved. */
+  provider?: string;
+  model?: string;
+  modelSelector?: string;
   /** Working directory of the PTY process (matched local checkout or artifact workspace). */
   cwd: string;
   /** Matched local git repository root, if one was found for this artifact. */
@@ -216,6 +277,18 @@ export type ClientMessage =
     }
   | {
       type: "harnesses";
+    }
+  | {
+      type: "model_state";
+      /** Refresh cached model listings before replying. */
+      refresh?: boolean;
+    }
+  | {
+      type: "set_model_choice";
+      /** Persist a new saved harness. Null or empty clears it. */
+      harness?: string | null;
+      /** Persist a new saved `provider/model`. Null or empty clears it. */
+      model?: string | null;
     }
   | {
       type: "repos";
@@ -457,6 +530,9 @@ export interface PtySessionInfo {
   title: string;
   url?: string;
   harness: string;
+  provider?: string;
+  model?: string;
+  modelSelector?: string;
   cwd: string;
   repoRoot?: string;
   state: PtySessionState;
@@ -494,6 +570,10 @@ export type ServerMessage =
       type: "harnesses";
       harnesses: HarnessDescriptor[];
       defaultHarness: string;
+    }
+  | {
+      type: "model_state";
+      state: ModelState;
     }
   | {
       type: "repos";
@@ -579,6 +659,9 @@ export type ServerMessage =
       activity?: PtyActivity;
       exitCode?: number | null;
       harness?: string;
+      provider?: string;
+      model?: string;
+      modelSelector?: string;
       cwd?: string;
       repoRoot?: string;
       title?: string;
@@ -768,6 +851,17 @@ export function isClientMessage(value: unknown): value is ClientMessage {
       return typeof v.notificationId === "string" && v.notificationId.length > 0;
     case "recall_query":
       return typeof v.query === "string";
+    case "model_state":
+      return v.refresh === undefined || typeof v.refresh === "boolean";
+    case "set_model_choice":
+      return (
+        (v.harness === undefined ||
+          v.harness === null ||
+          (typeof v.harness === "string" && v.harness.length > 0)) &&
+        (v.model === undefined ||
+          v.model === null ||
+          (typeof v.model === "string" && v.model.length > 0))
+      );
     case "pty_attach":
       return (
         typeof v.taskId === "string" &&
@@ -850,6 +944,8 @@ export function isServerMessage(value: unknown): value is ServerMessage {
       return Array.isArray(v.sessions);
     case "harnesses":
       return Array.isArray(v.harnesses) && typeof v.defaultHarness === "string";
+    case "model_state":
+      return typeof v.state === "object" && v.state !== null;
     case "repos":
       return Array.isArray(v.repos);
     case "workstreams":

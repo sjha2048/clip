@@ -677,3 +677,7 @@ body {
 #terminal .xterm-viewport::-webkit-scrollbar-thumb:hover {
   background: var(--scrollbar-thumb-hover);
 }
+
+.select-model {
+  max-width: 180px;
+}

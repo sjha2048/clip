@@ -14,6 +14,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var ptyStates: [String: PtySessionState] = [:]
     private var ptyActivities: [String: PtyActivity] = [:]
     private var ptyMetadata: [String: (title: String?, url: String?)] = [:]
+    private var modelState: ModelStateInfo?
 
     init(benchmarkIterations: Int?) {
         self.benchmarkIterations = benchmarkIterations
@@ -37,6 +38,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if connected {
                     self?.refreshMenu()
                     self?.daemon?.send(.ptyList)
+                    self?.daemon?.send(.modelState(refresh: true))
                 }
             })
         self.daemon = daemon
@@ -47,6 +49,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.hotKey = hotKey
 
         let settings = SettingsController(hotKey: hotKey)
+        settings.daemon = daemon
         self.settings = settings
 
         let menuBar = MenuBarController()
@@ -114,6 +117,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if runStatuses.updateValue(run.status, forKey: run.runId) != run.status { refreshMenu() }
         case .invoked, .approvals, .taskDetail, .runAccepted:
             refreshMenu()
+        case let .modelState(state):
+            modelState = state
+            panel.updateModelState(state)
+            settings?.updateModelState(state)
         case let .ptySessions(sessions):
             // Initial state lists only seed caches; never notify from a reconnect snapshot.
             for session in sessions {
@@ -127,7 +134,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 ptyMetadata[session.taskId] = (title: session.title, url: session.url)
             }
-        case let .ptyStatus(taskId, state, activity, exitCode, _, _, _, title, url, _):
+        case let .ptyStatus(taskId, state, activity, exitCode, _, _, _, _, _, _, title, url, _):
             let previousState = ptyStates[taskId]
             let previousActivity = ptyActivities[taskId]
             ptyStates[taskId] = state

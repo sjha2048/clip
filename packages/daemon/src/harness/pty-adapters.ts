@@ -1,10 +1,14 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { HARNESS_PRESETS, keyToSessionId } from "@clip/shared";
-import { loadHarnessCatalog, readUserConfig } from "../config.ts";
+import { HARNESS_PRESETS, keyToSessionId, type DroppedExtension } from "@clip/shared";
+import { loadHarnessCatalog, readConfigFile, readUserConfig } from "../config.ts";
 import { binDir, socketPath } from "../paths.ts";
 import { ensureHarnessPlugins } from "./plugins.ts";
+import {
+  buildRestrictedHarnessCommand,
+  type HarnessLaunchOverrides,
+} from "../model-launch.ts";
 
 export interface ResolvePtyHarnessOptions {
   harnessId?: string;
@@ -376,4 +380,93 @@ export function resolvePtyHarnessCommand(
     capability = opencodeSupportsStandalone(target.bin, opts.shellEnv);
   }
   return buildResolved(opts, target, capability);
+}
+
+export interface ResolveRestrictedPtyOptions extends ResolvePtyHarnessOptions {
+  /** Existing session harness, when one exists for this task. */
+  existingHarness?: string;
+  existingSessionId?: string;
+  /** Test/adapter injection into the launch policy. */
+  modelLaunch?: HarnessLaunchOverrides;
+}
+
+export interface ResolvedRestrictedPtyHarnessCommand extends ResolvedPtyHarnessCommand {
+  provider: string;
+  model: string;
+  modelSelector: string;
+  guardPath?: string;
+  droppedExtensions: DroppedExtension[];
+}
+
+/**
+ * Build a policy-restricted PTY harness command. Throws ModelPolicyError (or any guard
+ * failure) when a restricted launch is impossible; callers must surface that reason.
+ */
+export async function resolveRestrictedPtyHarnessCommand(
+  opts: ResolveRestrictedPtyOptions,
+): Promise<ResolvedRestrictedPtyHarnessCommand> {
+  if (opts.modelLaunch?.testOnlyUnrestricted) {
+    const legacy = resolvePtyHarnessCommand(opts);
+    return {
+      ...legacy,
+      provider: "",
+      model: "",
+      modelSelector: "",
+      droppedExtensions: [],
+    };
+  }
+  const sessionKey = opts.sessionKey?.trim() || opts.taskId;
+  const sessionIds: Record<string, string> = {
+    omp: taskIdToUuid(sessionKey),
+    pi: sessionKey.startsWith("clip-") ? sessionKey : keyToSessionId(sessionKey),
+    opencode: taskIdToOpenCodeSessionId(sessionKey),
+  };
+  if (opts.existingHarness && opts.existingSessionId) {
+    sessionIds[opts.existingHarness] = opts.existingSessionId;
+  }
+  const configArgs = readConfigFile(opts.stateDir)?.harnessArgs;
+  const userArgs =
+    Array.isArray(configArgs) && configArgs.every((a): a is string => typeof a === "string")
+      ? [...configArgs]
+      : undefined;
+  const built = await buildRestrictedHarnessCommand({
+    ...(opts.modelLaunch ?? {}),
+    stateDir: opts.stateDir,
+    env: opts.shellEnv,
+    cwd: opts.cwd,
+    existingHarness: opts.existingHarness,
+    existingSessionId: opts.existingSessionId,
+    sessionIds,
+    promptFile: opts.promptFile,
+    contextFile: opts.contextFile,
+    initialPrompt: opts.initialPrompt,
+    userArgs,
+  });
+  const clipBin = binDir(opts.stateDir);
+  const currentPath = built.env.PATH ?? opts.shellEnv.PATH ?? process.env.PATH ?? "/usr/bin:/bin";
+  const mergedPath = currentPath.split(path.delimiter).includes(clipBin)
+    ? currentPath
+    : `${clipBin}${path.delimiter}${currentPath}`;
+  const env: Record<string, string> = {
+    ...built.env,
+    PATH: mergedPath,
+    TERM: "xterm-256color",
+    COLORTERM: "truecolor",
+    CLIP_STATE_DIR: opts.stateDir,
+    CLIP_TASK_ID: opts.taskId,
+    CLIP_SOCKET_PATH: socketPath(opts.stateDir),
+  };
+  if (opts.eventNonce) env.CLIP_SPAWN_NONCE = opts.eventNonce;
+  if (opts.contextFile) env.CLIP_CONTEXT_FILE = opts.contextFile;
+  if (opts.promptFile) env.CLIP_PROMPT_FILE = opts.promptFile;
+  return {
+    harnessId: built.harnessId,
+    command: built.command,
+    env,
+    provider: built.provider,
+    model: built.model,
+    modelSelector: built.selector,
+    guardPath: built.prepared.guardPath,
+    droppedExtensions: built.prepared.extensions.dropped,
+  };
 }

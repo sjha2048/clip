@@ -182,6 +182,7 @@ Configure your harness and repo roots either in **Clip Settings** (menu bar -> S
 - `harness`: `"omp"` (default), `"pi"`, or `"opencode"`.
 - `harnessCommand` / `harnessArgs`: optional binary path and argument overrides for the selected harness.
 - `repoRoots`: local directories scanned (via git origin remote) when binding GitHub PR/Issue URLs to a checkout.
+- `allowedExtensions`: names or paths of global harness extensions Clip may load. Empty by default, so no global extensions load until listed.
 
 ## Data and troubleshooting
 

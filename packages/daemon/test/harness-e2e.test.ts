@@ -725,7 +725,12 @@ function startEventBridge(stateDir: string, manager: PtyManager): void {
 
 function makeManager(stateDir: string, env: Record<string, string>): PtyManager {
   fs.mkdirSync(stateDir, { recursive: true });
-  const manager = new PtyManager({ stateDir, idleTimeoutMs: 1000, shellEnv: env });
+  const manager = new PtyManager({
+    stateDir,
+    idleTimeoutMs: 1000,
+    shellEnv: env,
+    modelLaunch: { testOnlyUnrestricted: true },
+  });
   managers.push(manager);
   startEventBridge(stateDir, manager);
   return manager;

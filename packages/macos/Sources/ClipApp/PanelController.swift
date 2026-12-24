@@ -89,6 +89,7 @@ final class PanelController: NSObject, NSTextViewDelegate, NSWindowDelegate {
     private var activeRepoRoot: String?
     private var activeCwd: String?
     private var activeHarness: String?
+    private var modelState: ModelStateInfo?
     private var clipboardResetTask: Task<Void, Never>?
     /// Unsent compact prompts kept per task while the terminal is showing.
     private var keptDrafts: [String: String] = [:]
@@ -108,6 +109,8 @@ final class PanelController: NSObject, NSTextViewDelegate, NSWindowDelegate {
     private let compactCoverageLabel = Views.label(12, weight: .regular, color: Palette.secondary)
     private var compactOpenAdeButton: ActionButton!
     private let compactColumn = Views.column(spacing: 10)
+    private var compactModelRow: NSStackView!
+    private var compactModelChip: ActionButton!
     let textView = PromptTextView(frame: NSRect(x: 0, y: 0, width: PanelController.compactWidth - 28, height: 33))
     private let inputScroll = NSScrollView()
     private var inputHeight: NSLayoutConstraint!
@@ -764,7 +767,7 @@ final class PanelController: NSObject, NSTextViewDelegate, NSWindowDelegate {
                 terminalView.write(data)
             }
 
-        case let .ptyStatus(taskId, state, activity, exitCode, harness, cwd, repoRoot, title, url, lastActivityAt):
+        case let .ptyStatus(taskId, state, activity, exitCode, harness, provider, model, modelSelector, cwd, repoRoot, title, url, lastActivityAt):
             let now = lastActivityAt ?? (Date().timeIntervalSince1970 * 1000)
             if let idx = ptySessions.firstIndex(where: { $0.taskId == taskId }) {
                 let prev = ptySessions[idx]
@@ -773,6 +776,9 @@ final class PanelController: NSObject, NSTextViewDelegate, NSWindowDelegate {
                     title: title ?? prev.title,
                     url: url ?? prev.url,
                     harness: harness ?? prev.harness,
+                    provider: provider ?? prev.provider,
+                    model: model ?? prev.model,
+                    modelSelector: modelSelector ?? prev.modelSelector,
                     cwd: cwd ?? prev.cwd,
                     repoRoot: repoRoot ?? prev.repoRoot,
                     state: state,
@@ -787,6 +793,9 @@ final class PanelController: NSObject, NSTextViewDelegate, NSWindowDelegate {
                     title: title ?? taskId,
                     url: url,
                     harness: harness ?? "omp",
+                    provider: provider,
+                    model: model,
+                    modelSelector: modelSelector,
                     cwd: cwd ?? "",
                     repoRoot: repoRoot,
                     state: state,
@@ -820,6 +829,9 @@ final class PanelController: NSObject, NSTextViewDelegate, NSWindowDelegate {
 
         case .error(let error):
             failed(error)
+
+        case .modelState(let state):
+            updateModelState(state)
 
         case .runAccepted, .runUpdated, .menuStatus, .taskDetail, .notification, .approvals, .briefPreview, .other:
             break
@@ -998,7 +1010,100 @@ final class PanelController: NSObject, NSTextViewDelegate, NSWindowDelegate {
         }
     }
 
+    private func renderCompactChoice() {
+        guard let chip = compactModelChip else { return }
+        let choice = effectiveCompactChoice()
+        chip.title = choice.title
+        chip.toolTip = choice.tooltip
+        chip.isEnabled = daemon != nil || modelState != nil
+    }
+
+    private func effectiveCompactChoice() -> (title: String, tooltip: String) {
+        if let taskId = activePtyTaskId ?? current.boundTaskId,
+           let session = ptySessions.first(where: { $0.taskId == taskId }),
+           let provider = session.provider, let model = session.model {
+            let label = modelState?.harnesses.first(where: { $0.id == session.harness })?.label ?? session.harness
+            return ("\(label) · \(provider) · \(model)", "This session's effective model")
+        }
+        if let effective = modelState?.effective {
+            let label = modelState?.harnesses.first(where: { $0.id == effective.harness })?.label ?? effective.harness
+            return ("\(label) · \(effective.provider) · \(effective.model)", modelState?.reason ?? "Model used for the next session")
+        }
+        if let reason = modelState?.reason, !reason.isEmpty {
+            return ("No approved model", reason)
+        }
+        return ("Model unavailable", "Waiting for the daemon's model policy")
+    }
+
+    private func openModelPicker() {
+        guard let state = modelState else {
+            daemon?.send(.modelState(refresh: true))
+            return
+        }
+        let menu = NSMenu()
+        let currentHarness = state.effective?.harness ?? state.saved.harness ?? state.harnesses.first?.id
+        let harnessHeader = NSMenuItem(title: "Harness", action: nil, keyEquivalent: "")
+        harnessHeader.isEnabled = false
+        menu.addItem(harnessHeader)
+        for harness in state.harnesses {
+            let item = NSMenuItem(title: harness.label, action: #selector(pickHarness(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = harness.id
+            item.state = harness.id == currentHarness ? .on : .off
+            menu.addItem(item)
+        }
+        menu.addItem(.separator())
+        let modelHeader = NSMenuItem(title: "Model", action: nil, keyEquivalent: "")
+        modelHeader.isEnabled = false
+        menu.addItem(modelHeader)
+        let models = state.modelsByHarness?[currentHarness ?? ""] ?? state.models
+        let selected = state.effective?.selector ?? state.saved.model
+        var added = 0
+        for provider in state.approvedProviders {
+            let entry = models.first(where: { $0.provider == provider.id })
+            for model in entry?.models ?? [] {
+                let selector = "\(provider.id)/\(model)"
+                let item = NSMenuItem(title: selector, action: #selector(pickModel(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = selector
+                item.state = selector == selected ? .on : .off
+                menu.addItem(item)
+                added += 1
+            }
+        }
+        if added == 0 {
+            let empty = NSMenuItem(title: state.reason ?? "No approved models", action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            menu.addItem(empty)
+        }
+        if let reason = state.reason, !reason.isEmpty {
+            menu.addItem(.separator())
+            let reasonItem = NSMenuItem(title: reason, action: nil, keyEquivalent: "")
+            reasonItem.isEnabled = false
+            menu.addItem(reasonItem)
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: compactModelChip.bounds.height + 2), in: compactModelChip)
+    }
+
+    @objc private func pickHarness(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        daemon?.send(.setModelChoice(harness: id, model: nil))
+    }
+
+    @objc private func pickModel(_ sender: NSMenuItem) {
+        guard let selector = sender.representedObject as? String else { return }
+        let harness = modelState?.effective?.harness ?? modelState?.saved.harness
+        daemon?.send(.setModelChoice(harness: harness, model: selector))
+    }
+
+    func updateModelState(_ state: ModelStateInfo) {
+        modelState = state
+        renderCompactChoice()
+        if !expanded { resizeCompactPanel() }
+    }
+
     private func renderCompactFooter() {
+        renderCompactChoice()
         let invocation = current
         var status: String?
         var warning = false
@@ -1147,6 +1252,16 @@ final class PanelController: NSObject, NSTextViewDelegate, NSWindowDelegate {
         inputHeight.isActive = true
         compactColumn.addArrangedSubview(inputScroll)
         inputScroll.widthAnchor.constraint(equalTo: compactColumn.widthAnchor).isActive = true
+
+        compactModelChip = ActionButton("Choose model…") { [weak self] in self?.openModelPicker() }
+        compactModelChip.makeQuiet(Palette.secondary)
+        compactModelChip.font = .systemFont(ofSize: 11.5, weight: .medium)
+        compactModelChip.toolTip = "Choose harness, provider and model"
+        compactModelChip.setAccessibilityLabel("Model choice")
+        compactModelRow = Views.row([compactModelChip, Views.spacer()])
+        compactModelRow.edgeInsets = NSEdgeInsets(top: 0, left: Views.gutter, bottom: 0, right: Views.gutter)
+        compactColumn.addArrangedSubview(compactModelRow)
+        compactModelRow.widthAnchor.constraint(equalTo: compactColumn.widthAnchor).isActive = true
 
         retryButton = ActionButton("Retry") { [weak self] in self?.retry() }
         retryButton.isPrimary = true

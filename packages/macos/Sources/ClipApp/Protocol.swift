@@ -94,6 +94,55 @@ struct DurableTask: Decodable, Sendable {
     let harnessSessionId: String?
 }
 
+struct HarnessOption: Decodable, Sendable, Equatable {
+    let id: String
+    let label: String
+}
+
+struct ApprovedProviderInfo: Decodable, Sendable, Equatable {
+    let id: String
+    let hosts: [String]
+    let defaultModel: String?
+}
+
+struct ProviderModelsInfo: Decodable, Sendable, Equatable {
+    let provider: String
+    let models: [String]
+    let error: String?
+}
+
+struct SavedChoiceInfo: Decodable, Sendable, Equatable {
+    let harness: String?
+    let model: String?
+}
+
+struct EffectiveChoiceInfo: Decodable, Sendable, Equatable {
+    let harness: String
+    let provider: String
+    let model: String
+    let selector: String
+}
+
+struct DroppedExtensionInfo: Decodable, Sendable, Equatable {
+    let name: String?
+    let path: String
+    let reason: String
+}
+
+struct ModelStateInfo: Decodable, Sendable {
+    let approvedProviders: [ApprovedProviderInfo]
+    let harnesses: [HarnessOption]
+    let models: [ProviderModelsInfo]
+    let modelsByHarness: [String: [ProviderModelsInfo]]?
+    let saved: SavedChoiceInfo
+    let effective: EffectiveChoiceInfo?
+    let reason: String?
+    let loading: Bool?
+    let droppedExtensions: [String: [DroppedExtensionInfo]]?
+    let loadedExtensions: [String: [String]]?
+    let updatedAt: Double?
+}
+
 enum PtySessionState: String, Codable, Sendable {
     case running
     case idle
@@ -114,6 +163,9 @@ struct PtySessionInfo: Codable, Sendable, Equatable {
     let title: String
     let url: String?
     let harness: String
+    let provider: String?
+    let model: String?
+    let modelSelector: String?
     let cwd: String
     let repoRoot: String?
     let state: PtySessionState
@@ -263,13 +315,15 @@ enum ClientMessage: Sendable {
     case ptyResize(taskId: String, cols: Int, rows: Int)
     case ptyKill(taskId: String)
     case ptyList
+    case modelState(refresh: Bool?)
+    case setModelChoice(harness: String?, model: String?)
 }
 
 extension ClientMessage: Encodable {
     private enum Key: String, CodingKey {
         case type, invocationId, url, title, taskId, snapshot, submissionId, prompt, continueTaskId
         case runId, requestId, answer, notificationId, key, id, decision, decisionId, text
-        case cols, rows, harness, cwd, clipboardText, data, encoding
+        case cols, rows, harness, cwd, clipboardText, data, encoding, refresh, model
     }
 
     private struct SelectionSnapshot: Encodable {
@@ -364,6 +418,13 @@ extension ClientMessage: Encodable {
             try c.encode(taskId, forKey: .taskId)
         case .ptyList:
             try c.encode("pty_list", forKey: .type)
+        case let .modelState(refresh):
+            try c.encode("model_state", forKey: .type)
+            try c.encodeIfPresent(refresh, forKey: .refresh)
+        case let .setModelChoice(harness, model):
+            try c.encode("set_model_choice", forKey: .type)
+            try c.encodeIfPresent(harness, forKey: .harness)
+            try c.encodeIfPresent(model, forKey: .model)
         }
     }
 }
@@ -393,6 +454,9 @@ enum ServerMessage: Sendable {
         activity: PtyActivity?,
         exitCode: Int?,
         harness: String?,
+        provider: String?,
+        model: String?,
+        modelSelector: String?,
         cwd: String?,
         repoRoot: String?,
         title: String?,
@@ -400,6 +464,7 @@ enum ServerMessage: Sendable {
         lastActivityAt: Double?
     )
     case ptySessions([PtySessionInfo])
+    case modelState(ModelStateInfo)
     case error(ServerError)
     /// Terminal/session traffic meant for other clients.
     case other
@@ -408,7 +473,7 @@ enum ServerMessage: Sendable {
 extension ServerMessage: Decodable {
     private enum Key: String, CodingKey {
         case type, result, submissionId, taskId, run, status, task, runs, notification, key, approvals, brief
-        case data, replay, state, activity, exitCode, harness, cwd, repoRoot, title, url, lastActivityAt, sessions
+        case data, replay, state, activity, exitCode, harness, provider, model, modelSelector, cwd, repoRoot, title, url, lastActivityAt, sessions
     }
 
     init(from decoder: Decoder) throws {
@@ -453,6 +518,9 @@ extension ServerMessage: Decodable {
                 activity: try c.decodeIfPresent(PtyActivity.self, forKey: .activity),
                 exitCode: try c.decodeIfPresent(Int.self, forKey: .exitCode),
                 harness: try c.decodeIfPresent(String.self, forKey: .harness),
+                provider: try c.decodeIfPresent(String.self, forKey: .provider),
+                model: try c.decodeIfPresent(String.self, forKey: .model),
+                modelSelector: try c.decodeIfPresent(String.self, forKey: .modelSelector),
                 cwd: try c.decodeIfPresent(String.self, forKey: .cwd),
                 repoRoot: try c.decodeIfPresent(String.self, forKey: .repoRoot),
                 title: try c.decodeIfPresent(String.self, forKey: .title),
@@ -460,6 +528,8 @@ extension ServerMessage: Decodable {
                 lastActivityAt: try c.decodeIfPresent(Double.self, forKey: .lastActivityAt))
         case "pty_sessions":
             self = .ptySessions(try c.decode([PtySessionInfo].self, forKey: .sessions))
+        case "model_state":
+            self = .modelState(try c.decode(ModelStateInfo.self, forKey: .state))
         case "error":
             self = .error(try ServerError(from: decoder))
         default:

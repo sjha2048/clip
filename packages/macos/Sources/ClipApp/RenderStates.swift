@@ -50,6 +50,30 @@ struct RenderStates {
 
     private static let pageTitle = "PAY-214 Retry failed card payments"
 
+    private static func modelStateFixture() -> ModelStateInfo {
+        ModelStateInfo(
+            approvedProviders: [
+                ApprovedProviderInfo(id: "github-copilot", hosts: ["api.githubcopilot.com"], defaultModel: "claude-sonnet-5.5"),
+                ApprovedProviderInfo(id: "approved-gateway", hosts: ["gateway.example.test"], defaultModel: "gateway-model"),
+            ],
+            harnesses: [HarnessOption(id: "opencode", label: "OpenCode"), HarnessOption(id: "omp", label: "OMP"), HarnessOption(id: "pi", label: "Pi")],
+            models: [
+                ProviderModelsInfo(provider: "github-copilot", models: ["claude-sonnet-5.5", "claude-haiku-4.5"], error: nil),
+                ProviderModelsInfo(provider: "approved-gateway", models: ["gateway-model"], error: nil),
+            ],
+            modelsByHarness: nil,
+            saved: SavedChoiceInfo(harness: "omp", model: "github-copilot/claude-sonnet-5.5"),
+            effective: EffectiveChoiceInfo(
+                harness: "omp", provider: "github-copilot", model: "claude-sonnet-5.5",
+                selector: "github-copilot/claude-sonnet-5.5"),
+            reason: nil,
+            loading: false,
+            droppedExtensions: nil,
+            loadedExtensions: nil,
+            updatedAt: 1
+        )
+    }
+
     private static func task(_ extra: [String: Any] = [:]) -> [String: Any] {
         var task: [String: Any] = [
             "taskId": "t", "artifactKey": "jira:PAY-214", "scopedKey": "jira:PAY-214", "kind": "jira",
@@ -84,6 +108,24 @@ struct RenderStates {
                 scene.invoked(task: Self.task(["harnessSessionId": "sess-1"]))
                 scene.panel.toggleDetails()
             }),
+            ("06-compact-existing-model", { scene in
+                scene.deliver(["type": "pty_sessions", "sessions": [[
+                    "taskId": "t",
+                    "title": Self.pageTitle,
+                    "url": "https://example.atlassian.net/browse/PAY-214",
+                    "harness": "pi",
+                    "provider": "approved-gateway",
+                    "model": "gateway-model",
+                    "modelSelector": "approved-gateway/gateway-model",
+                    "cwd": "/Users/dev/code/billing",
+                    "repoRoot": "/Users/dev/code/billing",
+                    "state": "running",
+                    "exitCode": NSNull(),
+                    "createdAt": 1,
+                    "lastActivityAt": 2,
+                ]]])
+                scene.invoked(task: Self.task(["harnessSessionId": "sess-1"]))
+            }),
         ]
     }
 
@@ -112,11 +154,13 @@ struct RenderStates {
                 panel.offscreen = true
                 panel.fixtureSource = ("Google Chrome", .tab(url: "https://example.atlassian.net/browse/PAY-214", title: Self.pageTitle))
                 panel.present()
+                panel.updateModelState(Self.modelStateFixture())
                 fill(Scene(panel: panel, daemon: daemon))
                 write(panel.panel.contentView!, background: .underPageBackgroundColor, margin: 16, "\(name)-\(appearance.0)")
             }
             let hotKey = HotKeyController { _ in }
             let settings = SettingsController(hotKey: hotKey)
+            settings.updateModelState(Self.modelStateFixture())
             write(settings.snapshotView(), background: .windowBackgroundColor, margin: 0, "05-settings-\(appearance.0)")
         }
     }

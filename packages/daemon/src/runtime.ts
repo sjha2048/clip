@@ -16,6 +16,7 @@ import {
   type DecisionRecord,
   type DurableTask,
   type EvidenceLink,
+  type HarnessDescriptor,
   type InvocationResult,
   type MemoryEntryInput,
   type MenuStatus,
@@ -33,6 +34,7 @@ import { buildBrief } from "./brief.ts";
 import { CompanionHub } from "./companion.ts";
 import { resolveShellEnv } from "./config.ts";
 import { writeArtifactContext } from "./context.ts";
+import { chooseConfiguredHarness, installedHarnesses } from "./model-policy.ts";
 import {
   createHarnessAdapters,
   DeliveryUncertainError,
@@ -84,6 +86,32 @@ const MAX_RUN_EVENTS = 300;
 const BROADCAST_EVENTS = 20;
 const MAX_SNAPSHOTS = 50;
 
+function isRunnableExecutable(file: string, env: Record<string, string>): boolean {
+  let candidate = file;
+  if (!path.isAbsolute(candidate)) {
+    const found = (env.PATH ?? "")
+      .split(path.delimiter)
+      .filter((dir) => path.isAbsolute(dir))
+      .map((dir) => path.join(dir, candidate))
+      .find((entry) => {
+        try {
+          return fs.statSync(entry).isFile();
+        } catch {
+          return false;
+        }
+      });
+    if (!found) return false;
+    candidate = found;
+  }
+  try {
+    if (!fs.statSync(candidate).isFile()) return false;
+    fs.accessSync(candidate, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Sources where separate passages are separate questions. Elsewhere the whole item is one task. */
 const SPLITS_BY_FOCUS: Partial<Record<Artifact["kind"], true>> = { notion: true, confluence: true, page: true };
 
@@ -102,6 +130,8 @@ export interface TaskRuntimeOptions {
   defaultMode?: TaskRun["mode"];
   piOptions?: PiRpcAdapterOptions;
   suggestionRanker?: SuggestionRanker;
+  /** Explicit environment, for tests and the daemon's resolved login shell env. */
+  shellEnv?: Record<string, string>;
 }
 
 export interface PtyBinding {
@@ -167,6 +197,7 @@ export class TaskRuntime {
   private readonly adapters: Record<TaskRun["mode"], Map<string, HarnessAdapter>>;
   private readonly defaultMode: TaskRun["mode"];
   private readonly ranker: SuggestionRanker;
+  private readonly shellEnv?: Record<string, string>;
   private readonly listeners = new Set<(msg: ServerMessage) => void>();
   private readonly snapshots = new Map<string, SourceSnapshot>();
   /** Runs with a process. These objects are authoritative until the run ends. */
@@ -186,6 +217,7 @@ export class TaskRuntime {
     };
     this.defaultMode = opts.defaultMode ?? "rpc";
     this.ranker = opts.suggestionRanker ?? new DeterministicSuggestionRanker();
+    this.shellEnv = opts.shellEnv;
     const adapters = [...this.adapters.rpc.values(), ...this.adapters.pty.values()];
     this.unsubscribers = adapters.map((adapter) => adapter.onEvent((event) => this.handleHarnessEvent(event)));
 
@@ -198,6 +230,22 @@ export class TaskRuntime {
       const taskId = /^clip-task-(task-[0-9a-f]+)$/.exec(id)?.[1];
       if (taskId) this.announceApprovals(taskApprovalKey(taskId));
     }
+  }
+
+  private availableHarnesses(env: Record<string, string>): HarnessDescriptor[] {
+    const installed = installedHarnesses(env);
+    const seen = new Set(installed.map((harness) => harness.id));
+    for (const adapters of [this.adapters.rpc, this.adapters.pty]) {
+      for (const [id, adapter] of adapters) {
+        if (seen.has(id)) continue;
+        const located = adapter.locate({ env });
+        const executable = located.executablePath;
+        if (!located.available || !executable || !isRunnableExecutable(executable, env)) continue;
+        seen.add(id);
+        installed.push({ id, label: located.label });
+      }
+    }
+    return installed;
   }
 
   subscribe(listener: (msg: ServerMessage) => void): () => void {
@@ -823,9 +871,33 @@ export class TaskRuntime {
     const task = this.requireTask(input.continueTaskId ?? input.taskId);
     const active = task.activeRunId ? this.live.get(task.activeRunId) : undefined;
     const mode = active?.mode ?? input.mode ?? this.defaultMode;
-    const harnessId = active?.harnessId ?? input.harness ?? task.harnessId ?? "pi";
+    let harnessId = active?.harnessId ?? input.harness ?? task.harnessId;
+    if (!harnessId) {
+      const env = this.shellEnv ?? resolveShellEnv();
+      const adapters = this.adapters[mode];
+      const installed = this.availableHarnesses(env);
+      const chosen = chooseConfiguredHarness(this.stateDir, env, installed);
+      if (chosen.harness && adapters.has(chosen.harness)) {
+        harnessId = chosen.harness;
+      } else {
+        const fallback = installed.find((h) => adapters.has(h.id));
+        if (fallback) {
+          harnessId = fallback.id;
+        } else {
+          const configured = adapters.keys().next().value;
+          if (!configured) {
+            throw new Error(
+              chosen.harness
+                ? `"${chosen.harness}" is not supported for ${mode} background runs.`
+                : "No supported harness is installed.",
+            );
+          }
+          harnessId = configured;
+        }
+      }
+    }
     const adapter = this.adapters[mode].get(harnessId);
-    if (!adapter) throw new Error(`"${harnessId}" is not a supported agent.`);
+    if (!adapter) throw new Error(`"${harnessId}" is not supported for ${mode} background runs.`);
     if (active) return this.followUp(task, active, adapter, input.submissionId, prompt);
 
     const reservation = Promise.withResolvers<TaskRun>();
@@ -1015,6 +1087,7 @@ export class TaskRuntime {
   ): Promise<void> {
     try {
       const ack = await adapter.startOrResume({
+        stateDir: this.stateDir,
         taskId: run.taskId,
         runId: run.runId,
         submissionId: run.submissionId,
@@ -1306,7 +1379,7 @@ export class TaskRuntime {
     if (expected && !fs.existsSync(expected)) {
       throw new Error(`The checkout at ${expected} is gone. Pin another checkout for this item, then try again.`);
     }
-    const env = resolveShellEnv();
+    const env = { ...(this.shellEnv ?? resolveShellEnv()) };
     const worktreeId = readArtifactState(this.stateDir, task.memoryId!)?.legacyId ?? task.memoryId!;
     const worktree =
       (await getWorktreeStatus(prWorktreePath(worktreeId, this.stateDir), env)) ??
@@ -1324,7 +1397,7 @@ export class TaskRuntime {
     snapshot: SourceSnapshot,
     files: { contextFile: string; memoryFile: string; repoRoot?: string; worktree?: WorktreeInfo },
   ): Record<string, string> {
-    const env = resolveShellEnv();
+    const env = { ...(this.shellEnv ?? resolveShellEnv()) };
     const values: Record<string, string | undefined> = {
       PATH: `${binDir(this.stateDir)}${path.delimiter}${env.PATH ?? "/usr/bin:/bin"}`,
       CLIP_STATE_DIR: this.stateDir,
