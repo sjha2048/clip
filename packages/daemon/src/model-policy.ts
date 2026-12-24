@@ -1229,9 +1229,9 @@ export function chooseConfiguredHarness(
     if (installed[0]) {
       return { harness: installed[0].id, reason: `Saved harness "${saved}" is not installed; using ${installed[0].label}.` };
     }
-    throw new ModelPolicyError("No supported harness is installed.");
+    return {};
   }
   const first = installed[0];
-  if (!first) throw new ModelPolicyError("No supported harness is installed.");
+  if (!first) return {};
   return { harness: first.id };
 }
