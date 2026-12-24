@@ -19,9 +19,11 @@ import { ensureCliLauncher } from "../src/install-host.ts";
 import { appendMemoryEntry, ensureArtifactMemory } from "../src/memory.ts";
 import {
   configPath,
+  contextMarkdownPath,
   memoryMarkdownPath,
   memoryViewPath,
   promptFilePath,
+  prWorktreePath,
   workspaceDir,
 } from "../src/paths.ts";
 import { PtyManager } from "../src/pty-manager.ts";
@@ -36,6 +38,105 @@ function makeTempDir(prefix: string): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   tempDirs.push(dir);
   return dir;
+}
+
+function git(cwd: string, args: string[]): string {
+  const res = Bun.spawnSync(["git", "-C", cwd, ...args], {
+    stdout: "pipe",
+    stderr: "pipe",
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: "Test User",
+      GIT_AUTHOR_EMAIL: "test@example.com",
+      GIT_COMMITTER_NAME: "Test User",
+      GIT_COMMITTER_EMAIL: "test@example.com",
+    },
+  });
+  if (res.exitCode !== 0) {
+    throw new Error(`git ${args.join(" ")} failed: ${new TextDecoder().decode(res.stderr)}`);
+  }
+  return new TextDecoder().decode(res.stdout).trim();
+}
+
+interface PrFixture {
+  bareRemote: string;
+  repoParent: string;
+  repoDir: string;
+  authorDir: string;
+  fork: boolean;
+  prSha: string;
+}
+
+function setupPrRepo(root: string, opts: { fork?: boolean } = {}): PrFixture {
+  const bareRemote = path.join(root, "remote.git");
+  const repoParent = path.join(root, "repos");
+  const repoDir = path.join(repoParent, "demo-repo");
+  const authorDir = path.join(root, "author");
+  fs.mkdirSync(bareRemote, { recursive: true });
+  git(bareRemote, ["init", "--bare"]);
+  fs.mkdirSync(repoDir, { recursive: true });
+  git(repoDir, ["init", "-b", "main"]);
+  git(repoDir, ["remote", "add", "origin", bareRemote]);
+  fs.writeFileSync(path.join(repoDir, "app.ts"), "export const v = 1;\n");
+  git(repoDir, ["add", "app.ts"]);
+  git(repoDir, ["commit", "-m", "initial"]);
+  git(repoDir, ["push", "-u", "origin", "main"]);
+  git(bareRemote, ["symbolic-ref", "HEAD", "refs/heads/main"]);
+  git(root, ["clone", "-b", "main", bareRemote, authorDir]);
+  git(authorDir, ["checkout", "-b", "feature", "origin/main"]);
+  fs.writeFileSync(path.join(authorDir, "app.ts"), "export const v = 2;\n");
+  git(authorDir, ["add", "app.ts"]);
+  git(authorDir, ["commit", "-m", "pr commit"]);
+  if (!opts.fork) git(authorDir, ["push", "-u", "origin", "feature"]);
+  git(authorDir, ["push", "origin", "HEAD:refs/pull/42/head"]);
+  return {
+    bareRemote,
+    repoParent,
+    repoDir,
+    authorDir,
+    fork: opts.fork === true,
+    prSha: git(authorDir, ["rev-parse", "HEAD"]),
+  };
+}
+
+function advancePr(repo: PrFixture, content: string): string {
+  fs.writeFileSync(path.join(repo.authorDir, "app.ts"), content);
+  git(repo.authorDir, ["add", "app.ts"]);
+  git(repo.authorDir, ["commit", "-m", `pr commit ${content.trim()}`]);
+  const sha = git(repo.authorDir, ["rev-parse", "HEAD"]);
+  if (!repo.fork) git(repo.authorDir, ["push", "origin", "HEAD:refs/heads/feature"]);
+  git(repo.authorDir, ["push", "origin", "HEAD:refs/pull/42/head"]);
+  return sha;
+}
+
+function writePrConfig(
+  stateDir: string,
+  repo: PrFixture,
+  script: string,
+): void {
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.writeFileSync(
+    configPath(stateDir),
+    JSON.stringify({
+      harness: "test-sh",
+      harnessCommand: "/bin/sh",
+      harnessArgs: ["-c", script],
+      repoRoots: [repo.repoParent],
+      repoOverrides: { "acme/demo-repo": repo.repoDir },
+    }),
+    "utf8",
+  );
+}
+
+function makePrManager(stateDir: string, runtime?: TaskRuntime): PtyManager {
+  const manager = new PtyManager({
+    stateDir,
+    runtime,
+    idleTimeoutMs: 200,
+    shellEnv: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+  });
+  managers.push(manager);
+  return manager;
 }
 
 afterEach(async () => {
@@ -327,53 +428,153 @@ describe("pty-adapters: resolvePtyHarnessCommand", () => {
 });
 
 describe("PtyManager smart repo & context binding", () => {
-  test("GitHub PR URL matches local git repo under configured repoRoots", async () => {
+  test("GitHub PR URL opens a PR worktree and ignores cached msg.cwd; live reattach runs no git", async () => {
     const stateDir = makeTempDir("clip-pty-repo-state-");
-    const repoRootParent = makeTempDir("clip-pty-roots-");
-    const repoDir = path.join(repoRootParent, "demo-repo");
-    fs.mkdirSync(repoDir, { recursive: true });
+    const root = makeTempDir("clip-pty-roots-");
+    const repo = setupPrRepo(root);
+    writePrConfig(stateDir, repo, "pwd; sleep 10");
+    const manager = makePrManager(stateDir);
 
-    const gitInit = Bun.spawnSync(["git", "init"], { cwd: repoDir });
-    expect(gitInit.exitCode).toBe(0);
-    const gitRemote = Bun.spawnSync(
-      ["git", "remote", "add", "origin", "https://github.com/acme/demo-repo.git"],
-      { cwd: repoDir },
-    );
-    expect(gitRemote.exitCode).toBe(0);
-
-    writeUserConfig(stateDir, {
-      harness: "test-sh",
-      harnessCommand: "/bin/sh",
-      harnessArgs: ["-c", "pwd; sleep 5"],
-      repoRoots: [repoRootParent],
-    });
-
-    const manager = new PtyManager({
-      stateDir,
-      idleTimeoutMs: 200,
-      shellEnv: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
-    });
-    managers.push(manager);
-
+    const taskId = "task-gh-pr-42";
+    const url = "https://github.com/acme/demo-repo/pull/42";
+    const expectedWt = prWorktreePath(artifactDirId("gh:acme/demo-repo#42"), stateDir);
     const client = new MessageCollector();
     await manager.attach(client.sink, {
-      taskId: "task-gh-pr-42",
+      taskId,
       cols: 80,
       rows: 24,
-      url: "https://github.com/acme/demo-repo/pull/42",
+      url,
       title: "Fix race condition",
+      cwd: repo.repoDir,
     });
 
     const status = await client.waitFor(
-      (m) => m.type === "pty_status" && m.taskId === "task-gh-pr-42" && m.state === "running",
+      (m) => m.type === "pty_status" && m.taskId === taskId && m.state === "running",
     );
     if (status.type !== "pty_status") throw new Error("unreachable");
-    expect(fs.realpathSync(status.cwd!)).toBe(fs.realpathSync(repoDir));
-    expect(fs.realpathSync(status.repoRoot!)).toBe(fs.realpathSync(repoDir));
+    expect(fs.realpathSync(status.cwd!)).toBe(fs.realpathSync(expectedWt));
+    expect(fs.realpathSync(status.repoRoot!)).toBe(fs.realpathSync(repo.repoDir));
+    expect(fs.realpathSync(status.cwd!)).not.toBe(fs.realpathSync(repo.repoDir));
 
-    await client.waitForOutput("task-gh-pr-42", "demo-repo");
-    // Repo directory itself should not be polluted with context.md.
-    expect(fs.existsSync(path.join(repoDir, "context.md"))).toBe(false);
+    await client.waitForOutput(taskId, expectedWt);
+    // Neither the primary checkout nor the worktree gets a context.md.
+    expect(fs.existsSync(path.join(repo.repoDir, "context.md"))).toBe(false);
+    expect(fs.existsSync(path.join(expectedWt, "context.md"))).toBe(false);
+
+    // Break the remote: reattaching to the live session must not run git.
+    git(repo.repoDir, ["remote", "set-url", "origin", path.join(root, "missing-remote.git")]);
+    const second = new MessageCollector();
+    await manager.attach(second.sink, {
+      taskId,
+      cols: 80,
+      rows: 24,
+      url,
+      title: "Fix race condition",
+      cwd: repo.repoDir,
+    });
+    const reattached = await second.waitFor(
+      (m) => m.type === "pty_status" && m.taskId === taskId && m.state === "running",
+    );
+    if (reattached.type !== "pty_status") throw new Error("unreachable");
+    expect(fs.realpathSync(reattached.cwd!)).toBe(fs.realpathSync(expectedWt));
+  });
+
+  test("PR session exports CLIP_* worktree env and clip pr worktree resolves the same worktree", async () => {
+    const stateDir = makeTempDir("clip-pty-pr-env-");
+    const root = makeTempDir("clip-pty-pr-env-root-");
+    const repo = setupPrRepo(root);
+    ensureCliLauncher(stateDir);
+    writePrConfig(
+      stateDir,
+      repo,
+      'echo "ENV:$CLIP_ARTIFACT_KEY|$CLIP_WORKTREE_ID|$CLIP_WORKTREE_PATH|$CLIP_REPO_ROOT|$CLIP_PR_HOST|$CLIP_PR_OWNER|$CLIP_PR_REPO|$CLIP_PR_NUMBER|$CLIP_PR_BRANCH|AID:${CLIP_ARTIFACT_ID:-unset}"; clip pr worktree status; sleep 10',
+    );
+    const manager = makePrManager(stateDir);
+
+    const taskId = "task-gh-pr-env";
+    const url = "https://github.com/acme/demo-repo/pull/42";
+    const key = "gh:acme/demo-repo#42";
+    const expectedWt = prWorktreePath(artifactDirId(key), stateDir);
+    const client = new MessageCollector();
+    await manager.attach(client.sink, {
+      taskId,
+      cols: 80,
+      rows: 24,
+      url,
+      title: "Fix race condition",
+    });
+
+    await client.waitForOutput(
+      taskId,
+      `ENV:${key}|${artifactDirId(key)}|${expectedWt}|${repo.repoDir}|github.com|acme|demo-repo|42|feature|AID:unset`,
+      8000,
+    );
+    await client.waitForOutput(taskId, `path:   ${expectedWt}`, 8000);
+    await client.waitForOutput(taskId, "branch: feature", 8000);
+  });
+
+  test("PR worktree uses the task scopedKey so it matches the side panel", async () => {
+    const stateDir = makeTempDir("clip-pty-pr-scoped-");
+    const root = makeTempDir("clip-pty-pr-scoped-root-");
+    const repo = setupPrRepo(root);
+    const url = "https://github.com/acme/demo-repo/pull/42";
+    const scopedKey = "p=Work|gh:acme/demo-repo#42";
+    const expectedWt = prWorktreePath(artifactDirId(scopedKey), stateDir);
+    writePrConfig(
+      stateDir,
+      repo,
+      'echo "SCOPED:$CLIP_ARTIFACT_KEY|$CLIP_WORKTREE_ID|$CLIP_WORKTREE_PATH"; sleep 10',
+    );
+    let marked: { cwd: string; repoRoot?: string } | undefined;
+    const runtime = {
+      getTaskSnapshot: (taskId: string) => ({
+        task: {
+          taskId,
+          scopedKey,
+          repoRoot: repo.repoDir,
+          label: "demo-repo#42",
+          returnUrl: url,
+        },
+        snapshot: {
+          artifact: { key: "gh:acme/demo-repo#42", scopedKey, kind: "github-pr", label: "demo-repo#42" },
+          url,
+          title: "Fix race condition",
+          coverage: "url-only",
+          accessState: "authorized",
+          capturedAt: Date.now(),
+        },
+      }),
+      markPtySession: (_taskId: string, info: { cwd: string; repoRoot?: string }) => {
+        marked = info;
+      },
+      store: { getTask: () => undefined },
+      ptyBinding: () => undefined,
+    } as unknown as TaskRuntime;
+    const manager = makePrManager(stateDir, runtime);
+
+    const taskId = "task-gh-pr-scoped";
+    const client = new MessageCollector();
+    await manager.attach(client.sink, {
+      taskId,
+      cols: 80,
+      rows: 24,
+      url,
+      title: "Fix race condition",
+      cwd: repo.repoDir,
+    });
+
+    await client.waitForOutput(
+      taskId,
+      `SCOPED:${scopedKey}|${artifactDirId(scopedKey)}|${expectedWt}`,
+      8000,
+    );
+    const status = await client.waitFor(
+      (m) => m.type === "pty_status" && m.taskId === taskId && m.state === "running",
+    );
+    if (status.type !== "pty_status") throw new Error("unreachable");
+    expect(fs.realpathSync(status.cwd!)).toBe(fs.realpathSync(expectedWt));
+    expect(marked?.cwd && fs.realpathSync(marked.cwd)).toBe(fs.realpathSync(expectedWt));
+    expect(marked?.repoRoot && fs.realpathSync(marked.repoRoot)).toBe(fs.realpathSync(repo.repoDir));
   });
 
   test("non-repo URL spawns in workspace dir and writes context.md with URL, title, and clipboard", async () => {
@@ -417,6 +618,161 @@ describe("PtyManager smart repo & context binding", () => {
     expect(contextBody).toContain("https://acme.atlassian.net/browse/ENG-123");
     expect(contextBody).toContain("ENG-123: Investigate latency spike");
     expect(contextBody).toContain("p99 latency jumped from 40ms to 420ms");
+  });
+
+  test("reopening a clean PR worktree fast-forwards it to the new PR head", async () => {
+    const stateDir = makeTempDir("clip-pty-pr-ff-");
+    const root = makeTempDir("clip-pty-pr-ff-root-");
+    const repo = setupPrRepo(root);
+    writePrConfig(stateDir, repo, "pwd; sleep 10");
+    const manager = makePrManager(stateDir);
+    const taskId = "task-pr-ff";
+    const url = "https://github.com/acme/demo-repo/pull/42";
+    const expectedWt = prWorktreePath(artifactDirId("gh:acme/demo-repo#42"), stateDir);
+
+    const c1 = new MessageCollector();
+    await manager.attach(c1.sink, { taskId, cols: 80, rows: 24, url, title: "Fix race condition" });
+    await c1.waitFor((m) => m.type === "pty_status" && m.taskId === taskId && m.state === "running");
+    expect(git(expectedWt, ["rev-parse", "HEAD"])).toBe(repo.prSha);
+    manager.kill(taskId);
+
+    const nextSha = advancePr(repo, "export const v = 3;\n");
+    const c2 = new MessageCollector();
+    await manager.attach(c2.sink, {
+      taskId,
+      cols: 80,
+      rows: 24,
+      url,
+      title: "Fix race condition",
+      cwd: repo.repoDir,
+    });
+    const status = await c2.waitFor(
+      (m) => m.type === "pty_status" && m.taskId === taskId && m.state === "running",
+    );
+    if (status.type !== "pty_status") throw new Error("unreachable");
+    expect(fs.realpathSync(status.cwd!)).toBe(fs.realpathSync(expectedWt));
+    expect(git(expectedWt, ["rev-parse", "HEAD"])).toBe(nextSha);
+  });
+
+  test("reopening a dirty PR worktree leaves it untouched and notes it in context.md", async () => {
+    const stateDir = makeTempDir("clip-pty-pr-dirty-");
+    const root = makeTempDir("clip-pty-pr-dirty-root-");
+    const repo = setupPrRepo(root);
+    writePrConfig(stateDir, repo, "pwd; sleep 10");
+    const manager = makePrManager(stateDir);
+    const taskId = "task-pr-dirty";
+    const url = "https://github.com/acme/demo-repo/pull/42";
+    const expectedWt = prWorktreePath(artifactDirId("gh:acme/demo-repo#42"), stateDir);
+
+    const c1 = new MessageCollector();
+    await manager.attach(c1.sink, { taskId, cols: 80, rows: 24, url, title: "Fix race condition" });
+    await c1.waitFor((m) => m.type === "pty_status" && m.taskId === taskId && m.state === "running");
+    manager.kill(taskId);
+
+    const dirtyContent = "local uncommitted work\n";
+    fs.writeFileSync(path.join(expectedWt, "app.ts"), dirtyContent);
+    advancePr(repo, "export const v = 3;\n");
+
+    const c2 = new MessageCollector();
+    await manager.attach(c2.sink, {
+      taskId,
+      cols: 80,
+      rows: 24,
+      url,
+      title: "Fix race condition",
+      cwd: repo.repoDir,
+    });
+    await c2.waitFor((m) => m.type === "pty_status" && m.taskId === taskId && m.state === "running");
+    expect(git(expectedWt, ["rev-parse", "HEAD"])).toBe(repo.prSha);
+    expect(fs.readFileSync(path.join(expectedWt, "app.ts"), "utf8")).toBe(dirtyContent);
+    const context = fs.readFileSync(contextMarkdownPath(keyToSessionId(taskId), stateDir), "utf8");
+    expect(context).toContain("not at the PR head");
+  });
+
+  test("reopening an ahead PR worktree leaves local commits untouched and notes it in context.md", async () => {
+    const stateDir = makeTempDir("clip-pty-pr-ahead-");
+    const root = makeTempDir("clip-pty-pr-ahead-root-");
+    const repo = setupPrRepo(root);
+    writePrConfig(stateDir, repo, "pwd; sleep 10");
+    const manager = makePrManager(stateDir);
+    const taskId = "task-pr-ahead";
+    const url = "https://github.com/acme/demo-repo/pull/42";
+    const expectedWt = prWorktreePath(artifactDirId("gh:acme/demo-repo#42"), stateDir);
+
+    const c1 = new MessageCollector();
+    await manager.attach(c1.sink, { taskId, cols: 80, rows: 24, url, title: "Fix race condition" });
+    await c1.waitFor((m) => m.type === "pty_status" && m.taskId === taskId && m.state === "running");
+    manager.kill(taskId);
+
+    fs.writeFileSync(path.join(expectedWt, "app.ts"), "local ahead commit\n");
+    git(expectedWt, ["add", "app.ts"]);
+    git(expectedWt, ["commit", "-m", "local work"]);
+    const localSha = git(expectedWt, ["rev-parse", "HEAD"]);
+
+    const c2 = new MessageCollector();
+    await manager.attach(c2.sink, {
+      taskId,
+      cols: 80,
+      rows: 24,
+      url,
+      title: "Fix race condition",
+      cwd: repo.repoDir,
+    });
+    await c2.waitFor((m) => m.type === "pty_status" && m.taskId === taskId && m.state === "running");
+    expect(git(expectedWt, ["rev-parse", "HEAD"])).toBe(localSha);
+    const context = fs.readFileSync(contextMarkdownPath(keyToSessionId(taskId), stateDir), "utf8");
+    expect(context).toContain("not at the PR head");
+  });
+
+  test("reopening a PR worktree reuses it with a stale note when fetch fails", async () => {
+    const stateDir = makeTempDir("clip-pty-pr-stale-");
+    const root = makeTempDir("clip-pty-pr-stale-root-");
+    const repo = setupPrRepo(root);
+    writePrConfig(stateDir, repo, "pwd; sleep 10");
+    const manager = makePrManager(stateDir);
+    const taskId = "task-pr-stale";
+    const url = "https://github.com/acme/demo-repo/pull/42";
+    const expectedWt = prWorktreePath(artifactDirId("gh:acme/demo-repo#42"), stateDir);
+
+    const c1 = new MessageCollector();
+    await manager.attach(c1.sink, { taskId, cols: 80, rows: 24, url, title: "Fix race condition" });
+    await c1.waitFor((m) => m.type === "pty_status" && m.taskId === taskId && m.state === "running");
+    manager.kill(taskId);
+
+    git(repo.repoDir, ["remote", "set-url", "origin", path.join(root, "missing-remote.git")]);
+    const c2 = new MessageCollector();
+    await manager.attach(c2.sink, { taskId, cols: 80, rows: 24, url, title: "Fix race condition" });
+    const status = await c2.waitFor(
+      (m) => m.type === "pty_status" && m.taskId === taskId && m.state === "running",
+    );
+    if (status.type !== "pty_status") throw new Error("unreachable");
+    expect(fs.realpathSync(status.cwd!)).toBe(fs.realpathSync(expectedWt));
+    const context = fs.readFileSync(contextMarkdownPath(keyToSessionId(taskId), stateDir), "utf8");
+    expect(context).toContain("may be stale");
+  });
+
+  test("PR attach fails clearly when the PR head cannot be fetched and no worktree exists", async () => {
+    const stateDir = makeTempDir("clip-pty-pr-fetch-fail-");
+    const root = makeTempDir("clip-pty-pr-fetch-fail-root-");
+    const repo = setupPrRepo(root);
+    writePrConfig(stateDir, repo, "pwd; sleep 10");
+    git(repo.bareRemote, ["update-ref", "-d", "refs/pull/42/head"]);
+    const manager = makePrManager(stateDir);
+    const taskId = "task-pr-fetch-fail";
+    const client = new MessageCollector();
+
+    await expect(
+      manager.attach(client.sink, {
+        taskId,
+        cols: 80,
+        rows: 24,
+        url: "https://github.com/acme/demo-repo/pull/42",
+        title: "Fix race condition",
+        cwd: repo.repoDir,
+      }),
+    ).rejects.toThrow(/Could not fetch PR #42 head/);
+    expect(manager.hasSession(taskId)).toBe(false);
+    expect(client.messages.some((m) => m.type === "pty_status")).toBe(false);
   });
 });
 

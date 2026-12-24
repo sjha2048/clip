@@ -606,7 +606,9 @@ export async function main(args: string[]): Promise<void> {
 
       if (sub === "worktree") {
         const action = args[2] || "status";
-        const worktreeId = readArtifactState(stateDir, cur.sessionId)?.legacyId ?? cur.sessionId;
+        const worktreeId =
+          process.env.CLIP_WORKTREE_ID ||
+          (readArtifactState(stateDir, cur.sessionId)?.legacyId ?? cur.sessionId);
         const wtPath = prWorktreePath(worktreeId, stateDir);
 
         if (action === "status") {
@@ -627,18 +629,7 @@ export async function main(args: string[]): Promise<void> {
             console.error("No local git checkout matched for this PR.");
             process.exit(1);
           }
-          let headRef = process.env.CLIP_PR_BRANCH || getFlag(args, "--branch");
-          if (!headRef) {
-            try {
-              const info = fetchPrThreads(
-                { host: pr.host, owner: pr.owner, repo: pr.repo },
-                pr.number,
-              );
-              headRef = info.pr.headRefName;
-            } catch {
-              // Fall back to pull/<num>/head fetch.
-            }
-          }
+          const headRef = process.env.CLIP_PR_BRANCH || getFlag(args, "--branch");
           const wt = ensurePrWorktree({
             stateDir,
             sessionId: worktreeId,
@@ -647,6 +638,7 @@ export async function main(args: string[]): Promise<void> {
             headRef,
           });
           console.log(`Worktree ready: ${wt.path} (${wt.branch} @ ${wt.headSha})`);
+          if (wt.note) console.log(wt.note);
           return;
         }
 
@@ -755,10 +747,17 @@ export async function main(args: string[]): Promise<void> {
           console.error("Worktree has uncommitted changes. Commit before drafting a push.");
           process.exit(1);
         }
+        const explicitBranch = getFlag(args, "--branch");
         const targetBranch =
-          getFlag(args, "--branch") || process.env.CLIP_PR_BRANCH || st.branch;
+          explicitBranch || process.env.CLIP_PR_BRANCH || st.branch;
         if (!targetBranch || targetBranch === "HEAD") {
           console.error("Could not determine target branch. Pass --branch <name>.");
+          process.exit(2);
+        }
+        if (!explicitBranch && /^clip\/pr-\d+$/.test(targetBranch)) {
+          console.error(
+            `Refusing to push local fallback branch "${targetBranch}": no branch on origin matches the PR head. Pass --branch <name> to choose the remote branch.`,
+          );
           process.exit(2);
         }
         const item = enqueueApproval(stateDir, {
