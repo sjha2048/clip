@@ -430,6 +430,16 @@ describe("runs", () => {
     expect((await finished((await submit(task, "Carry on")).runId)).status).toBe("completed");
   });
 
+  test("shutting down before the harness acknowledges leaves a terminal run", async () => {
+    const { task } = await open(prA);
+    const run = await submit(task, "HOLD");
+    expect(run.acknowledged).toBe(false);
+    await runtime.shutdown();
+    runtime = openRuntime();
+    const stored = runtime.store.getRun(run.runId)!;
+    expect(["completed", "failed", "cancelled", "unknown"]).toContain(stored.status);
+  });
+
   test("failures are visible, keep the prompt, and can be retried", async () => {
     const { task } = await open(prA);
     const rejected = await finished((await submit(task, "REJECT", { submissionId: "retry" })).runId);
