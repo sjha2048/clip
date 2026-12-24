@@ -1,0 +1,16 @@
+packages/macos/Sources/ClipApp/PanelController.swift
+  h_5a0a1d6be5b4d2 124,307-310,1176-1180,1194-1195
+packages/macos/Sources/ClipApp/PanelViews.swift
+  h_5a0a1d6be5b4d2 64-69
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "0948be693979f39d9862e6d82281f4657904dbdd",
+  "prompts": {},
+  "humans": {
+    "h_5a0a1d6be5b4d2": {
+      "author": "sjha2048 <sjha200000@gmail.com>"
+    }
+  }
+}
