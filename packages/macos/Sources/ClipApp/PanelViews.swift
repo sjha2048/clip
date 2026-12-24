@@ -61,6 +61,12 @@ final class ClipPanel: NSPanel {
             case "\\":
                 onToggleRail()
                 return true
+            case "d":
+                onToggleDetails()
+                return true
+            case "e":
+                onToggleWorkspace()
+                return true
             case "c" where passEscapeToContent:
                 if onCopy?() == true { return true }
             case "v" where passEscapeToContent:
@@ -81,12 +87,6 @@ final class ClipPanel: NSPanel {
             case "a": return responder.tryToPerform(#selector(NSText.selectAll(_:)), with: nil)
             case "z":
                 responder.undoManager?.undo()
-                return true
-            case "d":
-                onToggleDetails()
-                return true
-            case "e":
-                onToggleWorkspace()
                 return true
             default: return false
             }
