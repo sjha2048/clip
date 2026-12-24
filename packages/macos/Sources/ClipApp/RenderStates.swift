@@ -50,18 +50,37 @@ struct RenderStates {
 
     private static let pageTitle = "PAY-214 Retry failed card payments"
 
+    private static let providerModelNames: [String: [String]] = [
+        "github-copilot": [
+            "gpt-6.1-sol", "gpt-6.1", "gpt-5.4-mini", "claude-fable-5.1",
+            "claude-opus-4.9", "claude-sonnet-5.5", "gemini-3.5-pro",
+        ],
+        "oceans-llm-claude": [
+            "claude-fable-5.1", "claude-opus-4.9", "claude-sonnet-5.5",
+            "claude-haiku-4.5", "claude-opus-4.5",
+        ],
+        "oceans-llm-grok": ["grok-5", "grok-5-mini", "grok-4.2", "grok-4.2-fast"],
+        "oceans": ["sonar-pro", "sonar-reasoning", "sonar"],
+    ]
+
+    private static func providerModels(_ ids: [String]) -> [ProviderModelsInfo] {
+        ids.map { ProviderModelsInfo(provider: $0, models: providerModelNames[$0] ?? [], error: nil) }
+    }
+
     private static func modelStateFixture() -> ModelStateInfo {
-        ModelStateInfo(
+        let opencode = providerModels(["github-copilot", "oceans-llm-claude", "oceans-llm-grok", "oceans"])
+        let omp = providerModels(["github-copilot", "oceans-llm-claude"])
+        let pi = providerModels(["github-copilot", "oceans"])
+        return ModelStateInfo(
             approvedProviders: [
                 ApprovedProviderInfo(id: "github-copilot", hosts: ["api.githubcopilot.com"], defaultModel: "claude-sonnet-5.5"),
-                ApprovedProviderInfo(id: "approved-gateway", hosts: ["gateway.example.test"], defaultModel: "gateway-model"),
+                ApprovedProviderInfo(id: "oceans-llm-claude", hosts: ["api.oceans.example.test"], defaultModel: "claude-opus-4.9"),
+                ApprovedProviderInfo(id: "oceans-llm-grok", hosts: ["api.oceans.example.test"], defaultModel: "grok-5"),
+                ApprovedProviderInfo(id: "oceans", hosts: ["api.oceans.example.test"], defaultModel: "sonar-pro"),
             ],
             harnesses: [HarnessOption(id: "opencode", label: "OpenCode"), HarnessOption(id: "omp", label: "OMP"), HarnessOption(id: "pi", label: "Pi")],
-            models: [
-                ProviderModelsInfo(provider: "github-copilot", models: ["claude-sonnet-5.5", "claude-haiku-4.5"], error: nil),
-                ProviderModelsInfo(provider: "approved-gateway", models: ["gateway-model"], error: nil),
-            ],
-            modelsByHarness: nil,
+            models: omp,
+            modelsByHarness: ["opencode": opencode, "omp": omp, "pi": pi],
             saved: SavedChoiceInfo(harness: "omp", model: "github-copilot/claude-sonnet-5.5"),
             effective: EffectiveChoiceInfo(
                 harness: "omp", provider: "github-copilot", model: "claude-sonnet-5.5",
@@ -162,6 +181,34 @@ struct RenderStates {
             let settings = SettingsController(hotKey: hotKey)
             settings.updateModelState(Self.modelStateFixture())
             write(settings.snapshotView(), background: .windowBackgroundColor, margin: 0, "05-settings-\(appearance.0)")
+            renderPickerScenes(appearance: appearance.0)
+        }
+    }
+
+    private func renderPickerScenes(appearance: String) {
+        let state = Self.modelStateFixture()
+        let width = ModelPickerView.preferredWidth
+        let configs: [(name: String, query: String, footer: [String], reason: String?)] = [
+            (
+                "07-model-picker", "",
+                ["Applies to new sessions.", "This session keeps Pi · gateway-model."],
+                "Saved model \"github-copilot/claude-sonnet-5.5\" is not available; using an approved backup."
+            ),
+            ("08-model-picker-filtered", "OCEANS claude", ["Applies to new sessions."], nil),
+        ]
+        for config in configs {
+            let picker = ModelPickerView(frame: NSRect(x: 0, y: 0, width: width, height: 400))
+            picker.update(
+                state: state, selectedHarness: "opencode",
+                selectedSelector: "oceans-llm-claude/claude-opus-4.9",
+                footerLines: config.footer, reason: config.reason)
+            picker.query = config.query
+            let height = picker.contentHeight(forWidth: width)
+            picker.frame = NSRect(x: 0, y: 0, width: width, height: height)
+            picker.layoutSubtreeIfNeeded()
+            picker.moveHighlight(0)
+            picker.layoutSubtreeIfNeeded()
+            write(picker, background: .windowBackgroundColor, margin: 16, "\(config.name)-\(appearance)")
         }
     }
 
