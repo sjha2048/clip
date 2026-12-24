@@ -1,8 +1,10 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
 import path from "node:path";
 import { HARNESS_PRESETS, keyToSessionId } from "@clip/shared";
 import { loadHarnessCatalog, readUserConfig } from "../config.ts";
-import { binDir } from "../paths.ts";
+import { binDir, socketPath } from "../paths.ts";
+import { ensureHarnessPlugins } from "./plugins.ts";
 
 export interface ResolvePtyHarnessOptions {
   harnessId?: string;
@@ -16,6 +18,10 @@ export interface ResolvePtyHarnessOptions {
   contextFile?: string;
   initialPrompt?: string;
   resume?: boolean;
+  /** Test or pre-resolved capability override for the OpenCode --standalone flag. */
+  opencodeStandalone?: boolean;
+  /** Per-spawn nonce passed to harness plugins so stale processes are ignored. */
+  eventNonce?: string;
 }
 
 export interface ResolvedPtyHarnessCommand {
@@ -76,12 +82,33 @@ function substituteArgs(
   );
 }
 
-export function resolvePtyHarnessCommand(
-  opts: ResolvePtyHarnessOptions,
-): ResolvedPtyHarnessCommand {
+interface HarnessTarget {
+  harnessId: string;
+  preset: (typeof HARNESS_PRESETS)[number] | undefined;
+  bin: string;
+  configuredArgs: string[];
+  sessionId: string;
+  sessionUuid: string;
+  initialPrompt: string | undefined;
+  opencodePrompt: string | undefined;
+  promptFile: string | undefined;
+  hasCustomArgs: boolean;
+}
+
+function resolveHarnessId(opts: {
+  harnessId?: string;
+  stateDir: string;
+  shellEnv: Record<string, string>;
+}): string {
   const catalog = loadHarnessCatalog(opts.stateDir, opts.shellEnv);
   const userConfig = readUserConfig(opts.stateDir);
-  const harnessId = opts.harnessId?.trim() || catalog.defaultHarness || userConfig.harness || "omp";
+  return opts.harnessId?.trim() || catalog.defaultHarness || userConfig.harness || "omp";
+}
+
+function resolveHarnessTarget(opts: ResolvePtyHarnessOptions): HarnessTarget {
+  const catalog = loadHarnessCatalog(opts.stateDir, opts.shellEnv);
+  const userConfig = readUserConfig(opts.stateDir);
+  const harnessId = resolveHarnessId(opts);
 
   const catalogEntry = catalog.harnesses.find((h) => h.id === harnessId);
   const preset = HARNESS_PRESETS.find((p) => p.id === harnessId);
@@ -121,6 +148,55 @@ export function resolvePtyHarnessCommand(
     !argsMatchPreset(configuredArgs, preset.args) ||
     (userConfig.harnessArgs !== undefined && harnessId === userConfig.harness);
 
+  return {
+    harnessId,
+    preset,
+    bin,
+    configuredArgs,
+    sessionId,
+    sessionUuid,
+    initialPrompt,
+    opencodePrompt,
+    promptFile,
+    hasCustomArgs,
+  };
+}
+
+function hasStandaloneOrServerArg(args: readonly string[]): boolean {
+  return args.some(
+    (arg) =>
+      arg === "--standalone" ||
+      arg === "--server" ||
+      arg.startsWith("--standalone=") ||
+      arg.startsWith("--server="),
+  );
+}
+
+function buildResolved(
+  opts: ResolvePtyHarnessOptions,
+  target: HarnessTarget,
+  opencodeStandalone: boolean | undefined,
+): ResolvedPtyHarnessCommand {
+  const {
+    harnessId,
+    bin,
+    configuredArgs,
+    sessionId,
+    sessionUuid,
+    initialPrompt,
+    opencodePrompt,
+    promptFile,
+    hasCustomArgs,
+  } = target;
+
+  const opencodeV2 = harnessId === "opencode" && opencodeStandalone === true;
+  const wantsPlugins = harnessId === "omp" || harnessId === "pi" || opencodeV2;
+  const pluginPaths = wantsPlugins ? ensureHarnessPlugins(opts.stateDir) : undefined;
+  const userOpenCodeConfig =
+    typeof opts.shellEnv.OPENCODE_CONFIG === "string" && opts.shellEnv.OPENCODE_CONFIG.trim().length > 0;
+  const addOpencodeStandalone =
+    opencodeV2 && !hasStandaloneOrServerArg(configuredArgs);
+
   let command: string[];
   if (hasCustomArgs) {
     const substituted = substituteArgs(configuredArgs, {
@@ -141,13 +217,30 @@ export function resolvePtyHarnessCommand(
             ? ["--", initialPrompt]
             : [initialPrompt]
           : [];
-    command = [bin, ...substituted, ...promptArgs];
+    if (harnessId === "omp" || harnessId === "pi") {
+      const extensionPath =
+        harnessId === "omp" ? pluginPaths!.ompExtensionPath : pluginPaths!.piExtensionPath;
+      // Keep -e after configured args so wrappers such as `npx -y pkg` and `mise exec -- omp`
+      // forward it to the harness, and before the `-- <prompt>` separator.
+      command = [bin, ...substituted, "-e", extensionPath, ...promptArgs];
+    } else if (harnessId === "opencode") {
+      command = [
+        bin,
+        ...(addOpencodeStandalone ? ["--standalone"] : []),
+        ...substituted,
+        ...promptArgs,
+      ];
+    } else {
+      command = [bin, ...substituted, ...promptArgs];
+    }
   } else if (harnessId === "omp") {
     command = [
       bin,
       "--session-id",
       sessionUuid,
       ...(promptFile ? ["--append-system-prompt", promptFile] : []),
+      "-e",
+      pluginPaths!.ompExtensionPath,
       ...(initialPrompt ? ["--", initialPrompt] : []),
     ];
   } else if (harnessId === "pi") {
@@ -156,11 +249,14 @@ export function resolvePtyHarnessCommand(
       "--session-id",
       sessionId,
       ...(promptFile ? ["--append-system-prompt", promptFile] : []),
+      "-e",
+      pluginPaths!.piExtensionPath,
       ...(initialPrompt ? ["--", initialPrompt] : []),
     ];
   } else if (harnessId === "opencode") {
     command = [
       bin,
+      ...(addOpencodeStandalone ? ["--standalone"] : []),
       "--session",
       sessionId,
       ...(opencodePrompt ? ["--prompt", opencodePrompt] : []),
@@ -191,9 +287,93 @@ export function resolvePtyHarnessCommand(
     COLORTERM: "truecolor",
     CLIP_STATE_DIR: opts.stateDir,
     CLIP_TASK_ID: opts.taskId,
+    CLIP_SOCKET_PATH: socketPath(opts.stateDir),
   };
+  if (opts.eventNonce) env.CLIP_SPAWN_NONCE = opts.eventNonce;
   if (opts.contextFile) env.CLIP_CONTEXT_FILE = opts.contextFile;
   if (promptFile) env.CLIP_PROMPT_FILE = promptFile;
+  if (opencodeV2 && pluginPaths && !userOpenCodeConfig) {
+    env.OPENCODE_CONFIG = pluginPaths.opencodeConfigPath;
+  }
 
   return { harnessId, command, env };
+}
+
+const OPENCODE_PROBE_TIMEOUT_MS = 2000;
+const opencodeCapabilityCache = new Map<string, boolean>();
+
+/** Test helper: forget cached OpenCode capability probes. */
+export function resetOpenCodeCapabilityCache(): void {
+  opencodeCapabilityCache.clear();
+}
+
+function resolveExecutable(bin: string, shellEnv: Record<string, string>): string | null {
+  if (bin.includes("/")) return path.isAbsolute(bin) ? bin : path.resolve(bin);
+  const pathEnv = shellEnv.PATH ?? process.env.PATH ?? "/usr/bin:/bin";
+  return Bun.which(bin, { PATH: pathEnv });
+}
+
+function probeOpenCodeStandalone(
+  executable: string,
+  shellEnv: Record<string, string>,
+): boolean {
+  let cacheKey: string;
+  try {
+    const realPath = fs.realpathSync(executable);
+    const stat = fs.statSync(realPath);
+    cacheKey = `${realPath}\0${stat.mtimeMs}\0${stat.size}`;
+  } catch {
+    return false;
+  }
+  const cached = opencodeCapabilityCache.get(cacheKey);
+  if (cached !== undefined) return cached;
+
+  const proc = (() => {
+    try {
+      return Bun.spawnSync([executable, "--help"], {
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+        timeout: OPENCODE_PROBE_TIMEOUT_MS,
+        env: { ...process.env, ...shellEnv, CLIP_SKIP_SHELL_ENV: "1" },
+      });
+    } catch {
+      return null;
+    }
+  })();
+  if (!proc) return false;
+
+  const stdout = new TextDecoder().decode(proc.stdout);
+  const stderr = new TextDecoder().decode(proc.stderr);
+  const supported = `${stdout}\n${stderr}`.includes("--standalone");
+  // Only cache a completed probe. Timeouts and spawn failures must be retried.
+  if (proc.exitCode !== null && !proc.signalCode) {
+    opencodeCapabilityCache.set(cacheKey, supported);
+  }
+  return supported;
+}
+
+/**
+ * Probe whether an OpenCode binary accepts `--standalone` (OpenCode 2.x). Runs synchronously with
+ * a 2s timeout so every harness spawns in the same turn as its attach, and caches by the binary's
+ * real path, mtime, and size so replacement triggers a fresh probe.
+ */
+export function opencodeSupportsStandalone(
+  bin: string,
+  shellEnv: Record<string, string>,
+): boolean {
+  const executable = resolveExecutable(bin, shellEnv);
+  if (!executable) return false;
+  return probeOpenCodeStandalone(executable, shellEnv);
+}
+
+export function resolvePtyHarnessCommand(
+  opts: ResolvePtyHarnessOptions,
+): ResolvedPtyHarnessCommand {
+  const target = resolveHarnessTarget(opts);
+  let capability = opts.opencodeStandalone;
+  if (target.harnessId === "opencode" && capability === undefined) {
+    capability = opencodeSupportsStandalone(target.bin, opts.shellEnv);
+  }
+  return buildResolved(opts, target, capability);
 }

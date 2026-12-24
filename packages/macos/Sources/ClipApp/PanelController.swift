@@ -764,7 +764,7 @@ final class PanelController: NSObject, NSTextViewDelegate, NSWindowDelegate {
                 terminalView.write(data)
             }
 
-        case let .ptyStatus(taskId, state, exitCode, harness, cwd, repoRoot, title, url, lastActivityAt):
+        case let .ptyStatus(taskId, state, activity, exitCode, harness, cwd, repoRoot, title, url, lastActivityAt):
             let now = lastActivityAt ?? (Date().timeIntervalSince1970 * 1000)
             if let idx = ptySessions.firstIndex(where: { $0.taskId == taskId }) {
                 let prev = ptySessions[idx]
@@ -776,6 +776,7 @@ final class PanelController: NSObject, NSTextViewDelegate, NSWindowDelegate {
                     cwd: cwd ?? prev.cwd,
                     repoRoot: repoRoot ?? prev.repoRoot,
                     state: state,
+                    activity: activity,
                     exitCode: exitCode,
                     createdAt: prev.createdAt,
                     lastActivityAt: now
@@ -789,6 +790,7 @@ final class PanelController: NSObject, NSTextViewDelegate, NSWindowDelegate {
                     cwd: cwd ?? "",
                     repoRoot: repoRoot,
                     state: state,
+                    activity: activity,
                     exitCode: exitCode,
                     createdAt: now,
                     lastActivityAt: now

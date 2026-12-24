@@ -428,10 +428,29 @@ export type ClientMessage =
       type: "pty_list";
     }
   | {
+      type: "pty_event";
+      taskId: string;
+      nonce: string;
+      event: PtyEventName;
+      requestId?: string;
+      sessionId?: string;
+      parentId?: string;
+    }
+  | {
       type: "ping";
     };
 
 export type PtySessionState = "running" | "idle" | "exited";
+
+export type PtyActivity =
+  | "working"
+  | "permission"
+  | "question"
+  | "finished"
+  | "failed"
+  | "interrupted";
+
+export type PtyEventName = PtyActivity | "resolved" | "session_created";
 
 export interface PtySessionInfo {
   taskId: string;
@@ -441,6 +460,7 @@ export interface PtySessionInfo {
   cwd: string;
   repoRoot?: string;
   state: PtySessionState;
+  activity?: PtyActivity;
   exitCode: number | null;
   createdAt: number;
   lastActivityAt: number;
@@ -556,6 +576,7 @@ export type ServerMessage =
       type: "pty_status";
       taskId: string;
       state: PtySessionState;
+      activity?: PtyActivity;
       exitCode?: number | null;
       harness?: string;
       cwd?: string;
@@ -771,6 +792,37 @@ export function isClientMessage(value: unknown): value is ClientMessage {
         typeof v.cols === "number" &&
         typeof v.rows === "number"
       );
+    case "pty_event": {
+      if (
+        typeof v.taskId !== "string" ||
+        v.taskId.length === 0 ||
+        typeof v.nonce !== "string" ||
+        v.nonce.length === 0 ||
+        typeof v.event !== "string" ||
+        (v.requestId !== undefined &&
+          (typeof v.requestId !== "string" || v.requestId.length === 0)) ||
+        (v.sessionId !== undefined &&
+          (typeof v.sessionId !== "string" || v.sessionId.length === 0)) ||
+        (v.parentId !== undefined && (typeof v.parentId !== "string" || v.parentId.length === 0))
+      ) {
+        return false;
+      }
+      switch (v.event) {
+        case "session_created":
+          return typeof v.sessionId === "string" && v.sessionId.length > 0;
+        case "permission":
+        case "question":
+        case "resolved":
+          return typeof v.requestId === "string" && v.requestId.length > 0;
+        case "working":
+        case "finished":
+        case "failed":
+        case "interrupted":
+          return true;
+        default:
+          return false;
+      }
+    }
     case "menu_status":
     case "pty_list":
     case "list":
@@ -829,7 +881,14 @@ export function isServerMessage(value: unknown): value is ServerMessage {
     case "pty_status":
       return (
         typeof v.taskId === "string" &&
-        (v.state === "running" || v.state === "idle" || v.state === "exited")
+        (v.state === "running" || v.state === "idle" || v.state === "exited") &&
+        (v.activity === undefined ||
+          v.activity === "working" ||
+          v.activity === "permission" ||
+          v.activity === "question" ||
+          v.activity === "finished" ||
+          v.activity === "failed" ||
+          v.activity === "interrupted")
       );
     case "pty_sessions":
       return Array.isArray(v.sessions);
