@@ -37,7 +37,12 @@ import {
   linkArtifactToWorkstream,
   listWorkstreams,
 } from "./workstreams.ts";
-import { ensurePrWorktree, getWorktreeStatus, removePrWorktree } from "./worktrees.ts";
+import {
+  ensurePrWorktree,
+  getWorktreeStatus,
+  isFallbackPrBranch,
+  removePrWorktree,
+} from "./worktrees.ts";
 
 const VALID_SECTIONS: Record<string, MemorySection> = {
   decisions: "decisions",
@@ -392,13 +397,12 @@ export async function main(args: string[]): Promise<void> {
           process.exit(2);
         }
         denyRevoked();
-        const text =
-          taskId && runId ? leadingText(args.slice(3)) : args.slice(3).join(" ").trim();
+        const text = taskId ? leadingText(args.slice(3)) : args.slice(3).join(" ").trim();
         if (!text) {
           console.error("Usage: clip memory add <section> <text>");
           process.exit(2);
         }
-        if (taskId && runId) {
+        if (taskId) {
           let entry: MemoryEntryInput;
           if (section === "questions") entry = { kind: "question", text };
           else if (section !== "decisions") entry = { kind: "note", section, text };
@@ -457,7 +461,7 @@ export async function main(args: string[]): Promise<void> {
         }
         const entry = reason ? `${finding} (reason: ${reason})` : finding;
         denyRevoked();
-        if (taskId && runId) {
+        if (taskId) {
           const note: MemoryEntryInput = { kind: "note", section: "dismissed", text: entry };
           await askDaemon(stateDir, { type: "record_memory", taskId, runId, entry: note });
           console.log("Dismissed finding saved.");
@@ -612,7 +616,7 @@ export async function main(args: string[]): Promise<void> {
         const wtPath = prWorktreePath(worktreeId, stateDir);
 
         if (action === "status") {
-          const st = getWorktreeStatus(wtPath);
+          const st = await getWorktreeStatus(wtPath);
           if (!st) {
             console.log("No throwaway worktree active for this PR.");
             return;
@@ -630,14 +634,19 @@ export async function main(args: string[]): Promise<void> {
             process.exit(1);
           }
           const headRef = process.env.CLIP_PR_BRANCH || getFlag(args, "--branch");
-          const wt = ensurePrWorktree({
+          const wt = await ensurePrWorktree({
             stateDir,
             sessionId: worktreeId,
             repoRoot: cur.repoRoot,
             prNumber: pr.number,
             headRef,
+            repo: { host: pr.host, owner: pr.owner, repo: pr.repo },
           });
-          console.log(`Worktree ready: ${wt.path} (${wt.branch} @ ${wt.headSha})`);
+          if (wt.fallback) {
+            console.log(`Primary checkout: ${wt.path} (${wt.branch} @ ${wt.headSha})`);
+          } else {
+            console.log(`Worktree ready: ${wt.path} (${wt.branch} @ ${wt.headSha})`);
+          }
           if (wt.note) console.log(wt.note);
           return;
         }
@@ -647,7 +656,7 @@ export async function main(args: string[]): Promise<void> {
             console.error("No local git checkout matched for this PR.");
             process.exit(1);
           }
-          removePrWorktree(cur.repoRoot, wtPath, { force: args.includes("--force") });
+          await removePrWorktree(cur.repoRoot, wtPath, { force: args.includes("--force") });
           console.log(`Removed worktree: ${wtPath}`);
           return;
         }
@@ -738,7 +747,7 @@ export async function main(args: string[]): Promise<void> {
       if (sub === "push") {
         const wtPath =
           getFlag(args, "--worktree") || process.env.CLIP_WORKTREE_PATH || process.cwd();
-        const st = getWorktreeStatus(wtPath);
+        const st = await getWorktreeStatus(wtPath);
         if (!st) {
           console.error(`Not a valid git worktree: ${wtPath}`);
           process.exit(1);
@@ -754,12 +763,14 @@ export async function main(args: string[]): Promise<void> {
           console.error("Could not determine target branch. Pass --branch <name>.");
           process.exit(2);
         }
-        if (!explicitBranch && /^clip\/pr-\d+$/.test(targetBranch)) {
+        if (!explicitBranch && isFallbackPrBranch(targetBranch)) {
           console.error(
             `Refusing to push local fallback branch "${targetBranch}": no branch on origin matches the PR head. Pass --branch <name> to choose the remote branch.`,
           );
           process.exit(2);
         }
+        const prOwner = process.env.CLIP_PR_OWNER;
+        const prRepo = process.env.CLIP_PR_REPO;
         const item = enqueueApproval(stateDir, {
           key: approvalKey,
           taskId,
@@ -767,6 +778,9 @@ export async function main(args: string[]): Promise<void> {
           kind: "git-push",
           summary: `Push ${st.headSha} to origin/${targetBranch}`,
           payload: {
+            ...(prOwner && prRepo
+              ? { host: process.env.CLIP_PR_HOST || "github.com", owner: prOwner, repo: prRepo }
+              : {}),
             worktreePath: st.path,
             branch: targetBranch,
             commitSha: st.headSha,

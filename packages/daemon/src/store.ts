@@ -1,12 +1,14 @@
 import { Database } from "bun:sqlite";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import type {
-  ClipNotification,
-  DecisionRecord,
-  DurableTask,
-  RecallResultItem,
-  TaskRun,
+import {
+  keyToSessionId,
+  type ClipNotification,
+  type DecisionRecord,
+  type DurableTask,
+  type RecallResultItem,
+  type TaskRun,
 } from "@clip/shared";
 import { bareKey, withoutProfile } from "./identity.ts";
 import { ensureDir } from "./paths.ts";
@@ -399,6 +401,7 @@ export class ClipStore {
       const touched = this.tasksTouching(key);
       for (const task of touched) {
         task.sessionTainted = true;
+        task.ptySessionKey = keyToSessionId(`${task.taskId}-${crypto.randomBytes(3).toString("hex")}`);
         // Also rebuilds this task's search rows without the revoked content.
         this.upsertTask(task);
       }

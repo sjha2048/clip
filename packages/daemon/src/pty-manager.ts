@@ -6,13 +6,16 @@ import {
   MAX_OUT_CHUNK_BYTES,
   keyToSessionId,
   parseArtifact,
+  type Artifact,
   type PtySessionInfo,
   type PtySessionState,
+  type RepoRef,
   type ServerMessage,
+  type SourceSnapshot,
 } from "@clip/shared";
 import { resolveShellEnv } from "./config.ts";
 import { resolvePtyHarnessCommand } from "./harness/pty-adapters.ts";
-import { artifactDirId, bareKey, linkedKey, withoutProfile } from "./identity.ts";
+import { artifactDirId, bareKey, linkedKey, privateDirId, withoutProfile } from "./identity.ts";
 import { terminalId } from "./memory.ts";
 import {
   artifactDir,
@@ -23,9 +26,13 @@ import {
 } from "./paths.ts";
 import { getPinnedRepo } from "./pins.ts";
 import { matchLocalRepo } from "./repo-match.ts";
-import type { TaskRuntime } from "./runtime.ts";
+import type { PtyBinding, TaskRuntime } from "./runtime.ts";
 import { chunkUtf8, type ClientSink } from "./sessions.ts";
-import { ensurePrWorktree, type EnsurePrWorktreeResult } from "./worktrees.ts";
+import {
+  ensurePrWorktree,
+  resolveWorktreeSessionId,
+  type EnsurePrWorktreeResult,
+} from "./worktrees.ts";
 
 export interface PtyAttachRequest {
   taskId: string;
@@ -44,6 +51,45 @@ export interface PtyManagerOptions {
   runtime?: TaskRuntime;
   idleTimeoutMs?: number;
   shellEnv?: Record<string, string>;
+}
+
+interface PendingAttachInput {
+  data: string;
+  encoding: "utf8" | "base64";
+}
+
+interface PendingPtyAttach {
+  taskId: string;
+  cols: number;
+  rows: number;
+  url?: string;
+  title: string;
+  inputs: PendingAttachInput[];
+  controller: AbortController;
+  done: Promise<void>;
+  resolveDone: () => void;
+  cancelled: boolean;
+}
+
+interface PtyAttachScope {
+  taskId: string;
+  safeId: string;
+  snapshot: SourceSnapshot | undefined;
+  binding: PtyBinding | undefined;
+  url: string | undefined;
+  title: string;
+  artifact: Artifact | undefined;
+  scopedKey: string | undefined;
+  isGithubPr: boolean;
+  prRepo: RepoRef | undefined;
+  prNumber: number | undefined;
+  repoRoot: string | undefined;
+  shellEnv: Record<string, string>;
+}
+
+interface WorktreePreparation {
+  worktree?: EnsurePrWorktreeResult;
+  worktreeId?: string;
 }
 
 interface ManagedPtySession {
@@ -167,6 +213,7 @@ export class PtyManager {
   private readonly idleTimeoutMs: number;
   private readonly shellEnvOverride?: Record<string, string>;
   private readonly sessions = new Map<string, ManagedPtySession>();
+  private readonly pendingAttaches = new Map<string, PendingPtyAttach>();
   private readonly subscribers = new Set<ClientSink>();
   private readonly sinkEpochs = new WeakMap<ClientSink, number>();
   private readonly sinkTaskEpochs = new WeakMap<ClientSink, Map<string, number>>();
@@ -209,73 +256,127 @@ export class PtyManager {
     const rows = clampRows(msg.rows);
     const startSinkEpoch = this.getSinkEpoch(sink, taskId);
 
-    const existing = this.sessions.get(taskId);
-    if (existing && existing.state !== "exited" && !existing.disposed) {
-      const startSessionEpoch = existing.epoch;
-      if (existing.cols !== cols || existing.rows !== rows) {
-        existing.cols = cols;
-        existing.rows = rows;
-        try {
-          existing.proc.terminal?.resize(cols, rows);
-        } catch {
-          // PTY may have closed concurrently.
-        }
-        existing.headless.resize(cols, rows);
-      }
-
-      const drain = Promise.withResolvers<void>();
-      existing.headless.write("", drain.resolve);
-      await drain.promise;
-
-      const currentSinkEpoch = this.getSinkEpoch(sink, taskId);
-      if (
-        currentSinkEpoch.global !== startSinkEpoch.global ||
-        currentSinkEpoch.task !== startSinkEpoch.task
-      ) {
-        return;
-      }
-      if (
-        existing.epoch !== startSessionEpoch ||
-        existing.disposed ||
-        this.sessions.get(taskId) !== existing
-      ) {
-        return;
-      }
-
-      if (this.isAlive(existing)) {
-        let replay =
-          existing.serializeAddon.serialize({ scrollback: 5000 }) +
-          buildModeRestoreSequence(existing.decPrivateModes);
-        if (replay.length === 0 && existing.rawChunks.length > 0) {
-          replay = existing.rawChunks.join("");
-        }
-
-        existing.sinks.add(sink);
-        for (const chunk of chunkUtf8(replay, MAX_OUT_CHUNK_BYTES)) {
-          safeSend(sink, {
-            type: "pty_output",
-            taskId,
-            data: chunk,
-            replay: true,
-          });
-        }
-        safeSend(sink, this.toStatusMessage(existing));
-        if (msg.prompt?.trim()) {
+    for (;;) {
+      const existing = this.sessions.get(taskId);
+      if (existing && existing.state !== "exited" && !existing.disposed) {
+        const startSessionEpoch = existing.epoch;
+        if (existing.cols !== cols || existing.rows !== rows) {
+          existing.cols = cols;
+          existing.rows = rows;
           try {
-            existing.proc.terminal?.write(`${msg.prompt}\r`);
+            existing.proc.terminal?.resize(cols, rows);
           } catch {
             // PTY may have closed concurrently.
           }
+          existing.headless.resize(cols, rows);
         }
-        return;
+
+        const drain = Promise.withResolvers<void>();
+        existing.headless.write("", drain.resolve);
+        await drain.promise;
+
+        const currentSinkEpoch = this.getSinkEpoch(sink, taskId);
+        if (
+          currentSinkEpoch.global !== startSinkEpoch.global ||
+          currentSinkEpoch.task !== startSinkEpoch.task
+        ) {
+          return;
+        }
+        if (
+          existing.epoch !== startSessionEpoch ||
+          existing.disposed ||
+          this.sessions.get(taskId) !== existing
+        ) {
+          return;
+        }
+
+        if (this.isAlive(existing)) {
+          let replay =
+            existing.serializeAddon.serialize({ scrollback: 5000 }) +
+            buildModeRestoreSequence(existing.decPrivateModes);
+          if (replay.length === 0 && existing.rawChunks.length > 0) {
+            replay = existing.rawChunks.join("");
+          }
+
+          existing.sinks.add(sink);
+          for (const chunk of chunkUtf8(replay, MAX_OUT_CHUNK_BYTES)) {
+            safeSend(sink, {
+              type: "pty_output",
+              taskId,
+              data: chunk,
+              replay: true,
+            });
+          }
+          safeSend(sink, this.toStatusMessage(existing));
+          if (msg.prompt?.trim()) {
+            try {
+              existing.proc.terminal?.write(`${msg.prompt}\r`);
+            } catch {
+              // PTY may have closed concurrently.
+            }
+          }
+          return;
+        }
       }
-    }
 
-    if (existing) {
-      this.disposeSessionResources(existing);
-    }
+      if (existing) {
+        this.disposeSessionResources(existing);
+      }
 
-    this.spawnSession(sink, { ...msg, cols, rows });
+      const pending = this.pendingAttaches.get(taskId);
+      if (pending) {
+        await pending.done;
+        if (pending.cancelled) return;
+        continue;
+      }
+
+      const scope = this.resolveAttachScope(msg);
+      const deferred = Promise.withResolvers<void>();
+      const controller = new AbortController();
+      const next: PendingPtyAttach = {
+        taskId,
+        cols,
+        rows,
+        ...(scope.url ? { url: scope.url } : {}),
+        title: scope.title,
+        inputs: [],
+        controller,
+        done: deferred.promise,
+        resolveDone: deferred.resolve,
+        cancelled: false,
+      };
+      this.pendingAttaches.set(taskId, next);
+      try {
+        const prepared = await this.preparePrWorktree(scope, controller.signal);
+        if (controller.signal.aborted || next.cancelled) return;
+        const currentSinkEpoch = this.getSinkEpoch(sink, taskId);
+        const sinkStillAttached =
+          currentSinkEpoch.global === startSinkEpoch.global &&
+          currentSinkEpoch.task === startSinkEpoch.task;
+        this.spawnSession(
+          sinkStillAttached ? sink : undefined,
+          { ...msg, cols: next.cols, rows: next.rows },
+          scope,
+          prepared,
+          next.inputs,
+        );
+      } catch (err) {
+        if (
+          controller.signal.aborted ||
+          next.cancelled ||
+          (err instanceof Error && err.name === "AbortError")
+        ) {
+          return;
+        }
+        throw err;
+      } finally {
+        if (this.pendingAttaches.get(taskId) === next) {
+          this.pendingAttaches.delete(taskId);
+        }
+        deferred.resolve();
+      }
+      return;
+    }
   }
 
   detach(sink: ClientSink, taskId: string): void {
@@ -300,8 +401,21 @@ export class PtyManager {
   ): { ok: true } | { ok: false; error: string } {
     const session = this.sessions.get(taskId);
     if (!session || session.state === "exited" || session.disposed) {
+      const pending = this.pendingAttaches.get(taskId);
+      if (pending && !pending.cancelled) {
+        pending.inputs.push({ data, encoding });
+        return { ok: true };
+      }
       return { ok: false, error: `No active PTY session for task "${taskId}"` };
     }
+    return this.writeSessionInput(session, data, encoding);
+  }
+
+  private writeSessionInput(
+    session: ManagedPtySession,
+    data: string,
+    encoding: "utf8" | "base64",
+  ): { ok: true } | { ok: false; error: string } {
     try {
       if (encoding === "base64") {
         const bytes = Buffer.from(data, "base64");
@@ -319,22 +433,40 @@ export class PtyManager {
   }
 
   resize(taskId: string, cols: number, rows: number): void {
-    const session = this.sessions.get(taskId);
-    if (!session || session.state === "exited" || session.disposed) return;
     const nextCols = clampCols(cols);
     const nextRows = clampRows(rows);
-    if (session.cols === nextCols && session.rows === nextRows) return;
-    session.cols = nextCols;
-    session.rows = nextRows;
-    try {
-      session.proc.terminal?.resize(nextCols, nextRows);
-    } catch {
-      // Ignore resize errors if PTY is closing.
+    const session = this.sessions.get(taskId);
+    if (session && session.state !== "exited" && !session.disposed) {
+      if (session.cols === nextCols && session.rows === nextRows) return;
+      session.cols = nextCols;
+      session.rows = nextRows;
+      try {
+        session.proc.terminal?.resize(nextCols, nextRows);
+      } catch {
+        // Ignore resize errors if PTY is closing.
+      }
+      session.headless.resize(nextCols, nextRows);
+      return;
     }
-    session.headless.resize(nextCols, nextRows);
+    const pending = this.pendingAttaches.get(taskId);
+    if (pending && !pending.cancelled) {
+      pending.cols = nextCols;
+      pending.rows = nextRows;
+    }
+  }
+
+  private cancelPendingAttach(taskId: string): boolean {
+    const pending = this.pendingAttaches.get(taskId);
+    if (!pending) return false;
+    pending.cancelled = true;
+    this.pendingAttaches.delete(taskId);
+    pending.controller.abort();
+    pending.resolveDone();
+    return true;
   }
 
   kill(taskId: string): void {
+    this.cancelPendingAttach(taskId);
     const session = this.sessions.get(taskId);
     if (!session) return;
     session.epoch += 1;
@@ -365,15 +497,14 @@ export class PtyManager {
     const revoked = this.runtime?.store.revocations();
     const normalizedTarget = sourceKey ? withoutProfile(sourceKey) : undefined;
     const bareTarget = sourceKey ? bareKey(sourceKey) : undefined;
-
-    for (const session of Array.from(this.sessions.values())) {
+    const isRevokedFor = (taskId: string, url: string | undefined, title: string): boolean => {
       const keys = new Set<string>();
-      if (session.url) {
-        keys.add(linkedKey(session.url));
-        keys.add(parseArtifact(session.url, session.title).key);
+      if (url) {
+        keys.add(linkedKey(url));
+        keys.add(parseArtifact(url, title).key);
       }
 
-      const taskInfo = this.runtime?.getTaskSnapshot(session.taskId);
+      const taskInfo = this.runtime?.getTaskSnapshot(taskId);
       const task = taskInfo?.task;
       if (task) {
         keys.add(task.scopedKey);
@@ -386,7 +517,7 @@ export class PtyManager {
 
       let isRevoked = revoked ? revoked(keys) : false;
       if (!isRevoked && sourceKey) {
-        if (session.url === sourceKey) {
+        if (url === sourceKey) {
           isRevoked = true;
         } else {
           for (const candidate of keys) {
@@ -401,17 +532,32 @@ export class PtyManager {
           }
         }
       }
+      return isRevoked;
+    };
 
-      if (!isRevoked) continue;
+    for (const session of Array.from(this.sessions.values())) {
+      if (!isRevokedFor(session.taskId, session.url, session.title)) continue;
 
       this.kill(session.taskId);
       const safeId = keyToSessionId(session.taskId);
       fs.rmSync(path.join(workspaceDir(safeId, this.stateDir), "context.md"), { force: true });
       fs.rmSync(contextMarkdownPath(safeId, this.stateDir), { force: true });
     }
+
+    for (const pending of Array.from(this.pendingAttaches.values())) {
+      if (!isRevokedFor(pending.taskId, pending.url, pending.title)) continue;
+
+      this.cancelPendingAttach(pending.taskId);
+      const safeId = keyToSessionId(pending.taskId);
+      fs.rmSync(path.join(workspaceDir(safeId, this.stateDir), "context.md"), { force: true });
+      fs.rmSync(contextMarkdownPath(safeId, this.stateDir), { force: true });
+    }
   }
 
   closeAll(): void {
+    for (const pending of Array.from(this.pendingAttaches.values())) {
+      this.cancelPendingAttach(pending.taskId);
+    }
     for (const session of this.sessions.values()) {
       session.epoch += 1;
       this.clearIdleTimer(session);
@@ -438,8 +584,8 @@ export class PtyManager {
     this.subscribers.clear();
   }
 
-  private spawnSession(sink: ClientSink, msg: PtyAttachRequest): void {
-    const { taskId, cols, rows } = msg;
+  private resolveAttachScope(msg: PtyAttachRequest): PtyAttachScope {
+    const { taskId } = msg;
     const safeId = keyToSessionId(taskId);
     const taskInfo = this.runtime?.getTaskSnapshot(taskId);
     const task = taskInfo?.task;
@@ -463,18 +609,83 @@ export class PtyManager {
       isGithubPr && scopedKey ? getPinnedRepo(this.stateDir, scopedKey) : undefined;
     const repoRoot =
       pinnedRepo ?? matchedRepo ?? (isExistingDir(task?.repoRoot) ? task.repoRoot : undefined);
+    const shellEnv = this.shellEnvOverride ?? resolveShellEnv();
 
-    let worktree: EnsurePrWorktreeResult | undefined;
-    let worktreeId: string | undefined;
-    if (isGithubPr && prRepo && prNumber !== undefined && repoRoot && scopedKey) {
-      worktreeId = terminalId(this.stateDir, artifactDirId(scopedKey));
-      worktree = ensurePrWorktree({
-        stateDir: this.stateDir,
-        sessionId: worktreeId,
-        repoRoot,
-        prNumber,
-      });
+    return {
+      taskId,
+      safeId,
+      snapshot,
+      binding,
+      url,
+      title,
+      artifact,
+      scopedKey,
+      isGithubPr,
+      prRepo,
+      prNumber,
+      repoRoot,
+      shellEnv,
+    };
+  }
+
+  private async preparePrWorktree(
+    scope: PtyAttachScope,
+    signal: AbortSignal,
+  ): Promise<WorktreePreparation> {
+    if (
+      !scope.isGithubPr ||
+      !scope.prRepo ||
+      scope.prNumber === undefined ||
+      !scope.repoRoot ||
+      !scope.scopedKey
+    ) {
+      return {};
     }
+    const baseWorktreeId = terminalId(this.stateDir, artifactDirId(scope.scopedKey));
+    const worktreeId = await resolveWorktreeSessionId({
+      stateDir: this.stateDir,
+      sessionId: baseWorktreeId,
+      repoRoot: scope.repoRoot,
+      hashedId: privateDirId(scope.scopedKey),
+      env: scope.shellEnv,
+      signal,
+    });
+    const worktree = await ensurePrWorktree({
+      stateDir: this.stateDir,
+      sessionId: worktreeId,
+      repoRoot: scope.repoRoot,
+      prNumber: scope.prNumber,
+      repo: scope.prRepo,
+      env: scope.shellEnv,
+      signal,
+    });
+    return { worktree, worktreeId };
+  }
+
+  private spawnSession(
+    sink: ClientSink | undefined,
+    msg: PtyAttachRequest,
+    scope: PtyAttachScope,
+    prepared: WorktreePreparation,
+    initialInputs: PendingAttachInput[] = [],
+  ): void {
+    const { taskId, cols, rows } = msg;
+    const {
+      safeId,
+      snapshot,
+      binding,
+      url,
+      title,
+      artifact,
+      scopedKey,
+      isGithubPr,
+      prRepo,
+      prNumber,
+      repoRoot,
+      shellEnv,
+    } = scope;
+    const { worktree, worktreeId } = prepared;
+    const worktreePath = worktree && !worktree.fallback ? worktree.path : undefined;
 
     const isWorkspaceBacked = !msg.cwd && !repoRoot;
     const cwd = worktree
@@ -491,7 +702,7 @@ export class PtyManager {
       url,
       title,
       repoRoot,
-      worktreePath: worktree?.path,
+      worktreePath,
       worktreeNote: worktree?.note,
       artifactKind: artifact?.kind,
       prNumber: artifact?.number,
@@ -502,13 +713,12 @@ export class PtyManager {
       brief: binding?.brief,
       memoryFile: binding?.memoryFile,
     });
-
-    const shellEnv = this.shellEnvOverride ?? resolveShellEnv();
     const resolved = resolvePtyHarnessCommand({
       harnessId: msg.harness,
       stateDir: this.stateDir,
       shellEnv,
       taskId,
+      sessionKey: binding?.sessionKey,
       cwd,
       promptFile,
       contextFile,
@@ -526,7 +736,7 @@ export class PtyManager {
       resolved.env.CLIP_PR_OWNER = prRepo.owner;
       resolved.env.CLIP_PR_REPO = prRepo.repo;
       resolved.env.CLIP_PR_NUMBER = String(prNumber);
-      if (worktree) {
+      if (worktree && !worktree.fallback) {
         if (worktreeId) resolved.env.CLIP_WORKTREE_ID = worktreeId;
         resolved.env.CLIP_WORKTREE_PATH = worktree.path;
         if (worktree.headRef) resolved.env.CLIP_PR_BRANCH = worktree.headRef;
@@ -594,7 +804,7 @@ export class PtyManager {
       escTail: "",
       rawChunks: [],
       rawBytes: 0,
-      sinks: new Set<ClientSink>([sink]),
+      sinks: sink ? new Set<ClientSink>([sink]) : new Set<ClientSink>(),
       idleTimer: null,
       epoch: 0,
       disposed: false,
@@ -606,6 +816,9 @@ export class PtyManager {
 
     for (const early of earlyChunks) {
       this.handleOutput(session, early);
+    }
+    for (const pendingInput of initialInputs) {
+      this.writeSessionInput(session, pendingInput.data, pendingInput.encoding);
     }
 
     proc.exited

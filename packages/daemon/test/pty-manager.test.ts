@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -9,14 +9,16 @@ import {
   readUserConfig,
   writeUserConfig,
 } from "../src/config.ts";
+import { PiRpcAdapter } from "../src/harness/index.ts";
 import {
   resolvePtyHarnessCommand,
   taskIdToOpenCodeSessionId,
   taskIdToUuid,
 } from "../src/harness/pty-adapters.ts";
-import { artifactDirId } from "../src/identity.ts";
+import { startDaemon } from "../src/daemon.ts";
+import { artifactDirId, privateDirId } from "../src/identity.ts";
 import { ensureCliLauncher } from "../src/install-host.ts";
-import { appendMemoryEntry, ensureArtifactMemory } from "../src/memory.ts";
+import { appendMemoryEntry, ensureArtifactMemory, memoryEntryIds } from "../src/memory.ts";
 import {
   configPath,
   contextMarkdownPath,
@@ -28,11 +30,25 @@ import {
 } from "../src/paths.ts";
 import { PtyManager } from "../src/pty-manager.ts";
 import { TaskRuntime } from "../src/runtime.ts";
+import { SessionManager } from "../src/sessions.ts";
 import { linkArtifactToWorkstream } from "../src/workstreams.ts";
 
 const tempDirs: string[] = [];
 const managers: PtyManager[] = [];
 const runtimes: TaskRuntime[] = [];
+const daemonStops: Array<() => Promise<void>> = [];
+const FAKE_PI = path.join(import.meta.dir, "fixtures/fake-pi.ts");
+
+// PR worktree tests exercise local remotes; never let them fall through to the user's real gh.
+const ghStubDir = fs.mkdtempSync(path.join(os.tmpdir(), "clip-test-gh-"));
+fs.writeFileSync(path.join(ghStubDir, "gh"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+const originalProcessPath = process.env.PATH;
+process.env.PATH = `${ghStubDir}${path.delimiter}${originalProcessPath ?? ""}`;
+afterAll(() => {
+  if (originalProcessPath === undefined) delete process.env.PATH;
+  else process.env.PATH = originalProcessPath;
+  fs.rmSync(ghStubDir, { recursive: true, force: true });
+});
 
 function makeTempDir(prefix: string): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -139,7 +155,94 @@ function makePrManager(stateDir: string, runtime?: TaskRuntime): PtyManager {
   return manager;
 }
 
+// External git child processes need real-time polling; fake timers cannot observe them.
+async function waitForFile(filePath: string, timeoutMs = 5000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!fs.existsSync(filePath)) {
+    if (Date.now() > deadline) {
+      throw new Error(`Timed out waiting for ${filePath}`);
+    }
+    await Bun.sleep(10);
+  }
+}
+
+async function waitForProcessExit(pid: number, timeoutMs = 5000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try {
+      process.kill(pid, 0);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ESRCH") return;
+      throw err;
+    }
+    if (Date.now() > deadline) {
+      throw new Error(`Timed out waiting for process ${pid} to exit`);
+    }
+    await Bun.sleep(10);
+  }
+}
+
+async function drainEventLoop(): Promise<void> {
+  const first = Promise.withResolvers<void>();
+  setImmediate(first.resolve);
+  await first.promise;
+  const second = Promise.withResolvers<void>();
+  setImmediate(second.resolve);
+  await second.promise;
+}
+
+function makeGatedFetchWrapper(root: string): {
+  wrapperDir: string;
+  startedFile: string;
+  releaseFile: string;
+  pidFile: string;
+  fetchLog: string;
+} {
+  const realGit = Bun.which("git");
+  if (!realGit) throw new Error("git not found in PATH");
+  const wrapperDir = path.join(root, "gated-git");
+  fs.mkdirSync(wrapperDir, { recursive: true });
+  const startedFile = path.join(root, "fetch.started");
+  const releaseFile = path.join(root, "fetch.release");
+  const pidFile = path.join(root, "fetch.pid");
+  const fetchLog = path.join(root, "fetch.log");
+  fs.writeFileSync(
+    path.join(wrapperDir, "git"),
+    [
+      "#!/bin/sh",
+      'case " $* " in',
+      '  *" fetch "*)',
+      `    printf '%s\\n' "$$" > ${JSON.stringify(pidFile)}`,
+      `    printf '%s\\n' "$*" >> ${JSON.stringify(fetchLog)}`,
+      `    : > ${JSON.stringify(startedFile)}`,
+      `    while [ ! -f ${JSON.stringify(releaseFile)} ]; do sleep 0.02; done`,
+      "    ;;",
+      "esac",
+      `exec ${JSON.stringify(realGit)} "$@"`,
+      "",
+    ].join("\n"),
+    { mode: 0o755 },
+  );
+  return { wrapperDir, startedFile, releaseFile, pidFile, fetchLog };
+}
+
+function makeGatedPrManager(stateDir: string, wrapperDir: string): PtyManager {
+  const manager = new PtyManager({
+    stateDir,
+    idleTimeoutMs: 5000,
+    shellEnv: {
+      PATH: `${wrapperDir}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+      HOME: process.env.HOME ?? "",
+    },
+  });
+  managers.push(manager);
+  return manager;
+}
+
 afterEach(async () => {
+  for (const stop of daemonStops.splice(0)) {
+    await stop();
+  }
   for (const m of managers.splice(0)) {
     m.closeAll();
   }
@@ -433,7 +536,26 @@ describe("PtyManager smart repo & context binding", () => {
     const root = makeTempDir("clip-pty-roots-");
     const repo = setupPrRepo(root);
     writePrConfig(stateDir, repo, "pwd; sleep 10");
-    const manager = makePrManager(stateDir);
+    const realGit = Bun.which("git");
+    if (!realGit) throw new Error("git not found in PATH");
+    const wrapperDir = path.join(root, "git-wrapper");
+    fs.mkdirSync(wrapperDir, { recursive: true });
+    const gitLog = path.join(root, "git-calls.log");
+    fs.writeFileSync(
+      path.join(wrapperDir, "git"),
+      [
+        "#!/bin/sh",
+        `printf '%s\\n' "$*" >> ${JSON.stringify(gitLog)}`,
+        `exec ${JSON.stringify(realGit)} "$@"`,
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+    const manager = new PtyManager({
+      stateDir,
+      idleTimeoutMs: 200,
+      shellEnv: { PATH: `${wrapperDir}:${process.env.PATH ?? "/usr/bin:/bin"}` },
+    });
+    managers.push(manager);
 
     const taskId = "task-gh-pr-42";
     const url = "https://github.com/acme/demo-repo/pull/42";
@@ -460,23 +582,101 @@ describe("PtyManager smart repo & context binding", () => {
     // Neither the primary checkout nor the worktree gets a context.md.
     expect(fs.existsSync(path.join(repo.repoDir, "context.md"))).toBe(false);
     expect(fs.existsSync(path.join(expectedWt, "context.md"))).toBe(false);
+    expect(fs.readFileSync(gitLog, "utf8").length).toBeGreaterThan(0);
 
     // Break the remote: reattaching to the live session must not run git.
     git(repo.repoDir, ["remote", "set-url", "origin", path.join(root, "missing-remote.git")]);
-    const second = new MessageCollector();
-    await manager.attach(second.sink, {
-      taskId,
+    const originalPath = process.env.PATH;
+    process.env.PATH = `${wrapperDir}:${originalPath ?? "/usr/bin:/bin"}`;
+    try {
+      fs.writeFileSync(gitLog, "");
+      const second = new MessageCollector();
+      await manager.attach(second.sink, {
+        taskId,
+        cols: 80,
+        rows: 24,
+        url,
+        title: "Fix race condition",
+        cwd: repo.repoDir,
+      });
+      const reattached = await second.waitFor(
+        (m) => m.type === "pty_status" && m.taskId === taskId && m.state === "running",
+      );
+      if (reattached.type !== "pty_status") throw new Error("unreachable");
+      expect(fs.realpathSync(reattached.cwd!)).toBe(fs.realpathSync(expectedWt));
+      expect(fs.readFileSync(gitLog, "utf8")).toBe("");
+    } finally {
+      if (originalPath === undefined) delete process.env.PATH;
+      else process.env.PATH = originalPath;
+    }
+  });
+
+  test("slug-colliding unscoped PR keys open separate worktrees with their own ids", async () => {
+    const stateDir = makeTempDir("clip-pty-collide-state-");
+    const root = makeTempDir("clip-pty-collide-roots-");
+    const repoA = setupPrRepo(path.join(root, "a"));
+    const repoB = setupPrRepo(path.join(root, "b"));
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.writeFileSync(
+      configPath(stateDir),
+      JSON.stringify({
+        harness: "test-sh",
+        harnessCommand: "/bin/sh",
+        harnessArgs: ["-c", 'printf "WID:%s\\n" "$CLIP_WORKTREE_ID"; sleep 10'],
+        repoRoots: [path.join(root, "a"), path.join(root, "b")],
+        repoOverrides: {
+          "acme/web-app": repoA.repoDir,
+          "acme-web/app": repoB.repoDir,
+        },
+      }),
+      "utf8",
+    );
+    const manager = makePrManager(stateDir);
+    const keyA = "gh:acme/web-app#42";
+    const keyB = "gh:acme-web/app#42";
+    expect(artifactDirId(keyA)).toBe(artifactDirId(keyB));
+    const expectedA = prWorktreePath(artifactDirId(keyA), stateDir);
+    const expectedB = prWorktreePath(privateDirId(keyB), stateDir);
+    const commonOf = (dir: string): string => {
+      const raw = git(dir, ["rev-parse", "--git-common-dir"]);
+      return fs.realpathSync(path.isAbsolute(raw) ? raw : path.resolve(dir, raw));
+    };
+
+    const taskA = "task-collide-a";
+    const clientA = new MessageCollector();
+    await manager.attach(clientA.sink, {
+      taskId: taskA,
       cols: 80,
       rows: 24,
-      url,
-      title: "Fix race condition",
-      cwd: repo.repoDir,
+      url: "https://github.com/acme/web-app/pull/42",
+      title: "Collide A",
+      cwd: repoA.repoDir,
     });
-    const reattached = await second.waitFor(
-      (m) => m.type === "pty_status" && m.taskId === taskId && m.state === "running",
+    const statusA = await clientA.waitFor(
+      (m) => m.type === "pty_status" && m.taskId === taskA && m.state === "running",
     );
-    if (reattached.type !== "pty_status") throw new Error("unreachable");
-    expect(fs.realpathSync(reattached.cwd!)).toBe(fs.realpathSync(expectedWt));
+    if (statusA.type !== "pty_status") throw new Error("unreachable");
+    expect(fs.realpathSync(statusA.cwd!)).toBe(fs.realpathSync(expectedA));
+    await clientA.waitForOutput(taskA, `WID:${path.basename(expectedA)}`);
+
+    const taskB = "task-collide-b";
+    const clientB = new MessageCollector();
+    await manager.attach(clientB.sink, {
+      taskId: taskB,
+      cols: 80,
+      rows: 24,
+      url: "https://github.com/acme-web/app/pull/42",
+      title: "Collide B",
+      cwd: repoB.repoDir,
+    });
+    const statusB = await clientB.waitFor(
+      (m) => m.type === "pty_status" && m.taskId === taskB && m.state === "running",
+    );
+    if (statusB.type !== "pty_status") throw new Error("unreachable");
+    expect(fs.realpathSync(statusB.cwd!)).toBe(fs.realpathSync(expectedB));
+    expect(fs.realpathSync(statusB.cwd!)).not.toBe(fs.realpathSync(expectedA));
+    expect(commonOf(statusB.cwd!)).toBe(commonOf(repoB.repoDir));
+    await clientB.waitForOutput(taskB, `WID:${path.basename(expectedB)}`);
   });
 
   test("PR session exports CLIP_* worktree env and clip pr worktree resolves the same worktree", async () => {
@@ -511,6 +711,61 @@ describe("PtyManager smart repo & context binding", () => {
     );
     await client.waitForOutput(taskId, `path:   ${expectedWt}`, 8000);
     await client.waitForOutput(taskId, "branch: feature", 8000);
+  });
+
+  test("SessionManager attach serializes concurrent attaches and can be canceled by kill", async () => {
+    const stateDir = makeTempDir("clip-session-attach-state-");
+    const startLog = path.join(stateDir, "starts.log");
+    const scriptPath = path.join(stateDir, "session-harness.sh");
+    fs.writeFileSync(
+      scriptPath,
+      [
+        "#!/bin/sh",
+        `printf 'START\\n' >> ${JSON.stringify(startLog)}`,
+        "echo READY",
+        "while IFS= read -r line; do echo \"GOT:$line\"; done",
+        "",
+      ].join("\n"),
+      { encoding: "utf8", mode: 0o755 },
+    );
+    const manager = new SessionManager(stateDir, {
+      id: "test-sh",
+      name: "test-sh",
+      label: "Test shell",
+      command: "/bin/sh",
+      args: [scriptPath],
+    });
+    const key = "gh:acme/demo-repo#77";
+    try {
+      const first = new MessageCollector();
+      const second = new MessageCollector();
+      await Promise.all([
+        manager.attach(first.sink, { key, cols: 80, rows: 24, cwd: stateDir }),
+        manager.attach(second.sink, { key, cols: 80, rows: 24, cwd: stateDir }),
+      ]);
+      const firstAttached = await first.waitFor((m) => m.type === "attached");
+      const secondAttached = await second.waitFor((m) => m.type === "attached");
+      expect(firstAttached.type === "attached" && firstAttached.reattached).toBe(false);
+      expect(secondAttached.type === "attached" && secondAttached.reattached).toBe(true);
+      await waitForFile(startLog);
+      await Bun.sleep(100);
+      expect(fs.readFileSync(startLog, "utf8").trim().split("\n")).toHaveLength(1);
+      expect(manager.list().filter((session) => session.key === key)).toHaveLength(1);
+
+      const canceled = manager.attach(new MessageCollector().sink, {
+        key: "gh:acme/demo-repo#78",
+        cols: 80,
+        rows: 24,
+        cwd: stateDir,
+      });
+      manager.kill("gh:acme/demo-repo#78");
+      await canceled;
+      await Bun.sleep(100);
+      expect(fs.readFileSync(startLog, "utf8").trim().split("\n")).toHaveLength(1);
+      expect(manager.list().filter((session) => session.key === "gh:acme/demo-repo#78")).toHaveLength(0);
+    } finally {
+      await manager.shutdownAll();
+    }
   });
 
   test("PR worktree uses the task scopedKey so it matches the side panel", async () => {
@@ -751,7 +1006,7 @@ describe("PtyManager smart repo & context binding", () => {
     expect(context).toContain("may be stale");
   });
 
-  test("PR attach fails clearly when the PR head cannot be fetched and no worktree exists", async () => {
+  test("PR attach opens the primary checkout with a warning when the PR head cannot be fetched and no worktree exists", async () => {
     const stateDir = makeTempDir("clip-pty-pr-fetch-fail-");
     const root = makeTempDir("clip-pty-pr-fetch-fail-root-");
     const repo = setupPrRepo(root);
@@ -761,18 +1016,342 @@ describe("PtyManager smart repo & context binding", () => {
     const taskId = "task-pr-fetch-fail";
     const client = new MessageCollector();
 
-    await expect(
-      manager.attach(client.sink, {
+    await manager.attach(client.sink, {
+      taskId,
+      cols: 80,
+      rows: 24,
+      url: "https://github.com/acme/demo-repo/pull/42",
+      title: "Fix race condition",
+      cwd: repo.repoDir,
+    });
+    const status = await client.waitFor(
+      (m) => m.type === "pty_status" && m.taskId === taskId && m.state === "running",
+    );
+    if (status.type !== "pty_status") throw new Error("unreachable");
+    expect(fs.realpathSync(status.cwd!)).toBe(fs.realpathSync(repo.repoDir));
+    const context = fs.readFileSync(contextMarkdownPath(keyToSessionId(taskId), stateDir), "utf8");
+    expect(context).toContain("Could not fetch PR #42 head");
+    expect(context).toContain("primary checkout");
+    expect(
+      fs.existsSync(prWorktreePath(artifactDirId("gh:acme/demo-repo#42"), stateDir)),
+    ).toBe(false);
+    expect(manager.hasSession(taskId)).toBe(true);
+  });
+
+  test("PR attach fetches from the remote whose URL matches the PR repo in a fork checkout", async () => {
+    const stateDir = makeTempDir("clip-pty-pr-upstream-");
+    const root = makeTempDir("clip-pty-pr-upstream-root-");
+    const repo = setupPrRepo(root);
+    writePrConfig(stateDir, repo, "pwd; sleep 10");
+    const forkBare = path.join(root, "fork.git");
+    fs.mkdirSync(forkBare, { recursive: true });
+    git(forkBare, ["init", "--bare"]);
+    git(forkBare, ["symbolic-ref", "HEAD", "refs/heads/main"]);
+    git(repo.repoDir, ["remote", "set-url", "origin", forkBare]);
+    git(repo.repoDir, ["push", "origin", "main"]);
+    git(repo.repoDir, ["push", "origin", "main:refs/pull/42/head"]);
+    const canonicalUrl = "https://github.com/acme/demo-repo.git";
+    git(repo.repoDir, ["remote", "add", "upstream", canonicalUrl]);
+    git(repo.repoDir, ["config", `url.${repo.bareRemote}.insteadOf`, canonicalUrl]);
+    const manager = makePrManager(stateDir);
+    const taskId = "task-pr-upstream";
+    const client = new MessageCollector();
+
+    await manager.attach(client.sink, {
+      taskId,
+      cols: 80,
+      rows: 24,
+      url: "https://github.com/acme/demo-repo/pull/42",
+      title: "Fix race condition",
+      cwd: repo.repoDir,
+    });
+    await client.waitFor((m) => m.type === "pty_status" && m.taskId === taskId && m.state === "running");
+    const expectedWt = prWorktreePath(artifactDirId("gh:acme/demo-repo#42"), stateDir);
+    expect(git(expectedWt, ["rev-parse", "HEAD"])).toBe(repo.prSha);
+    expect(git(expectedWt, ["branch", "--show-current"])).toBe("feature");
+  });
+
+  test("PR worktree git commands receive the resolved shell env", async () => {
+    const stateDir = makeTempDir("clip-pty-pr-env-");
+    const root = makeTempDir("clip-pty-pr-env-root-");
+    const repo = setupPrRepo(root);
+    writePrConfig(stateDir, repo, "pwd; sleep 10");
+    const realGit = Bun.which("git");
+    if (!realGit) throw new Error("git not found");
+    const binDir = path.join(root, "bin");
+    fs.mkdirSync(binDir, { recursive: true });
+    const envLog = path.join(root, "ssh-auth-sock.txt");
+    fs.writeFileSync(
+      path.join(binDir, "git"),
+      [
+        "#!/bin/sh",
+        'if [ "$#" -ge 3 ] && [ "$1" = "-C" ] && [ "$3" = "ls-remote" ]; then',
+        `  printf '%s' "$SSH_AUTH_SOCK" > ${JSON.stringify(envLog)}`,
+        "fi",
+        `exec ${JSON.stringify(realGit)} "$@"`,
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+    const previousSock = process.env.SSH_AUTH_SOCK;
+    process.env.SSH_AUTH_SOCK = "/tmp/inherited-wrong.sock";
+    try {
+      const manager = new PtyManager({
+        stateDir,
+        idleTimeoutMs: 200,
+        shellEnv: {
+          PATH: `${binDir}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+          SSH_AUTH_SOCK: "/tmp/resolved-shell.sock",
+          HOME: process.env.HOME ?? "",
+        },
+      });
+      managers.push(manager);
+      const taskId = "task-pr-env";
+      const client = new MessageCollector();
+      await manager.attach(client.sink, {
         taskId,
         cols: 80,
         rows: 24,
         url: "https://github.com/acme/demo-repo/pull/42",
         title: "Fix race condition",
-        cwd: repo.repoDir,
-      }),
-    ).rejects.toThrow(/Could not fetch PR #42 head/);
+      });
+      await client.waitFor(
+        (m) => m.type === "pty_status" && m.taskId === taskId && m.state === "running",
+      );
+      expect(fs.readFileSync(envLog, "utf8")).toBe("/tmp/resolved-shell.sock");
+    } finally {
+      if (previousSock === undefined) delete process.env.SSH_AUTH_SOCK;
+      else process.env.SSH_AUTH_SOCK = previousSock;
+    }
+  });
+
+  test("PR attach preparation is async, deduplicates reattach, and keeps the event loop running against a hung remote", async () => {
+    const stateDir = makeTempDir("clip-pty-pending-dedup-state-");
+    const root = makeTempDir("clip-pty-pending-dedup-root-");
+    const repo = setupPrRepo(root);
+    const startLog = path.join(root, "harness-starts.log");
+    writePrConfig(
+      stateDir,
+      repo,
+      `printf 'START\\n' >> ${JSON.stringify(startLog)}; echo READY_PENDING; while IFS= read -r line; do echo "GOT:$line"; done`,
+    );
+    const wrapper = makeGatedFetchWrapper(root);
+    const manager = makeGatedPrManager(stateDir, wrapper.wrapperDir);
+    const taskId = "task-pr-pending-dedup";
+    const url = "https://github.com/acme/demo-repo/pull/42";
+    const first = new MessageCollector();
+    const second = new MessageCollector();
+    let settled = 0;
+    const firstAttach = manager
+      .attach(first.sink, { taskId, cols: 80, rows: 24, url, title: "Fix race condition" })
+      .then(() => {
+        settled += 1;
+      });
+    await waitForFile(wrapper.startedFile);
+
+    // A real timer tick is the assertion that the hung git child does not block the daemon loop;
+    // fake timers would never exercise the loop.
+    const tick = Promise.withResolvers<void>();
+    setTimeout(tick.resolve, 50);
+    await tick.promise;
+    expect(settled).toBe(0);
     expect(manager.hasSession(taskId)).toBe(false);
-    expect(client.messages.some((m) => m.type === "pty_status")).toBe(false);
+
+    const secondAttach = manager
+      .attach(second.sink, { taskId, cols: 80, rows: 24, url, title: "Fix race condition" })
+      .then(() => {
+        settled += 1;
+      });
+    expect(settled).toBe(0);
+    expect(manager.hasSession(taskId)).toBe(false);
+
+    fs.writeFileSync(wrapper.releaseFile, "go");
+    await Promise.all([firstAttach, secondAttach]);
+    await first.waitForOutput(taskId, "READY_PENDING");
+    await second.waitForOutput(taskId, "READY_PENDING");
+    expect(settled).toBe(2);
+    expect(fs.readFileSync(wrapper.fetchLog, "utf8").trim().split("\n")).toHaveLength(1);
+    expect(fs.readFileSync(startLog, "utf8").trim().split("\n")).toHaveLength(1);
+    expect(manager.list().filter((session) => session.taskId === taskId)).toHaveLength(1);
+    await waitForProcessExit(Number(fs.readFileSync(wrapper.pidFile, "utf8").trim()));
+  });
+
+  test("kill cancels pending PR worktree preparation", async () => {
+    const stateDir = makeTempDir("clip-pty-pending-kill-state-");
+    const root = makeTempDir("clip-pty-pending-kill-root-");
+    const repo = setupPrRepo(root);
+    const startLog = path.join(root, "harness-starts.log");
+    writePrConfig(
+      stateDir,
+      repo,
+      `printf 'START\\n' >> ${JSON.stringify(startLog)}; echo READY; while IFS= read -r line; do :; done`,
+    );
+    const wrapper = makeGatedFetchWrapper(root);
+    const manager = makeGatedPrManager(stateDir, wrapper.wrapperDir);
+    const taskId = "task-pr-pending-kill";
+    const client = new MessageCollector();
+    const attach = manager.attach(client.sink, {
+      taskId,
+      cols: 80,
+      rows: 24,
+      url: "https://github.com/acme/demo-repo/pull/42",
+      title: "Fix race condition",
+    });
+    await waitForFile(wrapper.startedFile);
+    const pid = Number(fs.readFileSync(wrapper.pidFile, "utf8").trim());
+
+    manager.kill(taskId);
+    await attach;
+    expect(manager.hasSession(taskId)).toBe(false);
+    expect(manager.list()).toHaveLength(0);
+    expect(fs.existsSync(startLog)).toBe(false);
+
+    fs.writeFileSync(wrapper.releaseFile, "go");
+    await waitForProcessExit(pid);
+    await drainEventLoop();
+    expect(fs.existsSync(startLog)).toBe(false);
+    expect(manager.hasSession(taskId)).toBe(false);
+  });
+
+  test("revocation cancels pending PR worktree preparation", async () => {
+    const stateDir = makeTempDir("clip-pty-pending-revoke-state-");
+    const root = makeTempDir("clip-pty-pending-revoke-root-");
+    const repo = setupPrRepo(root);
+    const startLog = path.join(root, "harness-starts.log");
+    writePrConfig(
+      stateDir,
+      repo,
+      `printf 'START\\n' >> ${JSON.stringify(startLog)}; echo READY; while IFS= read -r line; do :; done`,
+    );
+    const wrapper = makeGatedFetchWrapper(root);
+    const manager = makeGatedPrManager(stateDir, wrapper.wrapperDir);
+    const taskId = "task-pr-pending-revoke";
+    const url = "https://github.com/acme/demo-repo/pull/42";
+    const client = new MessageCollector();
+    const attach = manager.attach(client.sink, {
+      taskId,
+      cols: 80,
+      rows: 24,
+      url,
+      title: "Fix race condition",
+    });
+    await waitForFile(wrapper.startedFile);
+    const pid = Number(fs.readFileSync(wrapper.pidFile, "utf8").trim());
+
+    manager.closeRevoked(url);
+    await attach;
+    expect(manager.hasSession(taskId)).toBe(false);
+    expect(fs.existsSync(startLog)).toBe(false);
+
+    fs.writeFileSync(wrapper.releaseFile, "go");
+    await waitForProcessExit(pid);
+    await drainEventLoop();
+    expect(fs.existsSync(startLog)).toBe(false);
+  });
+
+  test("shutdown cancels pending PR worktree preparation", async () => {
+    const stateDir = makeTempDir("clip-pty-pending-shutdown-state-");
+    const root = makeTempDir("clip-pty-pending-shutdown-root-");
+    const repo = setupPrRepo(root);
+    const startLog = path.join(root, "harness-starts.log");
+    writePrConfig(
+      stateDir,
+      repo,
+      `printf 'START\\n' >> ${JSON.stringify(startLog)}; echo READY; while IFS= read -r line; do :; done`,
+    );
+    const wrapper = makeGatedFetchWrapper(root);
+    const manager = makeGatedPrManager(stateDir, wrapper.wrapperDir);
+    const taskId = "task-pr-pending-shutdown";
+    const client = new MessageCollector();
+    const attach = manager.attach(client.sink, {
+      taskId,
+      cols: 80,
+      rows: 24,
+      url: "https://github.com/acme/demo-repo/pull/42",
+      title: "Fix race condition",
+    });
+    await waitForFile(wrapper.startedFile);
+    const pid = Number(fs.readFileSync(wrapper.pidFile, "utf8").trim());
+
+    manager.closeAll();
+    await attach;
+    expect(manager.hasSession(taskId)).toBe(false);
+    expect(fs.existsSync(startLog)).toBe(false);
+
+    fs.writeFileSync(wrapper.releaseFile, "go");
+    await waitForProcessExit(pid);
+    await drainEventLoop();
+    expect(fs.existsSync(startLog)).toBe(false);
+  });
+
+  test("detaching during pending PR preparation keeps a session whose attach carried a prompt", async () => {
+    const stateDir = makeTempDir("clip-pty-pending-prompt-state-");
+    const root = makeTempDir("clip-pty-pending-prompt-root-");
+    const repo = setupPrRepo(root);
+    const startLog = path.join(root, "harness-starts.log");
+    const promptLog = path.join(root, "harness-prompt.log");
+    writePrConfig(
+      stateDir,
+      repo,
+      `printf 'START\\n' >> ${JSON.stringify(startLog)}; printf '%s' "$0" >> ${JSON.stringify(promptLog)}; echo READY_PROMPT; while IFS= read -r line; do echo "GOT:$line"; done`,
+    );
+    const wrapper = makeGatedFetchWrapper(root);
+    const manager = makeGatedPrManager(stateDir, wrapper.wrapperDir);
+    const taskId = "task-pr-pending-prompt";
+    const client = new MessageCollector();
+    const attach = manager.attach(client.sink, {
+      taskId,
+      cols: 80,
+      rows: 24,
+      url: "https://github.com/acme/demo-repo/pull/42",
+      title: "Fix race condition",
+      prompt: "keep-this-prompt",
+    });
+    await waitForFile(wrapper.startedFile);
+    const pid = Number(fs.readFileSync(wrapper.pidFile, "utf8").trim());
+
+    manager.detach(client.sink, taskId);
+    fs.writeFileSync(wrapper.releaseFile, "go");
+    await attach;
+    await waitForFile(startLog);
+    await waitForFile(promptLog);
+    expect(fs.readFileSync(promptLog, "utf8")).toBe("keep-this-prompt");
+    const session = manager.list().find((info) => info.taskId === taskId);
+    expect(session?.state).toBe("running");
+    await waitForProcessExit(pid);
+  });
+
+  test("resize and input during pending PR preparation apply once the session spawns", async () => {
+    const stateDir = makeTempDir("clip-pty-pending-input-state-");
+    const root = makeTempDir("clip-pty-pending-input-root-");
+    const repo = setupPrRepo(root);
+    const sizeLog = path.join(root, "pty-size.log");
+    writePrConfig(
+      stateDir,
+      repo,
+      `stty size > ${JSON.stringify(sizeLog)}; echo READY_INPUT; while IFS= read -r line; do echo "GOT:$line"; done`,
+    );
+    const wrapper = makeGatedFetchWrapper(root);
+    const manager = makeGatedPrManager(stateDir, wrapper.wrapperDir);
+    const taskId = "task-pr-pending-input";
+    const client = new MessageCollector();
+    const attach = manager.attach(client.sink, {
+      taskId,
+      cols: 80,
+      rows: 24,
+      url: "https://github.com/acme/demo-repo/pull/42",
+      title: "Fix race condition",
+    });
+    await waitForFile(wrapper.startedFile);
+    const pid = Number(fs.readFileSync(wrapper.pidFile, "utf8").trim());
+
+    manager.resize(taskId, 120, 40);
+    expect(manager.input(taskId, "queued-input\r").ok).toBe(true);
+    fs.writeFileSync(wrapper.releaseFile, "go");
+    await attach;
+    await client.waitForOutput(taskId, "GOT:queued-input");
+    expect(fs.readFileSync(sizeLog, "utf8").trim()).toBe("40 120");
+    await waitForProcessExit(pid);
   });
 });
 
@@ -1069,8 +1648,10 @@ describe("PtyManager PTY lifecycle", () => {
     });
     ensureCliLauncher(stateDir);
 
-    const runtime = new TaskRuntime({ stateDir });
-    runtimes.push(runtime);
+    const daemon = await startDaemon({ stateDir });
+    if (daemon.alreadyRunning) throw new Error("unexpected running daemon");
+    daemonStops.push(daemon.stop);
+    const runtime = daemon.runtime;
     const url = `https://www.notion.so/acme/Downloads-Spec-${"a".repeat(32)}`;
     const { task } = await runtime.invoke("inv-memory", { url, title: "Downloads Spec | Notion" });
     const sibling = (
@@ -1102,13 +1683,7 @@ describe("PtyManager PTY lifecycle", () => {
     const sideMemory = ensureArtifactMemory(stateDir, sideId, task.scopedKey, task.label);
     appendMemoryEntry(sideMemory, "notes", "Side panel only note about cache headers");
 
-    const manager = new PtyManager({
-      stateDir,
-      runtime,
-      idleTimeoutMs: 500,
-      shellEnv: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
-    });
-    managers.push(manager);
+    const manager = daemon.ptyManager;
     const client = new MessageCollector();
     await manager.attach(client.sink, { taskId: task.taskId, cols: 80, rows: 24 });
     await client.waitForOutput(task.taskId, "CLIP_ADD_EXIT=0", 8000);
@@ -1144,8 +1719,12 @@ describe("PtyManager PTY lifecycle", () => {
     expect(prompt).toContain("Do not repeat dismissed findings");
     expect(prompt).toContain("clip memory add");
 
-    const sharedMemory = fs.readFileSync(memoryMarkdownPath(task.memoryId!, stateDir), "utf8");
-    expect(sharedMemory).toContain("Added from the PTY session");
+    const stored = runtime.store.getTask(task.taskId)!;
+    expect(
+      stored.decisions.some(
+        (d) => d.text === "Added from the PTY session" && d.status === "proposed",
+      ),
+    ).toBe(true);
   }, 15_000);
 
   test("PTY session hides revoked sources, closes on sibling revocation, and refuses revoked attach and memory writes", async () => {
@@ -1251,4 +1830,251 @@ describe("PtyManager PTY lifecycle", () => {
       "Blocked write",
     );
   }, 15_000);
-});
+
+  test("Mac PTY rotation keeps a separate persisted session across background runs", async () => {
+    const stateDir = makeTempDir("clip-pty-rotation-state-");
+    const emptyRoots = makeTempDir("clip-pty-rotation-roots-");
+    const scriptPath = path.join(stateDir, "session-harness.sh");
+    fs.writeFileSync(
+      scriptPath,
+      ["#!/bin/sh", 'echo "SESSION_ID=$1"', "sleep 5"].join("\n"),
+      { encoding: "utf8", mode: 0o755 },
+    );
+    writeUserConfig(stateDir, {
+      harness: "pi",
+      harnessCommand: "/bin/sh",
+      harnessArgs: [scriptPath, "{sessionId}"],
+      repoRoots: [emptyRoots],
+    });
+
+    const piLog = path.join(stateDir, "pi.log");
+    const piEnv: Record<string, string> = {};
+    for (const [key, value] of Object.entries(process.env)) {
+      if (value !== undefined) piEnv[key] = value;
+    }
+    piEnv.FAKE_PI_LOG = piLog;
+    const runtime = new TaskRuntime({
+      stateDir,
+      harnessAdapters: new Map([
+        ["pi", new PiRpcAdapter({ command: [process.execPath, FAKE_PI], env: piEnv, killGraceMs: 500 })],
+      ]),
+    });
+    runtimes.push(runtime);
+    const ptyManager = new PtyManager({
+      stateDir,
+      runtime,
+      idleTimeoutMs: 500,
+      shellEnv: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+    });
+    managers.push(ptyManager);
+    const waitForRun = (runId: string) => {
+      const { promise, resolve, reject } = Promise.withResolvers<void>();
+      const check = () => {
+        const run = runtime.store.getRun(runId);
+        if (!run || run.settledAt === undefined) return;
+        unsubscribe();
+        clearTimeout(timer);
+        resolve();
+      };
+      const unsubscribe = runtime.subscribe(check);
+      const timer = setTimeout(() => {
+        unsubscribe();
+        reject(new Error(`Run stuck: ${JSON.stringify(runtime.store.getRun(runId))}`));
+      }, 5000);
+      check();
+      return promise;
+    };
+
+    const url = `https://www.notion.so/acme/Session-Rotation-${"b".repeat(32)}`;
+    const { task } = await runtime.invoke("inv-rotation", { url, title: "Session Rotation | Notion" });
+    const sibling = (
+      await runtime.invoke("inv-rotation-sibling", {
+        url: "https://acme.atlassian.net/browse/ENG-42",
+        title: "ENG-42: Linked source - Jira",
+      })
+    ).task;
+    linkArtifactToWorkstream(
+      stateDir,
+      { key: task.scopedKey, sessionId: task.memoryId!, label: task.label, kind: task.kind, url: task.returnUrl },
+      "Rotation Launch",
+    );
+    linkArtifactToWorkstream(
+      stateDir,
+      {
+        key: sibling.scopedKey,
+        sessionId: sibling.memoryId!,
+        label: sibling.label,
+        kind: sibling.kind,
+        url: sibling.returnUrl,
+      },
+      "Rotation Launch",
+    );
+
+    const initialRun = await runtime.submitPrompt({
+      submissionId: "rotation-bg-initial",
+      taskId: task.taskId,
+      prompt: "Hello",
+    });
+    await waitForRun(initialRun.runId);
+    const backgroundSession = runtime.store.getTask(task.taskId)!.harnessSessionId!;
+    expect(backgroundSession).toBeTruthy();
+    expect(backgroundSession).not.toBe(keyToSessionId(task.taskId));
+
+    const sessionPattern = /SESSION_ID=([A-Za-z0-9._-]+)/;
+    const first = new MessageCollector();
+    await ptyManager.attach(first.sink, { taskId: task.taskId, cols: 80, rows: 24 });
+    await first.waitForOutput(task.taskId, "SESSION_ID=", 8000);
+    const originalSession = first.outputFor(task.taskId).match(sessionPattern)?.[1];
+    expect(originalSession).toBe(keyToSessionId(task.taskId));
+    expect(originalSession).not.toBe(backgroundSession);
+
+    runtime.revokeSource(sibling.scopedKey);
+    expect(runtime.store.getTask(task.taskId)!.sessionTainted).toBe(true);
+    ptyManager.closeRevoked(sibling.scopedKey);
+
+    const second = new MessageCollector();
+    await ptyManager.attach(second.sink, { taskId: task.taskId, cols: 80, rows: 24 });
+    await second.waitForOutput(task.taskId, "SESSION_ID=", 8000);
+    const rotatedSession = second.outputFor(task.taskId).match(sessionPattern)?.[1];
+    expect(rotatedSession).toBeTruthy();
+    expect(rotatedSession).not.toBe(originalSession);
+    const afterRotate = runtime.store.getTask(task.taskId)!;
+    expect(afterRotate.ptySessionKey).toBe(rotatedSession);
+    expect(afterRotate.sessionTainted).toBe(true);
+    expect(afterRotate.harnessSessionId).toBe(backgroundSession);
+    expect(afterRotate.exposedSources ?? []).toContain(sibling.scopedKey);
+
+    ptyManager.kill(task.taskId);
+    const third = new MessageCollector();
+    await ptyManager.attach(third.sink, { taskId: task.taskId, cols: 80, rows: 24 });
+    await third.waitForOutput(task.taskId, "SESSION_ID=", 8000);
+    expect(third.outputFor(task.taskId).match(sessionPattern)?.[1]).toBe(rotatedSession);
+    ptyManager.kill(task.taskId);
+
+    const cleanRun = await runtime.submitPrompt({
+      submissionId: "rotation-bg-after-revoke",
+      taskId: task.taskId,
+      prompt: "Hello again",
+    });
+    await waitForRun(cleanRun.runId);
+    const afterClean = runtime.store.getTask(task.taskId)!;
+    expect(afterClean.sessionTainted).toBe(false);
+    expect(afterClean.harnessSessionId).not.toBe(backgroundSession);
+    expect(afterClean.ptySessionKey).toBe(rotatedSession);
+    const launches = fs
+      .readFileSync(piLog, "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as { type: string; session: string })
+      .filter((entry) => entry.type === "launch");
+    expect(launches.at(-1)?.session).toBe(afterClean.harnessSessionId);
+
+    const fourth = new MessageCollector();
+    await ptyManager.attach(fourth.sink, { taskId: task.taskId, cols: 80, rows: 24 });
+    await fourth.waitForOutput(task.taskId, "SESSION_ID=", 8000);
+    expect(fourth.outputFor(task.taskId).match(sessionPattern)?.[1]).toBe(rotatedSession);
+  }, 20_000);
+
+  test("Mac CLI memory writes through the daemon keep sources so revocation hides them", async () => {
+    const stateDir = makeTempDir("clip-pty-memory-daemon-state-");
+    const emptyRoots = makeTempDir("clip-pty-memory-daemon-roots-");
+    const scriptPath = path.join(stateDir, "daemon-memory-harness.sh");
+    fs.writeFileSync(
+      scriptPath,
+      [
+        "#!/bin/sh",
+        'clip memory add notes "Mac session note"',
+        'echo "NOTE_EXIT=$?"',
+        'clip memory dismiss "Mac dismissed finding" --reason "checked"',
+        'echo "DISMISS_EXIT=$?"',
+        'clip memory add decisions "Mac session decision" --rationale "from linked ticket"',
+        'echo "DECISION_EXIT=$?"',
+        'echo "MAC_MEMORY_DONE"',
+        "sleep 5",
+      ].join("\n"),
+      { encoding: "utf8", mode: 0o755 },
+    );
+    writeUserConfig(stateDir, {
+      harness: "memory-sh",
+      harnessCommand: "/bin/sh",
+      harnessArgs: [scriptPath],
+      repoRoots: [emptyRoots],
+    });
+    ensureCliLauncher(stateDir);
+
+    const daemon = await startDaemon({ stateDir });
+    if (daemon.alreadyRunning) throw new Error("unexpected running daemon");
+    daemonStops.push(daemon.stop);
+    const { runtime, ptyManager } = daemon;
+    const url = `https://www.notion.so/acme/Mac-Memory-${"c".repeat(32)}`;
+    const { task } = await runtime.invoke("inv-mac-memory", {
+      url,
+      title: "Mac Memory | Notion",
+    });
+    const sibling = (
+      await runtime.invoke("inv-mac-memory-sibling", {
+        url: "https://acme.atlassian.net/browse/ENG-43",
+        title: "ENG-43: Source ticket - Jira",
+      })
+    ).task;
+    linkArtifactToWorkstream(
+      stateDir,
+      { key: task.scopedKey, sessionId: task.memoryId!, label: task.label, kind: task.kind, url: task.returnUrl },
+      "Memory Launch",
+    );
+    linkArtifactToWorkstream(
+      stateDir,
+      {
+        key: sibling.scopedKey,
+        sessionId: sibling.memoryId!,
+        label: sibling.label,
+        kind: sibling.kind,
+        url: sibling.returnUrl,
+      },
+      "Memory Launch",
+    );
+
+    const client = new MessageCollector();
+    await ptyManager.attach(client.sink, { taskId: task.taskId, cols: 80, rows: 24 });
+    await client.waitForOutput(task.taskId, "MAC_MEMORY_DONE", 10_000);
+    const output = client.outputFor(task.taskId);
+    expect(output).toContain("NOTE_EXIT=0");
+    expect(output).toContain("DISMISS_EXIT=0");
+    expect(output).toContain("DECISION_EXIT=0");
+
+    const stored = runtime.store.getTask(task.taskId)!;
+    expect(stored.exposedSources).toContain(sibling.scopedKey);
+    const proposal = stored.decisions.find((d) => d.text === "Mac session decision");
+    expect(proposal?.rationale).toBe("from linked ticket");
+    expect(proposal?.sources).toContain(sibling.scopedKey);
+    runtime.decideDecision(task.taskId, proposal!.id, "accept");
+    const memoryFile = memoryMarkdownPath(task.memoryId!, stateDir);
+    const contents = fs.readFileSync(memoryFile, "utf8");
+    expect(contents).toContain("Mac session note");
+    expect(contents).toContain("Mac dismissed finding");
+    expect(contents).toContain("Mac session decision");
+    const ids = memoryEntryIds(contents);
+    expect(ids.length).toBe(3);
+    for (const id of ids) {
+      expect(runtime.store.memoryEntrySources(id)).toContain(sibling.scopedKey);
+    }
+
+    const viewPath = memoryViewPath(task.memoryId!, stateDir);
+    expect(fs.readFileSync(viewPath, "utf8")).toContain("Mac session note");
+    expect(fs.readFileSync(viewPath, "utf8")).toContain("Mac dismissed finding");
+    expect(fs.readFileSync(viewPath, "utf8")).toContain("Mac session decision");
+
+    runtime.revokeSource(sibling.scopedKey);
+    ptyManager.closeRevoked(sibling.scopedKey);
+    const hiddenView = fs.readFileSync(viewPath, "utf8");
+    expect(hiddenView).not.toContain("Mac session note");
+    expect(hiddenView).not.toContain("Mac dismissed finding");
+    expect(hiddenView).not.toContain("Mac session decision");
+
+    runtime.restoreSource(sibling.scopedKey);
+    const restoredView = fs.readFileSync(viewPath, "utf8");
+    expect(restoredView).toContain("Mac session note");
+    expect(restoredView).toContain("Mac dismissed finding");
+    expect(restoredView).toContain("Mac session decision");
+  }, 15_000);
+ });

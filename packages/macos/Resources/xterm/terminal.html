@@ -179,6 +179,12 @@
             term.paste(text);
           }
         },
+        pasteBracketed(text) {
+          if (typeof text !== "string" || text.length === 0) return false;
+          if (term.modes?.bracketedPasteMode !== true) return false;
+          term.paste(text);
+          return true;
+        },
         reset(gen) {
           generation = typeof gen === "number" ? gen : generation + 1;
           term.reset();

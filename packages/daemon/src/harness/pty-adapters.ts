@@ -9,6 +9,8 @@ export interface ResolvePtyHarnessOptions {
   stateDir: string;
   shellEnv: Record<string, string>;
   taskId: string;
+  /** Persisted harness session key for this task, defaulting to the task id. */
+  sessionKey?: string;
   cwd: string;
   promptFile?: string;
   contextFile?: string;
@@ -98,9 +100,14 @@ export function resolvePtyHarnessCommand(
         ? [...preset.args]
         : []);
 
+  const sessionKey = opts.sessionKey?.trim() || opts.taskId;
   const sessionId =
-    harnessId === "opencode" ? taskIdToOpenCodeSessionId(opts.taskId) : keyToSessionId(opts.taskId);
-  const sessionUuid = taskIdToUuid(opts.taskId);
+    harnessId === "opencode"
+      ? taskIdToOpenCodeSessionId(sessionKey)
+      : sessionKey.startsWith("clip-")
+        ? sessionKey
+        : keyToSessionId(sessionKey);
+  const sessionUuid = taskIdToUuid(sessionKey);
   const initialPrompt = opts.initialPrompt?.trim() ? opts.initialPrompt : undefined;
   const opencodePrompt = initialPrompt
     ? opts.contextFile

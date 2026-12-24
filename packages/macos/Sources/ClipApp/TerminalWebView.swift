@@ -90,6 +90,23 @@ final class TerminalWebView: NSView, WKScriptMessageHandler, WKNavigationDelegat
         webView.evaluateJavaScript("window.clipTerminal?.paste(\(jsonLiteral))", completionHandler: nil)
     }
 
+    /// Pastes only when the harness has enabled bracketed paste; reports whether the page accepted it.
+    func pasteBracketed(_ text: String, completion: @escaping @MainActor (Bool) -> Void) {
+        guard isReady, !text.isEmpty else {
+            completion(false)
+            return
+        }
+        guard let encoded = try? JSONEncoder().encode(text),
+              let jsonLiteral = String(data: encoded, encoding: .utf8)
+        else {
+            completion(false)
+            return
+        }
+        webView.evaluateJavaScript("window.clipTerminal?.pasteBracketed(\(jsonLiteral))") { result, error in
+            completion(error == nil && (result as? Bool) == true)
+        }
+    }
+
     func reset() {
         writeGeneration += 1
         pendingWrites.removeAll()
