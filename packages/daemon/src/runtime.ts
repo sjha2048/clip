@@ -164,6 +164,7 @@ export class TaskRuntime {
   private readonly snapshots = new Map<string, SourceSnapshot>();
   /** Runs with a process. These objects are authoritative until the run ends. */
   private readonly live = new Map<string, TaskRun>();
+  private readonly starts = new Set<Promise<void>>();
   private readonly flushTimers = new Map<string, Timer>();
   private readonly unsubscribers: Array<() => void>;
 
@@ -204,6 +205,7 @@ export class TaskRuntime {
     this.flushTimers.clear();
     for (const run of this.live.values()) this.store.upsertRun(run);
     await Promise.all(Array.from(this.adapters.rpc.values(), (adapter) => adapter.shutdownAll()));
+    await Promise.all(this.starts);
     this.store.close();
   }
 
@@ -908,7 +910,9 @@ export class TaskRuntime {
     this.live.set(run.runId, run);
 
     const env = this.runEnv(task, run, snapshot, { contextFile, memoryFile, repoRoot, worktree });
-    void this.start(adapter, run, `${brief.text}\n\n---\n\nThe user's request:\n${prompt}`, promptFile, env);
+    const started = this.start(adapter, run, `${brief.text}\n\n---\n\nThe user's request:\n${prompt}`, promptFile, env);
+    this.starts.add(started);
+    void started.finally(() => this.starts.delete(started));
     return run;
   }
 
