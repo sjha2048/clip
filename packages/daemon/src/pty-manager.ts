@@ -12,7 +12,8 @@ import {
 } from "@clip/shared";
 import { resolveShellEnv } from "./config.ts";
 import { resolvePtyHarnessCommand } from "./harness/pty-adapters.ts";
-import { bareKey, linkedKey, withoutProfile } from "./identity.ts";
+import { artifactDirId, bareKey, linkedKey, withoutProfile } from "./identity.ts";
+import { terminalId } from "./memory.ts";
 import {
   artifactDir,
   contextMarkdownPath,
@@ -20,9 +21,11 @@ import {
   promptFilePath,
   workspaceDir,
 } from "./paths.ts";
+import { getPinnedRepo } from "./pins.ts";
 import { matchLocalRepo } from "./repo-match.ts";
 import type { TaskRuntime } from "./runtime.ts";
 import { chunkUtf8, type ClientSink } from "./sessions.ts";
+import { ensurePrWorktree, type EnsurePrWorktreeResult } from "./worktrees.ts";
 
 export interface PtyAttachRequest {
   taskId: string;
@@ -445,18 +448,40 @@ export class PtyManager {
 
     const url = msg.url ?? snapshot?.url ?? task?.returnUrl;
     const title = msg.title ?? snapshot?.title ?? task?.label ?? taskId;
-    const artifact = url ? parseArtifact(url, title) : undefined;
+    const parsedArtifact = url ? parseArtifact(url, title) : undefined;
+    const artifact = parsedArtifact ?? snapshot?.artifact;
+    const scopedKey =
+      task?.scopedKey ?? parsedArtifact?.key ?? artifact?.scopedKey ?? artifact?.key;
+    const isGithubPr = artifact?.kind === "github-pr";
+    const prRepo = isGithubPr ? artifact?.repo : undefined;
+    const prNumber = isGithubPr ? artifact?.number : undefined;
 
     const matchedRepo = artifact?.repo
       ? matchLocalRepo(artifact.repo, this.stateDir)
       : undefined;
+    const pinnedRepo =
+      isGithubPr && scopedKey ? getPinnedRepo(this.stateDir, scopedKey) : undefined;
     const repoRoot =
-      matchedRepo ?? (isExistingDir(task?.repoRoot) ? task.repoRoot : undefined);
+      pinnedRepo ?? matchedRepo ?? (isExistingDir(task?.repoRoot) ? task.repoRoot : undefined);
+
+    let worktree: EnsurePrWorktreeResult | undefined;
+    let worktreeId: string | undefined;
+    if (isGithubPr && prRepo && prNumber !== undefined && repoRoot && scopedKey) {
+      worktreeId = terminalId(this.stateDir, artifactDirId(scopedKey));
+      worktree = ensurePrWorktree({
+        stateDir: this.stateDir,
+        sessionId: worktreeId,
+        repoRoot,
+        prNumber,
+      });
+    }
 
     const isWorkspaceBacked = !msg.cwd && !repoRoot;
-    const cwd = msg.cwd
-      ? path.resolve(msg.cwd)
-      : repoRoot ?? workspaceDir(safeId, this.stateDir);
+    const cwd = worktree
+      ? worktree.path
+      : msg.cwd
+        ? path.resolve(msg.cwd)
+        : repoRoot ?? workspaceDir(safeId, this.stateDir);
     ensureDir(cwd);
 
     const { contextFile, promptFile } = this.writeBindingFiles({
@@ -466,6 +491,8 @@ export class PtyManager {
       url,
       title,
       repoRoot,
+      worktreePath: worktree?.path,
+      worktreeNote: worktree?.note,
       artifactKind: artifact?.kind,
       prNumber: artifact?.number,
       repoLabel: artifact?.repo ? `${artifact.repo.owner}/${artifact.repo.repo}` : undefined,
@@ -492,6 +519,20 @@ export class PtyManager {
     if (url) resolved.env.CLIP_PAGE_URL = url;
     if (title) resolved.env.CLIP_PAGE_TITLE = title;
     if (repoRoot) resolved.env.CLIP_REPO_ROOT = repoRoot;
+    if (isGithubPr && prRepo && prNumber !== undefined && scopedKey) {
+      resolved.env.CLIP_ARTIFACT_KEY = scopedKey;
+      resolved.env.CLIP_ARTIFACT_KIND = "github-pr";
+      resolved.env.CLIP_PR_HOST = prRepo.host;
+      resolved.env.CLIP_PR_OWNER = prRepo.owner;
+      resolved.env.CLIP_PR_REPO = prRepo.repo;
+      resolved.env.CLIP_PR_NUMBER = String(prNumber);
+      if (worktree) {
+        if (worktreeId) resolved.env.CLIP_WORKTREE_ID = worktreeId;
+        resolved.env.CLIP_WORKTREE_PATH = worktree.path;
+        if (worktree.headRef) resolved.env.CLIP_PR_BRANCH = worktree.headRef;
+        else delete resolved.env.CLIP_PR_BRANCH;
+      }
+    }
 
     this.runtime?.markPtySession(taskId, {
       harnessId: resolved.harnessId,
@@ -608,6 +649,8 @@ export class PtyManager {
     url?: string;
     title: string;
     repoRoot?: string;
+    worktreePath?: string;
+    worktreeNote?: string;
     artifactKind?: string;
     prNumber?: number;
     repoLabel?: string;
@@ -633,6 +676,8 @@ export class PtyManager {
     if (info.repoLabel) lines.push(`Repository: ${info.repoLabel}`);
     if (info.prNumber) lines.push(`Number: #${info.prNumber}`);
     if (info.repoRoot) lines.push(`Local repo: ${info.repoRoot}`);
+    if (info.worktreePath) lines.push(`Worktree: ${info.worktreePath}`);
+    if (info.worktreeNote) lines.push("", info.worktreeNote);
     if (info.selection?.trim()) {
       lines.push("", "## Selection", "", info.selection.trim());
     }
@@ -658,7 +703,12 @@ export class PtyManager {
       `Active page context for "${info.title}" is available in ${contextFile}.`,
     ];
     if (info.url) promptLines.push(`Page URL: ${info.url}`);
-    if (info.repoRoot) promptLines.push(`Working directory is local git repo: ${info.repoRoot}`);
+    if (info.worktreePath) {
+      promptLines.push(`Working directory is PR worktree: ${info.worktreePath}`);
+      if (info.repoRoot) promptLines.push(`Primary checkout: ${info.repoRoot}`);
+    } else if (info.repoRoot) {
+      promptLines.push(`Working directory is local git repo: ${info.repoRoot}`);
+    }
     if (info.memoryFile) {
       promptLines.push(
         `Persistent artifact memory ($CLIP_MEMORY_FILE): ${info.memoryFile}`,
