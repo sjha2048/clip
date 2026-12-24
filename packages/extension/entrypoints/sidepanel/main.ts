@@ -7,6 +7,7 @@ import {
   type Artifact,
   type HarnessDescriptor,
   type LocalRepoDescriptor,
+  type ModelState,
   type PageContext,
   type PendingApproval,
   type PrThread,
@@ -108,6 +109,7 @@ const threadsCloseBtn = requireElement<HTMLButtonElement>("btn-threads-close");
 const threadsListEl = requireElement<HTMLDivElement>("threads-list");
 const repoSelectEl = requireElement<HTMLSelectElement>("repo-select");
 const harnessSelectEl = requireElement<HTMLSelectElement>("harness-select");
+const modelSelectEl = requireElement<HTMLSelectElement>("model-select");
 const restartBtn = requireElement<HTMLButtonElement>("btn-restart");
 const reconnectBtn = requireElement<HTMLButtonElement>("btn-reconnect");
 const bannerEl = requireElement<HTMLElement>("banner");
@@ -220,7 +222,6 @@ darkQuery.addEventListener("change", (event) => {
   term.options.theme = event.matches ? DARK_THEME : LIGHT_THEME;
 });
 
-const HARNESS_STORAGE_KEY = "clip.harness";
 const PENDING_SELECTION_KEY = "clip.pendingSelection";
 const SELECTION_MAX_AGE_MS = 30_000;
 
@@ -253,27 +254,11 @@ let pendingFullSync = false;
 sessionLabelEl.textContent = currentArtifact.label;
 sessionLabelEl.title = currentArtifact.label;
 
-function readSavedHarness(): string | undefined {
-  try {
-    const val = window.localStorage.getItem(HARNESS_STORAGE_KEY);
-    return val && val.length > 0 ? val : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-function saveHarness(id: string): void {
-  try {
-    window.localStorage.setItem(HARNESS_STORAGE_KEY, id);
-  } catch {
-    // Ignore storage failures.
-  }
-}
-
 const NEW_WORKSTREAM_VALUE = "__new__";
 
-let activeHarness: string = readSavedHarness() ?? DEFAULT_HARNESS.name;
+let activeHarness: string = DEFAULT_HARNESS.name;
 let knownHarnesses: HarnessDescriptor[] = [{ id: activeHarness, label: activeHarness }];
+let modelState: ModelState | undefined;
 let knownRepos: LocalRepoDescriptor[] = [];
 let activeRepoRoot: string | undefined;
 let knownWorkstreams: WorkstreamInfo[] = [];
@@ -589,6 +574,51 @@ function renderHarnessOptions(list: HarnessDescriptor[], selectedId: string): vo
 }
 
 renderHarnessOptions(knownHarnesses, activeHarness);
+function modelRows(state: ModelState): string[] {
+  const byHarness = state.modelsByHarness?.[activeHarness] ?? state.models;
+  const rows: string[] = [];
+  for (const provider of state.approvedProviders) {
+    const entry = byHarness.find((m) => m.provider === provider.id);
+    for (const model of entry?.models ?? []) rows.push(`${provider.id}/${model}`);
+  }
+  return rows;
+}
+
+function renderModelOptions(state: ModelState): void {
+  modelState = state;
+  const rows = modelRows(state);
+  const selected =
+    ptyModelSelector ??
+    state.effective?.selector ??
+    state.saved.model ??
+    rows[0] ??
+    "";
+  const opts = rows.map((selector) => {
+    const opt = document.createElement("option");
+    opt.value = selector;
+    opt.textContent = selector;
+    return opt;
+  });
+  if (selected && !rows.includes(selected)) {
+    const opt = document.createElement("option");
+    opt.value = selected;
+    opt.textContent = selected;
+    opts.unshift(opt);
+  }
+  if (opts.length === 0) {
+    const opt = document.createElement("option");
+    opt.value = "";
+    opt.textContent = state.reason ? "No approved model" : "Loading models…";
+    opts.push(opt);
+  }
+  modelSelectEl.replaceChildren(...opts);
+  modelSelectEl.value = selected;
+  modelSelectEl.disabled = isDisconnectedOrConnecting() || rows.length === 0;
+  modelSelectEl.title = state.reason ?? "";
+}
+
+let ptyModelSelector: string | undefined;
+
 
 let reconnectAttempt = 0;
 let reconnectTimer: number | null = null;
@@ -712,6 +742,7 @@ function setState(state: PanelState, exitCode?: number): void {
   workstreamSelectEl.disabled = inactive;
   repoSelectEl.disabled = inactive;
   harnessSelectEl.disabled = inactive;
+  modelSelectEl.disabled = inactive || !modelState || modelRows(modelState).length === 0;
   const currentPending = activeApprovals.find((a) => a.status === "pending");
   const approvalBusy =
     inactive || !currentPending || approvalDecidingId === currentPending.id;
@@ -782,6 +813,7 @@ function handleServerMessage(msg: ServerMessage): void {
       hideBanner();
 
       activeHarness = msg.session.harness;
+      ptyModelSelector = msg.session.modelSelector;
       activeRepoRoot = msg.session.repoRoot;
       activeWorkstreamId = msg.session.workstream;
       wtRemoving = false;
@@ -854,11 +886,26 @@ function handleServerMessage(msg: ServerMessage): void {
     case "harnesses": {
       const valid = msg.harnesses.some((h) => h.id === activeHarness);
       const selected = valid ? activeHarness : msg.defaultHarness;
-      if (!valid && selected) {
-        activeHarness = selected;
-        saveHarness(selected);
-      }
+      if (!valid && selected) activeHarness = selected;
       renderHarnessOptions(msg.harnesses, selected);
+      return;
+    }
+
+    case "model_state": {
+      const state = msg.state;
+      modelState = state;
+      const installed = state.harnesses;
+      const attachedHarness = activeHarness;
+      const valid = installed.some((h) => h.id === attachedHarness);
+      if (!valid) {
+        activeHarness =
+          state.effective?.harness ??
+          state.saved.harness ??
+          installed[0]?.id ??
+          attachedHarness;
+      }
+      renderHarnessOptions(installed.length > 0 ? installed : knownHarnesses, activeHarness);
+      renderModelOptions(state);
       return;
     }
 
@@ -1002,6 +1049,7 @@ async function connect(): Promise<void> {
   client.connect();
   if (client.connected) {
     client.send({ type: "harnesses" });
+    client.send({ type: "model_state" });
     client.send({ type: "repos" });
     client.send({ type: "workstreams" });
     client.send({
@@ -1009,7 +1057,6 @@ async function connect(): Promise<void> {
       key: currentArtifact.key,
       cols,
       rows,
-      harness: readSavedHarness(),
       artifact: currentArtifact,
       context: currentContext,
     });
@@ -1048,7 +1095,6 @@ async function syncActiveTab(forceContextOnly = false): Promise<void> {
         key: currentArtifact.key,
         cols,
         rows,
-        harness: readSavedHarness(),
         artifact: currentArtifact,
         context: currentContext,
       });
@@ -1255,8 +1301,8 @@ harnessSelectEl.addEventListener("change", () => {
   if (!nextHarness || nextHarness === activeHarness) return;
   harnessSelectEl.blur();
   activeHarness = nextHarness;
-  saveHarness(nextHarness);
   if (!client.connected) return;
+  client.send({ type: "set_model_choice", harness: nextHarness });
   const { cols, rows } = fitTerminal();
   lastSentCols = cols;
   lastSentRows = rows;
@@ -1271,6 +1317,15 @@ harnessSelectEl.addEventListener("change", () => {
     artifact: currentArtifact,
     context: currentContext,
   });
+  term.focus();
+});
+
+modelSelectEl.addEventListener("change", () => {
+  const selector = modelSelectEl.value;
+  if (!selector || !selector.includes("/")) return;
+  modelSelectEl.blur();
+  if (!client.connected) return;
+  client.send({ type: "set_model_choice", model: selector });
   term.focus();
 });
 

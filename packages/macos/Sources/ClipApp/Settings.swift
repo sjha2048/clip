@@ -17,19 +17,21 @@ final class SettingsController: NSObject, NSWindowDelegate {
     private var resetButton: ActionButton!
     private var installButton: ActionButton!
     private var removeButton: ActionButton!
+    var daemon: DaemonSending?
     private let harnessPopup = NSPopUpButton()
-    private let harnessCommandField = NSTextField()
-    private let harnessArgsField = NSTextField()
+    private let modelPopup = NSPopUpButton()
+    private let modelReasonLabel = Views.wrapping(11.5, color: .secondaryLabelColor, lines: 4)
     private let repoRootsField = NSTextField()
     private var saveHarnessButton: ActionButton!
     private let harnessSavedLabel = Views.label(12, weight: .medium, color: .secondaryLabelColor)
 
-    private static let defaultHarness = "omp"
-    private static let builtInHarnesses = ["omp", "pi", "opencode"]
     private static let defaultRepoRoots = ["~/Desktop", "~/code", "~/work"]
 
-    private var initialHarness = SettingsController.defaultHarness
-    private var initialArgsString = ""
+    private var modelState: ModelStateInfo?
+    private var harnessIds: [String] = []
+    private var modelSelectors: [String] = []
+    private var selectedHarnessId = ""
+    private var selectedModelSelector = ""
     private var initialRepoRootsString = ""
     private var hadRepoRootsKey = false
 
@@ -108,20 +110,18 @@ final class SettingsController: NSObject, NSWindowDelegate {
             section.addArrangedSubview(Views.row([installButton, removeButton]))
         }
         Views.add(companionStatus, to: section, width: width)
-        heading("Harness")
-        note("CLI coding harness launched in the overlay terminal, and local directories searched for matching git repositories.")
+        heading("Harness and model")
+        note("Harness and model for new sessions. Only installed harnesses and approved providers are offered.")
 
         harnessPopup.removeAllItems()
-        harnessPopup.addItems(withTitles: Self.builtInHarnesses)
-        harnessPopup.widthAnchor.constraint(equalToConstant: 140).isActive = true
+        harnessPopup.widthAnchor.constraint(equalToConstant: 160).isActive = true
+        harnessPopup.target = self
+        harnessPopup.action = #selector(harnessChanged)
 
-        harnessCommandField.placeholderString = "Optional custom binary path"
-        harnessCommandField.font = .systemFont(ofSize: 12)
-        harnessCommandField.widthAnchor.constraint(equalToConstant: width).isActive = true
-
-        harnessArgsField.placeholderString = "Optional custom args"
-        harnessArgsField.font = .systemFont(ofSize: 12)
-        harnessArgsField.widthAnchor.constraint(equalToConstant: width).isActive = true
+        modelPopup.removeAllItems()
+        modelPopup.widthAnchor.constraint(equalToConstant: 330).isActive = true
+        modelPopup.target = self
+        modelPopup.action = #selector(modelChanged)
 
         repoRootsField.placeholderString = "~/Desktop, ~/code, ~/work"
         repoRootsField.font = .systemFont(ofSize: 12)
@@ -132,17 +132,17 @@ final class SettingsController: NSObject, NSWindowDelegate {
 
         let harnessLabel = Views.label(12, weight: .medium, color: .labelColor)
         harnessLabel.stringValue = "Harness:"
+        harnessLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
         section.addArrangedSubview(Views.row([harnessLabel, harnessPopup]))
 
-        let cmdLabel = Views.label(11.5, weight: .regular, color: .secondaryLabelColor)
-        cmdLabel.stringValue = "Custom binary path"
-        section.addArrangedSubview(cmdLabel)
-        section.addArrangedSubview(harnessCommandField)
+        let modelLabel = Views.label(12, weight: .medium, color: .labelColor)
+        modelLabel.stringValue = "Model:"
+        modelLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        section.addArrangedSubview(Views.row([modelLabel, modelPopup]))
 
-        let argsLabel = Views.label(11.5, weight: .regular, color: .secondaryLabelColor)
-        argsLabel.stringValue = "Custom args"
-        section.addArrangedSubview(argsLabel)
-        section.addArrangedSubview(harnessArgsField)
+        Views.add(modelReasonLabel, to: section, width: width)
+        modelReasonLabel.stringValue = ""
+        modelReasonLabel.isHidden = true
 
         let rootsLabel = Views.label(11.5, weight: .regular, color: .secondaryLabelColor)
         rootsLabel.stringValue = "Local repo roots (comma-separated)"
@@ -173,9 +173,92 @@ final class SettingsController: NSObject, NSWindowDelegate {
 
     private func refresh() {
         loadHarnessConfig()
+        if let state = modelState {
+            applyModelState(state)
+        } else {
+            daemon?.send(.modelState(refresh: true))
+        }
         display(
             shortcut: hotKey.shortcut, status: hotKey.status,
             extensionSetUp: UserDefaults.standard.string(forKey: Self.companionKey) != nil)
+    }
+
+    func updateModelState(_ state: ModelStateInfo) {
+        modelState = state
+        applyModelState(state)
+        if let window { fit(window) }
+    }
+
+    private func applyModelState(_ state: ModelStateInfo) {
+        let installed = state.harnesses
+        harnessIds = installed.map(\.id)
+        harnessPopup.removeAllItems()
+        harnessPopup.addItems(withTitles: installed.map(\.label))
+        let wantedHarness = state.saved.harness
+            ?? state.effective?.harness
+            ?? installed.first?.id
+            ?? ""
+        let harnessIndex = harnessIds.firstIndex(of: wantedHarness) ?? (installed.isEmpty ? -1 : 0)
+        if harnessIndex >= 0 {
+            harnessPopup.selectItem(at: harnessIndex)
+            selectedHarnessId = harnessIds[harnessIndex]
+        } else {
+            selectedHarnessId = wantedHarness
+        }
+        populateModelPopup(
+            harness: selectedHarnessId,
+            preferred: state.saved.model
+                ?? (state.effective?.harness == selectedHarnessId ? state.effective?.selector : nil))
+        let reason = state.reason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        modelReasonLabel.stringValue = reason
+        modelReasonLabel.isHidden = reason.isEmpty
+        harnessSavedLabel.stringValue = ""
+    }
+
+    private func populateModelPopup(harness: String, preferred: String?) {
+        guard let state = modelState else { return }
+        let models = state.modelsByHarness?[harness]
+            ?? (state.effective?.harness == harness ? state.models : [])
+        var rows: [String] = []
+        for provider in state.approvedProviders {
+            let entry = models.first(where: { $0.provider == provider.id })
+            for model in entry?.models ?? [] {
+                rows.append("\(provider.id)/\(model)")
+            }
+        }
+        modelSelectors = rows
+        modelPopup.removeAllItems()
+        if rows.isEmpty {
+            modelPopup.addItem(withTitle: state.reason ?? "No approved models")
+            modelPopup.isEnabled = false
+            selectedModelSelector = preferred ?? state.effective?.selector ?? state.saved.model ?? ""
+            return
+        }
+        modelPopup.isEnabled = true
+        modelPopup.addItems(withTitles: rows)
+        let target = preferred.flatMap { rows.contains($0) ? $0 : nil }
+            ?? state.effective.flatMap { $0.harness == harness && rows.contains($0.selector) ? $0.selector : nil }
+            ?? rows[0]
+        if let idx = rows.firstIndex(of: target) {
+            modelPopup.selectItem(at: idx)
+        }
+        selectedModelSelector = modelSelectors[max(0, modelPopup.indexOfSelectedItem)]
+    }
+
+    @objc private func harnessChanged() {
+        let idx = harnessPopup.indexOfSelectedItem
+        guard idx >= 0, idx < harnessIds.count else { return }
+        selectedHarnessId = harnessIds[idx]
+        let preferred = modelState?.saved.harness == selectedHarnessId ? modelState?.saved.model : nil
+        populateModelPopup(harness: selectedHarnessId, preferred: preferred)
+        harnessSavedLabel.stringValue = ""
+    }
+
+    @objc private func modelChanged() {
+        let idx = modelPopup.indexOfSelectedItem
+        guard idx >= 0, idx < modelSelectors.count else { return }
+        selectedModelSelector = modelSelectors[idx]
+        harnessSavedLabel.stringValue = ""
     }
 
     private func display(shortcut: Shortcut, status: HotKeyController.Status, extensionSetUp: Bool) {
@@ -203,9 +286,7 @@ final class SettingsController: NSObject, NSWindowDelegate {
     func snapshotView() -> NSView {
         let window = window ?? makeWindow()
         self.window = window
-        harnessPopup.selectItem(withTitle: Self.defaultHarness)
-        harnessCommandField.stringValue = ""
-        harnessArgsField.stringValue = ""
+        if let state = modelState { applyModelState(state) }
         repoRootsField.stringValue = Self.defaultRepoRoots.joined(separator: ", ")
         harnessSavedLabel.stringValue = ""
         display(shortcut: .standard, status: .registered, extensionSetUp: false)
@@ -217,31 +298,11 @@ final class SettingsController: NSObject, NSWindowDelegate {
     }
 
     private func loadHarnessConfig() {
-        var selectedHarness = Self.defaultHarness
-        var command = ""
-        var args = ""
         var roots = Self.defaultRepoRoots
         var hasRepoRootsKey = false
 
         if let data = try? Data(contentsOf: configFileURL),
            let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
-            if let harness = dict["harness"] as? String, !harness.isEmpty {
-                selectedHarness = harness
-            } else if let harnessObj = dict["harness"] as? [String: Any] {
-                if let id = harnessObj["id"] as? String, !id.isEmpty {
-                    selectedHarness = id
-                } else if let name = harnessObj["name"] as? String, !name.isEmpty {
-                    selectedHarness = name
-                }
-            } else if let def = dict["defaultHarness"] as? String, !def.isEmpty {
-                selectedHarness = def
-            }
-            if let cmd = dict["harnessCommand"] as? String {
-                command = cmd
-            }
-            if let argList = dict["harnessArgs"] as? [String] {
-                args = Self.formatArgs(argList)
-            }
             if dict["repoRoots"] != nil {
                 hasRepoRootsKey = true
                 if let rootList = dict["repoRoots"] as? [String], !rootList.isEmpty {
@@ -249,19 +310,8 @@ final class SettingsController: NSObject, NSWindowDelegate {
                 }
             }
         }
-
-        if harnessPopup.indexOfItem(withTitle: selectedHarness) == -1 {
-            harnessPopup.addItem(withTitle: selectedHarness)
-        }
-        harnessPopup.selectItem(withTitle: selectedHarness)
-        harnessCommandField.stringValue = command
-        harnessArgsField.stringValue = args
         let rootsString = roots.joined(separator: ", ")
         repoRootsField.stringValue = rootsString
-        harnessSavedLabel.stringValue = ""
-
-        initialHarness = selectedHarness
-        initialArgsString = args
         initialRepoRootsString = rootsString
         hadRepoRootsKey = hasRepoRootsKey
     }
@@ -273,53 +323,40 @@ final class SettingsController: NSObject, NSWindowDelegate {
             dict = existing
         }
 
-        let selectedHarness = harnessPopup.titleOfSelectedItem ?? Self.defaultHarness
-        let hasLegacyObjectHarness = dict["harness"] is [String: Any]
-        if selectedHarness != initialHarness || !hasLegacyObjectHarness {
-            dict["harness"] = selectedHarness
-        }
-
-        let cmd = harnessCommandField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        if cmd.isEmpty {
-            dict.removeValue(forKey: "harnessCommand")
-        } else {
-            dict["harnessCommand"] = cmd
-        }
-
-        let argsString = harnessArgsField.stringValue
-        if argsString != initialArgsString {
-            let args = Self.splitArgs(argsString)
-            if args.isEmpty {
-                dict.removeValue(forKey: "harnessArgs")
-            } else {
-                dict["harnessArgs"] = args
-            }
-        }
-
         let rootsString = repoRootsField.stringValue
-        if rootsString != initialRepoRootsString || hadRepoRootsKey {
-            let roots = rootsString
-                .split(separator: ",")
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty }
-            if roots.isEmpty {
-                dict.removeValue(forKey: "repoRoots")
-            } else {
-                dict["repoRoots"] = roots
-            }
+        let roots = rootsString
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if roots.isEmpty {
+            dict.removeValue(forKey: "repoRoots")
+        } else {
+            dict["repoRoots"] = roots
         }
-
+        let selectedHarness = selectedHarnessId.isEmpty ? harnessIds.first ?? "" : selectedHarnessId
+        let selectedModel = selectedModelSelector
+        if daemon == nil {
+            if !selectedHarness.isEmpty { dict["harness"] = selectedHarness }
+            if !selectedModel.isEmpty { dict["model"] = selectedModel }
+        }
         do {
             try FileManager.default.createDirectory(at: ClipPaths.stateDir, withIntermediateDirectories: true)
             let data = try JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys])
             try data.write(to: configFileURL, options: .atomic)
-            initialHarness = selectedHarness
-            initialArgsString = argsString
             initialRepoRootsString = rootsString
             hadRepoRootsKey = dict["repoRoots"] != nil
-            harnessSavedLabel.stringValue = "Saved"
+            harnessSavedLabel.stringValue = "Saving…"
         } catch {
             harnessSavedLabel.stringValue = "Save failed"
+            return
+        }
+        if let daemon {
+            daemon.send(.setModelChoice(harness: selectedHarness.isEmpty ? nil : selectedHarness,
+                                        model: selectedModel.isEmpty ? nil : selectedModel)) { [weak self] ok in
+                self?.harnessSavedLabel.stringValue = ok ? "Saved" : "Save failed"
+            }
+        } else {
+            harnessSavedLabel.stringValue = "Saved"
         }
     }
 

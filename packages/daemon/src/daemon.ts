@@ -4,6 +4,8 @@ import { isClientMessage, type ClientMessage, type ServerMessage } from "@clip/s
 import { loadHarnessCatalog, loadRunMode, resolveShellEnv } from "./config.ts";
 import { PiTerminalAdapter, type HarnessAdapter } from "./harness/index.ts";
 import { refreshHostLauncher } from "./install-host.ts";
+import { ModelStateController } from "./model-state.ts";
+import type { HarnessLaunchOverrides } from "./model-launch.ts";
 import { DaemonLock } from "./lock.ts";
 import { ensureDir, getStateDir, pidPath, socketPath } from "./paths.ts";
 import { PtyManager } from "./pty-manager.ts";
@@ -84,6 +86,10 @@ export interface StartDaemonOptions {
   registerSignals?: boolean;
   /** Replaces the installed agents, for tests. */
   harnessAdapters?: Map<string, HarnessAdapter>;
+  /** Test-only legacy harness injection. Production leaves this unset. */
+  modelLaunch?: HarnessLaunchOverrides;
+  /** Explicit environment, for tests; production resolves the login shell. */
+  shellEnv?: Record<string, string>;
 }
 
 export type StartDaemonResult =
@@ -126,23 +132,34 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<StartD
 
   fs.writeFileSync(pidFile, `${process.pid}\n`, { mode: 0o600 });
 
-  const manager = new SessionManager(stateDir);
+  const env = opts.shellEnv ?? resolveShellEnv();
+  const manager = new SessionManager(stateDir, undefined, opts.modelLaunch, env);
   refreshHostLauncher(stateDir);
-
-  const env = resolveShellEnv();
+  const modelState = new ModelStateController(stateDir, env);
   const pi = loadHarnessCatalog(stateDir, env).harnesses.find((h) => h.id === "pi")?.command;
-  const piOptions = { env, executablePath: pi && pi !== "pi" ? pi : undefined };
+  const piOptions = {
+    env,
+    executablePath: pi && pi !== "pi" ? pi : undefined,
+    ...(opts.modelLaunch ? { modelLaunch: opts.modelLaunch } : {}),
+  };
   const runtime = new TaskRuntime({
     stateDir,
     harnessAdapters: opts.harnessAdapters,
     terminalAdapters: new Map([["pi", new PiTerminalAdapter(manager, piOptions)]]),
     defaultMode: loadRunMode(stateDir),
     piOptions,
+    shellEnv: env,
   });
   manager.access = () => runtime.store.access();
-  const ptyManager = new PtyManager({ stateDir, runtime });
+  const ptyManager = new PtyManager({
+    stateDir,
+    runtime,
+    shellEnv: env,
+    ...(opts.modelLaunch ? { modelLaunch: opts.modelLaunch } : {}),
+  });
   const subscriptions = new Map<ClientSink, () => void>();
   const ptySubscriptions = new Map<ClientSink, () => void>();
+  const clients = new Set<ClientSink>();
 
   /** Reply to one request, tagging failures so the client can match them. */
   const respond = async (
@@ -158,6 +175,7 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<StartD
   };
 
   const closeClient = (sink: ClientSink): void => {
+    clients.delete(sink);
     manager.detachAll(sink);
     ptyManager.detachAll(sink);
     runtime.companions.unregister(sink);
@@ -314,6 +332,21 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<StartD
         break;
       case "harnesses":
         sink({ type: "harnesses", ...manager.listHarnesses() });
+        break;
+      case "model_state":
+        void respond(sink, {}, async () => ({
+          type: "model_state",
+          state: await modelState.refresh(msg.refresh === true),
+        }));
+        break;
+      case "set_model_choice":
+        void respond(sink, {}, async () => {
+          const state = await modelState.setChoice({ harness: msg.harness, model: msg.model });
+          for (const client of clients) {
+            if (client !== sink) client({ type: "model_state", state });
+          }
+          return { type: "model_state", state };
+        });
         break;
       case "repos":
         sink({ type: "repos", repos: manager.listRepos() });
@@ -484,7 +517,8 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<StartD
               nl = state.buffer.indexOf("\n");
               continue;
             }
-            handleMessage(state.sink, parsed);
+            clients.add(state.sink);
+        handleMessage(state.sink, parsed);
           }
           nl = state.buffer.indexOf("\n");
         }

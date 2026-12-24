@@ -10,7 +10,7 @@ import { appendMemoryEntry, ensureArtifactMemory, recordVisitAndComputeDelta } f
 import { configPath, memoryMarkdownPath, memoryViewPath, socketPath } from "../src/paths.ts";
 import { setPinnedRepo } from "../src/pins.ts";
 import { TaskRuntime } from "../src/runtime.ts";
-import { SessionManager } from "../src/sessions.ts";
+import { SessionManager, type ClientSink } from "../src/sessions.ts";
 import type { SourceCaptureInput } from "../src/sources/index.ts";
 import { linkArtifactToWorkstream } from "../src/workstreams.ts";
 
@@ -34,7 +34,7 @@ let submissions = 0;
 function openRuntime(): TaskRuntime {
   return new TaskRuntime({
     stateDir,
-    harnessAdapters: new Map([["pi", new PiRpcAdapter({ command: [process.execPath, FAKE_PI], killGraceMs: 500 })]]),
+    harnessAdapters: new Map([["pi", new PiRpcAdapter({ command: [process.execPath, FAKE_PI], killGraceMs: 500, modelLaunch: { testOnlyUnrestricted: true } })]]),
   });
 }
 
@@ -91,7 +91,10 @@ beforeEach(() => {
   stateDir = path.join(root, "state");
   fs.mkdirSync(stateDir);
   // Keeps checkout matching away from the developer's own repositories.
-  fs.writeFileSync(configPath(stateDir), JSON.stringify({ repoRoots: [path.join(root, "repos")] }));
+  fs.writeFileSync(
+    configPath(stateDir),
+    JSON.stringify({ harness: "pi", repoRoots: [path.join(root, "repos")] }),
+  );
   process.env.CLIP_SKIP_SHELL_ENV = "1";
   process.env.FAKE_PI_LOG = path.join(root, "pi.log");
   runtime = openRuntime();
@@ -294,6 +297,122 @@ describe("runs", () => {
   const prA: SourceCaptureInput = { url: "https://github.com/acme/web/pull/1", structured: { description: "ALPHA-SECRET" } };
   const prB: SourceCaptureInput = { url: "https://github.com/acme/web/pull/2", structured: { description: "BETA" } };
 
+  test("background runs choose an installed harness that has the mode adapter", async () => {
+    await runtime.shutdown();
+    const binDir = path.join(root, "bin");
+    fs.mkdirSync(binDir, { recursive: true });
+    for (const name of ["opencode", "omp", "pi"]) {
+      fs.writeFileSync(path.join(binDir, name), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    }
+    fs.writeFileSync(configPath(stateDir), JSON.stringify({ repoRoots: [path.join(root, "repos")] }), "utf8");
+    runtime = new TaskRuntime({
+      stateDir,
+      shellEnv: { ...process.env, PATH: `${binDir}${path.delimiter}${process.env.PATH ?? "/usr/bin:/bin"}` },
+      harnessAdapters: new Map([
+        [
+          "pi",
+          new PiRpcAdapter({
+            command: [process.execPath, FAKE_PI],
+            killGraceMs: 500,
+            modelLaunch: { testOnlyUnrestricted: true },
+          }),
+        ],
+      ]),
+    });
+    const { task } = await open(prA);
+    const run = await submit(task, "Summarize");
+    expect((await finished(run.runId)).status).toBe("completed");
+    expect(piLog("launch").length).toBe(1);
+  });
+
+  test("SessionManager shares in-flight launches and aborts them on revoke or kill", async () => {
+    const script = path.join(root, "fake-harness.sh");
+    fs.writeFileSync(
+      script,
+      '#!/bin/sh\necho READY\nwhile IFS= read -r line; do :; done\n',
+      { mode: 0o755 },
+    );
+    fs.writeFileSync(
+      configPath(stateDir),
+      JSON.stringify({
+        harness: "pi",
+        model: "approved-a/a-model",
+        approvedProviders: [{ id: "approved-a", hosts: ["127.0.0.1"], defaultModel: "a-model" }],
+      }),
+      "utf8",
+    );
+    const makeManager = (gate: Promise<void>, onGuard: () => void) =>
+      new SessionManager(
+        stateDir,
+        undefined,
+        {
+          harnesses: [{ id: "pi", label: "Pi" }],
+          executableOverride: script,
+          listModels: async (_harness, list) =>
+            list.map((p) => ({ provider: p.id, models: [p.defaultModel!] })),
+          verifyGuardOverride: async () => {
+            onGuard();
+            await gate;
+            return { ok: true, path: "/tmp/fake-guard.ts", hash: "hash" };
+          },
+        },
+        { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+      );
+    const managers: SessionManager[] = [];
+    try {
+      const gate1 = Promise.withResolvers<void>();
+      const called1 = Promise.withResolvers<void>();
+      let guardCalls = 0;
+      const manager1 = makeManager(gate1.promise, () => {
+        guardCalls += 1;
+        called1.resolve();
+      });
+      managers.push(manager1);
+      const key1 = "https://example.test/concurrent";
+      const sink1: ClientSink = () => {};
+      const sink2: ClientSink = () => {};
+      const a1 = manager1.attach(sink1, { key: key1, cols: 80, rows: 24 });
+      const a2 = manager1.attach(sink2, { key: key1, cols: 80, rows: 24 });
+      await called1.promise;
+      gate1.resolve();
+      await Promise.all([a1, a2]);
+      expect(guardCalls).toBe(1);
+      expect(manager1.list().filter((s) => s.key === key1)).toHaveLength(1);
+
+      const gate2 = Promise.withResolvers<void>();
+      const called2 = Promise.withResolvers<void>();
+      const manager2 = makeManager(gate2.promise, () => called2.resolve());
+      managers.push(manager2);
+      const key2 = "https://example.test/killed";
+      const a3 = manager2.attach(() => {}, { key: key2, cols: 80, rows: 24 });
+      manager2.kill(key2);
+      await called2.promise;
+      gate2.resolve();
+      await a3;
+      expect(manager2.list().some((s) => s.key === key2)).toBe(false);
+
+      const gate3 = Promise.withResolvers<void>();
+      const called3 = Promise.withResolvers<void>();
+      const manager3 = makeManager(gate3.promise, () => called3.resolve());
+      managers.push(manager3);
+      let revoked = false;
+      manager3.access = () => ({
+        revoked: () => revoked,
+        hidden: () => false,
+      });
+      const key3 = "https://example.test/revoked";
+      const a4 = manager3.attach(() => {}, { key: key3, cols: 80, rows: 24 });
+      await called3.promise;
+      revoked = true;
+      manager3.closeRevoked();
+      gate3.resolve();
+      await expect(a4).rejects.toThrow(/removed Clip's access/i);
+      expect(manager3.list().some((s) => s.key === key3)).toBe(false);
+    } finally {
+      for (const manager of managers) await manager.shutdownAll();
+    }
+  });
+
   test("a run keeps its own context and answers while another PR is in front", async () => {
     const a = await open(prA);
     const run = await runtime.submitPrompt({ submissionId: "a", taskId: a.task.taskId, prompt: "ASK first", snapshot: a.snapshot });
@@ -415,6 +534,33 @@ describe("runs", () => {
     expect(runtime.getMenuStatus().notifications).toEqual([]);
   });
 
+  test("cancel or shutdown during Pi launch preparation never starts the process", async () => {
+    for (const action of ["cancel", "shutdown"] as const) {
+      fs.rmSync(process.env.FAKE_PI_LOG!, { force: true });
+      const adapter = new PiRpcAdapter({
+        command: [process.execPath, FAKE_PI],
+        killGraceMs: 500,
+        modelLaunch: { testOnlyUnrestricted: true },
+      });
+      const runId = `prep-${action}`;
+      const start = adapter.startOrResume({
+        stateDir,
+        taskId: "task-prep",
+        runId,
+        submissionId: "sub-prep",
+        cwd: root,
+        sessionId: "clip-prep",
+        prompt: "VANISH",
+        env: {},
+      });
+      if (action === "cancel") await adapter.cancel(runId);
+      else await adapter.shutdown(runId);
+      await expect(start).rejects.toThrow(/cancelled before pi started/);
+      expect(piLog()).toEqual([]);
+      await adapter.shutdownAll();
+    }
+  });
+
   test("a restart mid-run leaves an unknown outcome and replays nothing", async () => {
     const { task } = await open(prA);
     const run = await submit(task, "ASK");
@@ -455,7 +601,13 @@ describe("runs", () => {
 
   test("without an agent the panel still works and submitting explains the problem", async () => {
     await runtime.shutdown();
-    runtime = new TaskRuntime({ stateDir, piOptions: { executablePath: path.join(root, "missing-pi") } });
+    runtime = new TaskRuntime({
+      stateDir,
+      piOptions: {
+        executablePath: path.join(root, "missing-pi"),
+        modelLaunch: { testOnlyUnrestricted: true },
+      },
+    });
     const { task, harnessReady, harnessHint } = await open(prA);
     expect(harnessReady).toBe(false);
     expect(harnessHint).toContain("missing-pi");
@@ -481,11 +633,11 @@ describe("runs", () => {
 
 test("a terminal run can be joined, steered and finished in the same process", async () => {
   await runtime.shutdown();
-  const terminals = new SessionManager(stateDir);
+  const terminals = new SessionManager(stateDir, undefined, { testOnlyUnrestricted: true });
   runtime = new TaskRuntime({
     stateDir,
     defaultMode: "pty",
-    terminalAdapters: new Map([["pi", new PiTerminalAdapter(terminals, { command: [process.execPath, FAKE_PI] })]]),
+    terminalAdapters: new Map([["pi", new PiTerminalAdapter(terminals, { command: [process.execPath, FAKE_PI], modelLaunch: { testOnlyUnrestricted: true } })]]),
   });
   try {
     const { task } = await open(notion("Optional"));
@@ -572,7 +724,7 @@ describe("identity", () => {
 
   test("the side panel and a task share memory for one Jira site and not for another", async () => {
     const { task } = await open(jira(["A"]));
-    const panels = new SessionManager(stateDir);
+    const panels = new SessionManager(stateDir, undefined, { testOnlyUnrestricted: true });
     const visit = (host: string) => {
       const url = `https://${host}/browse/APP-7`;
       const artifact = parseScopedArtifact(url, "APP-7");
@@ -951,7 +1103,11 @@ test("only one daemon can own a state directory, and the next one can take over"
 
 test("the daemon asks the companion for the page and routes errors by request", async () => {
   await runtime.shutdown();
-  const daemon = await startDaemon({ stateDir, harnessAdapters: new Map([["pi", new PiRpcAdapter({ command: [process.execPath, FAKE_PI] })]]) });
+  const daemon = await startDaemon({
+    stateDir,
+    modelLaunch: { testOnlyUnrestricted: true },
+    harnessAdapters: new Map([["pi", new PiRpcAdapter({ command: [process.execPath, FAKE_PI], modelLaunch: { testOnlyUnrestricted: true } })]])
+  });
   if (daemon.alreadyRunning) throw new Error("unexpected daemon");
   const connect = async (onMessage: (msg: ServerMessage, send: (msg: object) => void) => void) => {
     let buffer = "";

@@ -17,7 +17,10 @@ import {
   type SourceSnapshot,
 } from "@clip/shared";
 import { resolveShellEnv } from "./config.ts";
-import { resolvePtyHarnessCommand } from "./harness/pty-adapters.ts";
+import {
+  resolveRestrictedPtyHarnessCommand,
+  type ResolveRestrictedPtyOptions,
+} from "./harness/pty-adapters.ts";
 import { artifactDirId, bareKey, linkedKey, privateDirId, withoutProfile } from "./identity.ts";
 import { terminalId } from "./memory.ts";
 import {
@@ -54,6 +57,8 @@ export interface PtyManagerOptions {
   runtime?: TaskRuntime;
   idleTimeoutMs?: number;
   shellEnv?: Record<string, string>;
+  /** Test adapter injection; production uses the real harness and guard. */
+  modelLaunch?: ResolveRestrictedPtyOptions["modelLaunch"];
 }
 
 interface PendingAttachInput {
@@ -68,10 +73,13 @@ interface PendingPtyAttach {
   url?: string;
   title: string;
   inputs: PendingAttachInput[];
+  sinks: Set<ClientSink>;
   controller: AbortController;
   done: Promise<void>;
   resolveDone: () => void;
   cancelled: boolean;
+  revoked: boolean;
+  error?: unknown;
 }
 
 interface PtyAttachScope {
@@ -79,6 +87,7 @@ interface PtyAttachScope {
   safeId: string;
   snapshot: SourceSnapshot | undefined;
   binding: PtyBinding | undefined;
+  taskHarnessId: string | undefined;
   url: string | undefined;
   title: string;
   artifact: Artifact | undefined;
@@ -100,6 +109,9 @@ interface ManagedPtySession {
   title: string;
   url?: string;
   harness: string;
+  provider?: string;
+  model?: string;
+  modelSelector?: string;
   cwd: string;
   repoRoot?: string;
   state: PtySessionState;
@@ -131,6 +143,8 @@ interface ManagedPtySession {
 const DEFAULT_IDLE_TIMEOUT_MS = 4_000;
 const MAX_RAW_BUFFER_BYTES = 256 * 1024;
 const MAX_PAGE_TEXT_CHARS = 64 * 1024;
+const REVOKED_PAGE_ERROR = "You removed Clip's access to this page. To use it again, run: clip restore <page-url>";
+
 const REPLAYED_DEC_MODES = [1000, 1002, 1003, 1004, 1006, 1007, 2004] as const;
 
 const STATE_RANK: Record<PtySessionState, number> = {
@@ -227,11 +241,14 @@ export class PtyManager {
   private readonly sinkEpochs = new WeakMap<ClientSink, number>();
   private readonly sinkTaskEpochs = new WeakMap<ClientSink, Map<string, number>>();
 
+  private readonly modelLaunch: ResolveRestrictedPtyOptions["modelLaunch"];
+
   constructor(opts: PtyManagerOptions) {
     this.stateDir = opts.stateDir;
     this.runtime = opts.runtime;
     this.idleTimeoutMs = opts.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
     this.shellEnvOverride = opts.shellEnv;
+    this.modelLaunch = opts.modelLaunch;
   }
 
   subscribe(sink: ClientSink): () => void {
@@ -255,11 +272,8 @@ export class PtyManager {
 
   async attach(sink: ClientSink, msg: PtyAttachRequest): Promise<void> {
     const { taskId } = msg;
-    const task = this.runtime?.store.getTask(taskId);
-    if (task && this.runtime!.store.revocations()([task.scopedKey])) {
-      throw new Error(
-        "You removed Clip's access to this page. To use it again, run: clip restore <page-url>",
-      );
+    if (this.isTaskRevoked(taskId)) {
+      throw new Error(REVOKED_PAGE_ERROR);
     }
     const cols = clampCols(msg.cols);
     const rows = clampRows(msg.rows);
@@ -328,6 +342,7 @@ export class PtyManager {
         }
       }
 
+      const inheritedHarness = msg.harness ?? existing?.harness;
       if (existing) {
         this.disposeSessionResources(existing);
       }
@@ -336,21 +351,14 @@ export class PtyManager {
       if (pending) {
         await pending.done;
         if (pending.cancelled) return;
+        if (pending.error !== undefined) throw pending.error;
+        if (pending.revoked || this.isTaskRevoked(taskId)) {
+          throw new Error(REVOKED_PAGE_ERROR);
+        }
         continue;
       }
 
       const scope = this.resolveAttachScope(msg);
-      if (
-        !scope.isGithubPr ||
-        !scope.prRepo ||
-        scope.prNumber === undefined ||
-        !scope.repoRoot ||
-        !scope.scopedKey
-      ) {
-        this.spawnSession(sink, { ...msg, cols, rows }, scope, {});
-        return;
-      }
-
       const deferred = Promise.withResolvers<void>();
       const controller = new AbortController();
       const next: PendingPtyAttach = {
@@ -360,25 +368,36 @@ export class PtyManager {
         ...(scope.url ? { url: scope.url } : {}),
         title: scope.title,
         inputs: [],
+        sinks: new Set<ClientSink>([sink]),
         controller,
         done: deferred.promise,
         resolveDone: deferred.resolve,
         cancelled: false,
+        revoked: false,
       };
       this.pendingAttaches.set(taskId, next);
       try {
-        const prepared = await this.preparePrWorktree(scope, controller.signal);
+        const needsPrWorktree =
+          scope.isGithubPr &&
+          Boolean(scope.prRepo) &&
+          scope.prNumber !== undefined &&
+          Boolean(scope.repoRoot) &&
+          Boolean(scope.scopedKey);
+        const prepared = needsPrWorktree
+          ? await this.preparePrWorktree(scope, controller.signal)
+          : {};
         if (controller.signal.aborted || next.cancelled) return;
-        const currentSinkEpoch = this.getSinkEpoch(sink, taskId);
-        const sinkStillAttached =
-          currentSinkEpoch.global === startSinkEpoch.global &&
-          currentSinkEpoch.task === startSinkEpoch.task;
-        this.spawnSession(
-          sinkStillAttached ? sink : undefined,
-          { ...msg, cols: next.cols, rows: next.rows },
+        if (next.revoked || this.isTaskRevoked(taskId)) {
+          throw new Error(REVOKED_PAGE_ERROR);
+        }
+        await this.spawnSession(
+          {
+            ...msg,
+            ...(inheritedHarness ? { harness: inheritedHarness } : {}),
+          },
           scope,
           prepared,
-          next.inputs,
+          next,
         );
       } catch (err) {
         if (
@@ -388,6 +407,7 @@ export class PtyManager {
         ) {
           return;
         }
+        next.error = err;
         throw err;
       } finally {
         if (this.pendingAttaches.get(taskId) === next) {
@@ -405,12 +425,16 @@ export class PtyManager {
     if (session) {
       session.sinks.delete(sink);
     }
+    this.pendingAttaches.get(taskId)?.sinks.delete(sink);
   }
 
   detachAll(sink: ClientSink): void {
     this.bumpSinkEpoch(sink);
     for (const session of this.sessions.values()) {
       session.sinks.delete(sink);
+    }
+    for (const pending of this.pendingAttaches.values()) {
+      pending.sinks.delete(sink);
     }
   }
 
@@ -674,11 +698,17 @@ export class PtyManager {
     for (const pending of Array.from(this.pendingAttaches.values())) {
       if (!isRevokedFor(pending.taskId, pending.url, pending.title)) continue;
 
+      pending.revoked = true;
       this.cancelPendingAttach(pending.taskId);
       const safeId = keyToSessionId(pending.taskId);
       fs.rmSync(path.join(workspaceDir(safeId, this.stateDir), "context.md"), { force: true });
       fs.rmSync(contextMarkdownPath(safeId, this.stateDir), { force: true });
     }
+  }
+
+  private isTaskRevoked(taskId: string): boolean {
+    const task = this.runtime?.store.getTask(taskId);
+    return Boolean(task && this.runtime!.store.revocations()([task.scopedKey]));
   }
 
   closeAll(): void {
@@ -743,6 +773,7 @@ export class PtyManager {
       safeId,
       snapshot,
       binding,
+      taskHarnessId: task?.harnessId,
       url,
       title,
       artifact,
@@ -789,18 +820,18 @@ export class PtyManager {
     return { worktree, worktreeId };
   }
 
-  private spawnSession(
-    sink: ClientSink | undefined,
+  private async spawnSession(
     msg: PtyAttachRequest,
     scope: PtyAttachScope,
     prepared: WorktreePreparation,
-    initialInputs: PendingAttachInput[] = [],
-  ): void {
-    const { taskId, cols, rows } = msg;
+    pending: PendingPtyAttach,
+  ): Promise<void> {
+    const { taskId } = msg;
     const {
       safeId,
       snapshot,
       binding,
+      taskHarnessId,
       url,
       title,
       artifact,
@@ -840,10 +871,11 @@ export class PtyManager {
       brief: binding?.brief,
       memoryFile: binding?.memoryFile,
     });
-
     const eventNonce = crypto.randomUUID();
-    const resolved = resolvePtyHarnessCommand({
+    const existingHarness = msg.harness ?? taskHarnessId;
+    const resolved = await resolveRestrictedPtyHarnessCommand({
       harnessId: msg.harness,
+      existingHarness,
       stateDir: this.stateDir,
       shellEnv,
       taskId,
@@ -853,7 +885,12 @@ export class PtyManager {
       contextFile,
       initialPrompt: msg.prompt,
       eventNonce,
+      ...(this.modelLaunch ? { modelLaunch: this.modelLaunch } : {}),
     });
+
+    if (pending.controller.signal.aborted || pending.cancelled) return;
+    if (pending.revoked || this.isTaskRevoked(taskId)) throw new Error(REVOKED_PAGE_ERROR);
+    const { cols, rows } = pending;
 
     if (binding) Object.assign(resolved.env, binding.env);
     if (url) resolved.env.CLIP_PAGE_URL = url;
@@ -918,6 +955,9 @@ export class PtyManager {
       title,
       url,
       harness: resolved.harnessId,
+      provider: resolved.provider,
+      model: resolved.model,
+      modelSelector: resolved.modelSelector,
       cwd,
       repoRoot,
       state: "running",
@@ -934,7 +974,7 @@ export class PtyManager {
       escTail: "",
       rawChunks: [],
       rawBytes: 0,
-      sinks: sink ? new Set<ClientSink>([sink]) : new Set<ClientSink>(),
+      sinks: new Set<ClientSink>(pending.sinks),
       idleTimer: null,
       epoch: 0,
       disposed: false,
@@ -952,7 +992,7 @@ export class PtyManager {
     for (const early of earlyChunks) {
       this.handleOutput(session, early);
     }
-    for (const pendingInput of initialInputs) {
+    for (const pendingInput of pending.inputs) {
       this.writeSessionInput(session, pendingInput.data, pendingInput.encoding);
     }
 
@@ -1158,6 +1198,9 @@ export class PtyManager {
       title: session.title,
       ...(session.url ? { url: session.url } : {}),
       harness: session.harness,
+      ...(session.provider ? { provider: session.provider } : {}),
+      ...(session.model ? { model: session.model } : {}),
+      ...(session.modelSelector ? { modelSelector: session.modelSelector } : {}),
       cwd: session.cwd,
       ...(session.repoRoot ? { repoRoot: session.repoRoot } : {}),
       state: session.state,
@@ -1176,6 +1219,9 @@ export class PtyManager {
       ...(session.activity ? { activity: session.activity } : {}),
       exitCode: session.exitCode,
       harness: session.harness,
+      ...(session.provider ? { provider: session.provider } : {}),
+      ...(session.model ? { model: session.model } : {}),
+      ...(session.modelSelector ? { modelSelector: session.modelSelector } : {}),
       cwd: session.cwd,
       ...(session.repoRoot ? { repoRoot: session.repoRoot } : {}),
       title: session.title,

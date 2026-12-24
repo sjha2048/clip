@@ -7,6 +7,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { discoverPiExecutable, PI_CAPABILITIES, type PiRpcAdapterOptions } from "./pi-rpc.ts";
+import { readConfigFile } from "../config.ts";
+import { buildRestrictedHarnessCommand } from "../model-launch.ts";
 import type {
   HarnessAdapter,
   HarnessDiscoveryResult,
@@ -22,6 +24,9 @@ export interface TerminalSpec {
   key: string;
   sessionId: string;
   harness: string;
+  provider?: string;
+  model?: string;
+  modelSelector?: string;
   cwd: string;
   command: string[];
   env: Record<string, string>;
@@ -44,7 +49,10 @@ export class PiTerminalAdapter implements HarnessAdapter {
 
   constructor(
     private readonly host: TerminalHost,
-    private readonly options: Pick<PiRpcAdapterOptions, "executablePath" | "command" | "env"> = {},
+    private readonly options: Pick<
+      PiRpcAdapterOptions,
+      "executablePath" | "command" | "env" | "stateDir" | "modelLaunch"
+    > = {},
   ) {}
 
   locate(): HarnessDiscoveryResult {
@@ -69,21 +77,39 @@ export class PiTerminalAdapter implements HarnessAdapter {
     const promptFile = path.join(path.dirname(opts.systemPromptFile), `${opts.runId}.md`);
     fs.writeFileSync(promptFile, opts.prompt, { mode: 0o600 });
 
+    const stateDir = opts.stateDir ?? this.options.stateDir;
+    if (!stateDir) throw new Error("Clip state directory is unavailable for model policy files");
+    const configArgs = readConfigFile(stateDir)?.harnessArgs;
+    const userArgs =
+      Array.isArray(configArgs) && configArgs.every((a): a is string => typeof a === "string")
+        ? [...configArgs]
+        : undefined;
+    const argv = this.options.command ? [...this.options.command] : [executablePath];
+    const executable = argv.length === 1 && path.isAbsolute(argv[0]!) ? argv[0]! : undefined;
+    const built = await buildRestrictedHarnessCommand({
+      ...(this.options.modelLaunch ?? {}),
+      stateDir,
+      env: { ...(this.options.env ?? process.env), ...(opts.env ?? {}) } as Record<string, string>,
+      cwd: opts.cwd,
+      existingHarness: "pi",
+      sessionIds: { pi: opts.sessionId },
+      commandPrefix: argv,
+      promptFile: opts.systemPromptFile,
+      initialPrompt: `@${promptFile}`,
+      userArgs,
+      ...(executable ? { executableOverride: executable } : {}),
+    });
     this.host.startTerminal(
       {
         key: `${RUN_KEY_PREFIX}${opts.runId}`,
         sessionId: opts.sessionId,
-        harness: this.id,
+        harness: built.harnessId,
+        provider: built.provider,
+        model: built.model,
+        modelSelector: built.selector,
         cwd: opts.cwd,
-        command: [
-          ...(this.options.command ?? [executablePath]),
-          "--session-id",
-          opts.sessionId,
-          "--append-system-prompt",
-          opts.systemPromptFile,
-          `@${promptFile}`,
-        ],
-        env: opts.env ?? {},
+        command: built.command,
+        env: built.env,
       },
       (code) => {
         fs.rmSync(promptFile, { force: true });

@@ -17,14 +17,21 @@ import {
 import { decideApproval, loadApprovals } from "./approvals.ts";
 import {
   loadHarnessCatalog,
+  readConfigFile,
+  readSavedHarnessChoice,
   resolveShellEnv,
   type HarnessCatalog,
   type HarnessConfig,
 } from "./config.ts";
+import {
+  buildRestrictedHarnessCommand,
+  type HarnessLaunchOverrides,
+} from "./model-launch.ts";
+import { installedHarnesses } from "./model-policy.ts";
 import { writeArtifactContext } from "./context.ts";
 import { fetchPrThreads } from "./github.ts";
 import { RUN_KEY_PREFIX, type TerminalHost, type TerminalSpec } from "./harness/index.ts";
-import { taskIdToUuid } from "./harness/pty-adapters.ts";
+import { taskIdToOpenCodeSessionId, taskIdToUuid } from "./harness/pty-adapters.ts";
 import { artifactDirId, siblingKey } from "./identity.ts";
 import { ensureCliLauncher } from "./install-host.ts";
 import { recordVisitAndComputeDelta, terminalId, writeMemoryView } from "./memory.ts";
@@ -55,6 +62,9 @@ interface ManagedSession {
   key: string;
   sessionId: string;
   harness: string;
+  provider?: string;
+  model?: string;
+  modelSelector?: string;
   cwd: string;
   repoRoot?: string;
   worktreePath?: string;
@@ -181,23 +191,39 @@ export function chunkUtf8(str: string, maxBytes: number): string[] {
 
 export class SessionManager implements TerminalHost {
   private readonly stateDir: string;
-  private readonly catalog: HarnessCatalog;
+  private readonly injectedHarness?: HarnessConfig;
+  private readonly modelLaunch?: HarnessLaunchOverrides;
+  private readonly legacyMode: boolean;
+  private readonly catalog?: HarnessCatalog;
+  private readonly shellEnv?: Record<string, string>;
   private readonly sessions = new Map<string, ManagedSession>();
   private readonly prHeadRefs = new Map<string, string>();
   private readonly keyQueues = new Map<string, Promise<void>>();
   private readonly keyEpochs = new Map<string, number>();
   private readonly prepControllers = new Map<string, AbortController>();
+  private readonly launchSinks = new Map<string, ClientSink>();
   private readonly addressTimers = new Map<string, Timer>();
   /** Processes told to stop, including ones already removed from `sessions`. */
   private readonly stopping = new Set<Promise<unknown>>();
   /** What the user has removed access to. */
   access: () => Access = () => ({ revoked: () => false, hidden: () => false });
 
-  constructor(stateDir: string, harness?: HarnessConfig) {
+  constructor(
+    stateDir: string,
+    harness?: HarnessConfig,
+    modelLaunch?: HarnessLaunchOverrides,
+    shellEnv?: Record<string, string>,
+  ) {
     this.stateDir = stateDir;
-    this.catalog = harness
-      ? { defaultHarness: harness.id, harnesses: [harness] }
-      : loadHarnessCatalog(stateDir, resolveShellEnv());
+    this.injectedHarness = harness;
+    this.modelLaunch = modelLaunch;
+    this.shellEnv = shellEnv;
+    this.legacyMode = modelLaunch?.testOnlyUnrestricted === true;
+    if (this.legacyMode || harness) {
+      this.catalog = harness
+        ? { defaultHarness: harness.id, harnesses: [harness] }
+        : loadHarnessCatalog(stateDir, resolveShellEnv());
+    }
     try {
       ensureCliLauncher(stateDir);
     } catch {
@@ -206,10 +232,18 @@ export class SessionManager implements TerminalHost {
   }
 
   listHarnesses(): { harnesses: HarnessDescriptor[]; defaultHarness: string } {
-    return {
-      harnesses: this.catalog.harnesses.map((h) => ({ id: h.id, label: h.label })),
-      defaultHarness: this.catalog.defaultHarness,
-    };
+    if (this.legacyMode && this.catalog) {
+      return {
+        harnesses: this.catalog.harnesses.map((h) => ({ id: h.id, label: h.label })),
+        defaultHarness: this.catalog.defaultHarness,
+      };
+    }
+    // Only installed built-in harnesses are selectable. Custom harness commands are refused.
+    const installed = installedHarnesses(this.shellEnv ?? resolveShellEnv());
+    const saved = readSavedHarnessChoice(this.stateDir);
+    const defaultHarness =
+      (saved && installed.some((h) => h.id === saved) ? saved : installed[0]?.id) ?? "";
+    return { harnesses: installed, defaultHarness };
   }
 
   listRepos(): LocalRepoDescriptor[] {
@@ -295,13 +329,13 @@ export class SessionManager implements TerminalHost {
   }
 
   private runKeyExclusive<T>(key: string, action: () => Promise<T>): Promise<T> {
-    const prev = this.keyQueues.get(key) ?? Promise.resolve();
+    const prev = this.keyQueues.get(key);
     const gate = Promise.withResolvers<void>();
-    const tail = prev.then(() => gate.promise);
+    const tail = (prev ?? Promise.resolve()).then(() => gate.promise);
     this.keyQueues.set(key, tail);
     return (async () => {
       try {
-        await prev;
+        if (prev) await prev;
         return await action();
       } finally {
         gate.resolve();
@@ -325,19 +359,16 @@ export class SessionManager implements TerminalHost {
   }
 
   private resolveHarness(id?: string): HarnessConfig {
+    if (!this.catalog) throw new Error("Harness catalog is unavailable");
     if (id) {
       const found = this.catalog.harnesses.find((h) => h.id === id);
-      if (!found) {
-        throw new Error(`Unknown harness "${id}"`);
-      }
+      if (!found) throw new Error(`Unknown harness "${id}"`);
       return found;
     }
     const def =
-      this.catalog.harnesses.find((h) => h.id === this.catalog.defaultHarness) ??
+      this.catalog.harnesses.find((h) => h.id === this.catalog!.defaultHarness) ??
       this.catalog.harnesses[0];
-    if (!def) {
-      throw new Error("No harnesses configured");
-    }
+    if (!def) throw new Error("No harnesses configured");
     return def;
   }
 
@@ -346,6 +377,9 @@ export class SessionManager implements TerminalHost {
       key: session.key,
       sessionId: session.sessionId,
       harness: session.harness,
+      ...(session.provider ? { provider: session.provider } : {}),
+      ...(session.model ? { model: session.model } : {}),
+      ...(session.modelSelector ? { modelSelector: session.modelSelector } : {}),
       cwd: session.cwd,
       repoRoot: session.repoRoot,
       worktreePath: session.worktreePath,
@@ -602,8 +636,8 @@ export class SessionManager implements TerminalHost {
     if (access.revoked([key])) {
       throw new Error("You removed Clip's access to this page. To use it again, run: clip restore <page-url>");
     }
-    if (this.currentEpoch(key) !== epoch) return false;
     const existing = this.sessions.get(key);
+    if (this.currentEpoch(key) !== epoch) return false;
     const sessionId = artifactDirId(key);
     if (existing && existing.alive && !existing.disposed) {
       const ws = this.workstreamFor(key);
@@ -680,7 +714,8 @@ export class SessionManager implements TerminalHost {
       }
     }
 
-    const harness = this.resolveHarness(opts.harness);
+    // Existing sessions keep their harness; new sessions follow the saved choice.
+    const existingHarness = opts.harness ?? existing?.harness;
     const visit = recordVisitAndComputeDelta(this.stateDir, sessionId, {
       key,
       artifact: opts.artifact,
@@ -694,11 +729,13 @@ export class SessionManager implements TerminalHost {
     const repoRoot =
       pinnedRepo ??
       (opts.artifact?.repo ? matchLocalRepo(opts.artifact.repo, this.stateDir) : undefined);
-    const existingWt = await getWorktreeStatus(prWorktreePath(harnessSessionId, this.stateDir), resolveShellEnv());
+    const existingWt = await getWorktreeStatus(
+      prWorktreePath(harnessSessionId, this.stateDir),
+      this.shellEnv ?? resolveShellEnv(),
+    );
     if (this.access().revoked([key])) {
       throw new Error("You removed Clip's access to this page. To use it again, run: clip restore <page-url>");
     }
-    if (this.currentEpoch(key) !== epoch) return false;
     const cwd = opts.cwd
       ? path.resolve(opts.cwd)
       : existingWt?.path ?? repoRoot ?? workspaceDir(sessionId, this.stateDir);
@@ -716,23 +753,75 @@ export class SessionManager implements TerminalHost {
       workstream: ws,
     });
 
-    const resolvedArgs = harness.args.map((arg) =>
-      arg
-        .replaceAll("{sessionId}", harnessSessionId)
-        .replaceAll("{sessionUuid}", taskIdToUuid(harnessSessionId))
-        .replaceAll("{workspace}", cwd)
-        .replaceAll("{promptFile}", promptFile)
-        .replaceAll("{contextFile}", contextFile),
-    );
-    const baseEnv = resolveShellEnv();
+    this.launchSinks.set(key, sink);
+    try {
+    const sessionIds: Record<string, string> = {
+      omp: taskIdToUuid(harnessSessionId),
+      pi: harnessSessionId,
+      opencode: taskIdToOpenCodeSessionId(harnessSessionId),
+    };
+    const configArgs = readConfigFile(this.stateDir)?.harnessArgs;
+    const userArgs =
+      Array.isArray(configArgs) && configArgs.every((a): a is string => typeof a === "string")
+        ? [...configArgs]
+        : undefined;
+    const baseEnv = this.shellEnv ?? resolveShellEnv();
+    let built: {
+      command: string[];
+      env: Record<string, string>;
+      harnessId: string;
+      provider?: string;
+      model?: string;
+      selector?: string;
+    };
+    if (this.legacyMode) {
+      const legacyHarness = this.resolveHarness(opts.harness);
+      const resolvedArgs = legacyHarness.args.map((arg) =>
+        arg
+          .replaceAll("{sessionId}", harnessSessionId)
+          .replaceAll("{sessionUuid}", taskIdToUuid(harnessSessionId))
+          .replaceAll("{workspace}", cwd)
+          .replaceAll("{promptFile}", promptFile)
+          .replaceAll("{contextFile}", contextFile),
+      );
+      built = {
+        command: [legacyHarness.command, ...resolvedArgs],
+        env: baseEnv,
+        harnessId: legacyHarness.id,
+      };
+    } else {
+      const command = await buildRestrictedHarnessCommand({
+        ...(this.modelLaunch ?? {}),
+        stateDir: this.stateDir,
+        env: baseEnv,
+        cwd,
+        existingHarness,
+        sessionIds,
+        promptFile,
+        contextFile,
+        userArgs,
+      });
+      built = {
+        command: command.command,
+        env: command.env,
+        harnessId: command.harnessId,
+        provider: command.provider,
+        model: command.model,
+        selector: command.selector,
+      };
+    }
+    if (this.access().revoked([key])) {
+      throw new Error("You removed Clip's access to this page. To use it again, run: clip restore <page-url>");
+    }
+    if (this.currentEpoch(key) !== epoch) return false;
     const clipBin = binDir(this.stateDir);
-    const currentPath = baseEnv.PATH ?? process.env.PATH ?? "/usr/bin:/bin";
+    const currentPath = built.env.PATH ?? baseEnv.PATH ?? process.env.PATH ?? "/usr/bin:/bin";
     const mergedPath = currentPath.split(path.delimiter).includes(clipBin)
       ? currentPath
       : `${clipBin}${path.delimiter}${currentPath}`;
 
     const env: Record<string, string> = {
-      ...baseEnv,
+      ...built.env,
       PATH: mergedPath,
       TERM: "xterm-256color",
       COLORTERM: "truecolor",
@@ -766,7 +855,10 @@ export class SessionManager implements TerminalHost {
       {
         key,
         sessionId,
-        harness: harness.id,
+        harness: built.harnessId,
+        ...(built.provider ? { provider: built.provider } : {}),
+        ...(built.model ? { model: built.model } : {}),
+        ...(built.selector ? { modelSelector: built.selector } : {}),
         cwd,
         repoRoot,
         worktreePath: activeWorktreePath,
@@ -778,12 +870,15 @@ export class SessionManager implements TerminalHost {
         context: opts.context,
         cols,
         rows,
-        command: [harness.command, ...resolvedArgs],
+        command: built.command,
         env,
       },
-      { sink },
+      { sink: this.launchSinks.get(key) === sink ? sink : undefined },
     );
     return true;
+    } finally {
+      if (this.launchSinks.get(key) === sink) this.launchSinks.delete(key);
+    }
   }
 
   startTerminal(spec: TerminalSpec, onExit: (code: number) => void): void {
@@ -937,11 +1032,17 @@ export class SessionManager implements TerminalHost {
 
   detach(sink: ClientSink, key: string): void {
     this.sessions.get(key)?.sinks.delete(sink);
+    if (this.launchSinks.get(key) === sink) {
+      this.launchSinks.delete(key);
+    }
   }
 
   detachAll(sink: ClientSink): void {
     for (const session of this.sessions.values()) {
       session.sinks.delete(sink);
+    }
+    for (const [key, pending] of this.launchSinks) {
+      if (pending === sink) this.launchSinks.delete(key);
     }
   }
 
@@ -949,6 +1050,7 @@ export class SessionManager implements TerminalHost {
     this.bumpEpoch(key);
     this.clearAddressTimer(key);
     this.abortPreparation(key);
+    this.launchSinks.delete(key);
     const session = this.sessions.get(key);
     if (!session) return;
     this.sessions.delete(key);
@@ -1004,6 +1106,7 @@ export class SessionManager implements TerminalHost {
     this.prepControllers.clear();
     for (const timer of this.addressTimers.values()) clearTimeout(timer);
     this.addressTimers.clear();
+    this.launchSinks.clear();
     const sessions = Array.from(this.sessions.values());
     for (const { key } of sessions) this.kill(key);
     await Promise.all(this.stopping);

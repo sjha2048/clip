@@ -8,6 +8,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { keyToSessionId, type InteractiveRequest } from "@clip/shared";
+import { readConfigFile } from "../config.ts";
+import {
+  buildRestrictedHarnessCommand,
+  type BuildHarnessCommandOptions,
+} from "../model-launch.ts";
 import { DeliveryUncertainError, MAX_OUTPUT_CHARS } from "./types.ts";
 import type {
   HarnessAdapter,
@@ -85,6 +90,10 @@ export function discoverPiExecutable(opts: HarnessDiscoverOptions = {}): string 
 }
 
 export interface PiRpcAdapterOptions {
+  /** Clip state dir used for generated model policy files. */
+  stateDir?: string;
+  /** Test adapter injection into model/guard preparation. */
+  modelLaunch?: Partial<Omit<BuildHarnessCommandOptions, "stateDir" | "env" | "cwd" | "sessionIds">>;
   /** Use this binary instead of searching for `pi`. */
   executablePath?: string;
   /** Argv prefix replacing the `pi` binary, e.g. `[process.execPath, "fake-pi.ts"]` in tests. */
@@ -304,7 +313,7 @@ export class PiRpcAdapter implements HarnessAdapter {
       // An idle process holding this session would fork its history; retire it first.
       if (sibling) await this.terminate(sibling);
       if (run.closing) throw new Error("Run was cancelled before pi started");
-      this.spawn(run, opts, session.args);
+      await this.spawn(run, opts, session);
       spawned.resolve();
       // Sent ahead of the prompt so the session ID is usually known by the time it is acked.
       this.send(run, { type: "get_state" }).then(
@@ -423,42 +432,60 @@ export class PiRpcAdapter implements HarnessAdapter {
     return executable ? [executable] : null;
   }
 
-  private sessionArgs(opts: HarnessStartOptions): { key: string; args: string[] } {
+  private sessionArgs(opts: HarnessStartOptions): { key: string; id: string; args: string[] } {
     const ref = opts.resumeSessionRef;
     if (ref && path.isAbsolute(ref) && fs.existsSync(ref)) {
-      return { key: ref, args: ["--session", ref] };
+      return { key: ref, id: ref, args: ["--session", ref] };
     }
     const raw = ref || opts.sessionId || opts.taskId;
     const id = SESSION_ID_RE.test(raw) ? raw : keyToSessionId(raw);
-    return { key: id, args: ["--session-id", id] };
+    return { key: id, id, args: ["--session-id", id] };
   }
 
-  private spawn(run: PiRun, opts: HarnessStartOptions, sessionArgs: string[]): void {
+  private async spawn(run: PiRun, opts: HarnessStartOptions, session: { key: string; id: string; args: string[] }): Promise<void> {
     if (!path.isAbsolute(opts.cwd) || !fs.statSync(opts.cwd, { throwIfNoEntry: false })?.isDirectory()) {
       throw new Error(`Working directory does not exist: ${opts.cwd}`);
     }
-    const args = ["--mode", "rpc", ...sessionArgs];
-    if (opts.systemPromptFile) {
+    if (opts.systemPromptFile && !fs.existsSync(opts.systemPromptFile)) {
       // pi treats a nonexistent path as literal prompt text, so check it here.
-      if (!fs.existsSync(opts.systemPromptFile)) {
-        throw new Error(`System prompt file does not exist: ${opts.systemPromptFile}`);
-      }
-      args.push("--append-system-prompt", opts.systemPromptFile);
+      throw new Error(`System prompt file does not exist: ${opts.systemPromptFile}`);
     }
-
     const env: Record<string, string | undefined> = { ...(this.options.env ?? process.env), ...opts.env };
     const argv = this.resolveArgv(env, this.options.executablePath);
     if (!argv) throw new Error("pi executable not found");
-
-    // `pi` is usually an `env node` script: make its runtime findable under a GUI PATH.
-    const dirs = new Set((env.PATH ?? "").split(path.delimiter).filter(Boolean));
-    if (path.isAbsolute(argv[0]!)) dirs.add(path.dirname(argv[0]!));
-    for (const dir of guiBinDirs(env.HOME || os.homedir())) dirs.add(dir);
-    env.PATH = Array.from(dirs).join(path.delimiter);
-
-    const child = Bun.spawn([...argv, ...args], {
+    const stateDir = opts.stateDir ?? this.options.stateDir;
+    if (!stateDir) throw new Error("Clip state directory is unavailable for model policy files");
+    const configArgs = readConfigFile(stateDir)?.harnessArgs;
+    const userArgs =
+      Array.isArray(configArgs) && configArgs.every((a): a is string => typeof a === "string")
+        ? [...configArgs]
+        : undefined;
+    const executable = argv.length === 1 && path.isAbsolute(argv[0]!) ? argv[0]! : undefined;
+    const built = await buildRestrictedHarnessCommand({
+      ...(this.options.modelLaunch ?? {}),
+      stateDir,
+      env: Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => entry[1] !== undefined)),
       cwd: opts.cwd,
-      env,
+      existingHarness: "pi",
+      sessionIds: { pi: session.id },
+      sessionArgs: session.args,
+      commandPrefix: [...argv],
+      baseArgs: ["--mode", "rpc"],
+      promptFile: opts.systemPromptFile,
+      userArgs,
+      ...(executable ? { executableOverride: executable } : {}),
+    });
+    if (run.closing) throw new Error("Run was cancelled before pi started");
+    const childEnv: Record<string, string> = { ...built.env };
+    // `pi` is usually an `env node` script: make its runtime findable under a GUI PATH.
+    const dirs = new Set((childEnv.PATH ?? "").split(path.delimiter).filter(Boolean));
+    if (path.isAbsolute(argv[0]!)) dirs.add(path.dirname(argv[0]!));
+    for (const dir of guiBinDirs(childEnv.HOME || os.homedir())) dirs.add(dir);
+    childEnv.PATH = Array.from(dirs).join(path.delimiter);
+
+    const child = Bun.spawn(built.command, {
+      cwd: opts.cwd,
+      env: childEnv,
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",

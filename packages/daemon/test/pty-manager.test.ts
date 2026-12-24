@@ -149,6 +149,7 @@ function writePrConfig(
 
 function makePrManager(stateDir: string, runtime?: TaskRuntime): PtyManager {
   const manager = new PtyManager({
+      modelLaunch: { testOnlyUnrestricted: true },
     stateDir,
     runtime,
     idleTimeoutMs: 200,
@@ -231,6 +232,7 @@ function makeGatedFetchWrapper(root: string): {
 
 function makeGatedPrManager(stateDir: string, wrapperDir: string): PtyManager {
   const manager = new PtyManager({
+    modelLaunch: { testOnlyUnrestricted: true },
     stateDir,
     idleTimeoutMs: 5000,
     shellEnv: {
@@ -869,6 +871,7 @@ describe("PtyManager smart repo & context binding", () => {
       { mode: 0o755 },
     );
     const manager = new PtyManager({
+      modelLaunch: { testOnlyUnrestricted: true },
       stateDir,
       idleTimeoutMs: 200,
       shellEnv: { PATH: `${wrapperDir}:${process.env.PATH ?? "/usr/bin:/bin"}` },
@@ -1046,13 +1049,17 @@ describe("PtyManager smart repo & context binding", () => {
       ].join("\n"),
       { encoding: "utf8", mode: 0o755 },
     );
-    const manager = new SessionManager(stateDir, {
-      id: "test-sh",
-      name: "test-sh",
-      label: "Test shell",
-      command: "/bin/sh",
-      args: [scriptPath],
-    });
+    const manager = new SessionManager(
+      stateDir,
+      {
+        id: "test-sh",
+        name: "test-sh",
+        label: "Test shell",
+        command: "/bin/sh",
+        args: [scriptPath],
+      },
+      { testOnlyUnrestricted: true },
+    );
     const key = "gh:acme/demo-repo#77";
     try {
       const first = new MessageCollector();
@@ -1160,6 +1167,7 @@ describe("PtyManager smart repo & context binding", () => {
     });
 
     const manager = new PtyManager({
+      modelLaunch: { testOnlyUnrestricted: true },
       stateDir,
       idleTimeoutMs: 200,
       shellEnv: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
@@ -1415,6 +1423,7 @@ describe("PtyManager smart repo & context binding", () => {
     process.env.SSH_AUTH_SOCK = "/tmp/inherited-wrong.sock";
     try {
       const manager = new PtyManager({
+        modelLaunch: { testOnlyUnrestricted: true },
         stateDir,
         idleTimeoutMs: 200,
         shellEnv: {
@@ -1696,6 +1705,7 @@ describe("PtyManager PTY lifecycle", () => {
     });
 
     const manager = new PtyManager({
+      modelLaunch: { testOnlyUnrestricted: true },
       stateDir,
       idleTimeoutMs: 180,
       shellEnv: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
@@ -1795,6 +1805,7 @@ describe("PtyManager PTY lifecycle", () => {
     });
 
     const manager = new PtyManager({
+      modelLaunch: { testOnlyUnrestricted: true },
       stateDir,
       idleTimeoutMs: 500,
       shellEnv: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
@@ -1840,6 +1851,7 @@ describe("PtyManager PTY lifecycle", () => {
     });
 
     const manager = new PtyManager({
+      modelLaunch: { testOnlyUnrestricted: true },
       stateDir,
       idleTimeoutMs: 500,
       shellEnv: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
@@ -1881,7 +1893,7 @@ describe("PtyManager PTY lifecycle", () => {
     expect(listed?.state).toBe("exited");
   });
 
-  test("opencode probe is synchronous so attach, input, resize, detach, and closeRevoked see the session immediately", async () => {
+  test("opencode probe is synchronous and pending attach input, resize, detach, and revocation behave", async () => {
     resetOpenCodeCapabilityCache();
     const stateDir = makeTempDir("clip-pty-oc-sync-");
     const binDir = makeTempDir("clip-pty-oc-bin-");
@@ -1909,13 +1921,14 @@ describe("PtyManager PTY lifecycle", () => {
       repoRoots: [makeTempDir("clip-pty-oc-roots-")],
     });
     const manager = new PtyManager({
+      modelLaunch: { testOnlyUnrestricted: true },
       stateDir,
       idleTimeoutMs: 5000,
       shellEnv: { PATH: `${binDir}:/usr/bin:/bin` },
     });
     managers.push(manager);
 
-    // The delayed probe blocks attach, so the session is live before attach yields.
+    // The delayed probe runs synchronously while the launch is still pending.
     const taskId = "task-oc-sync";
     const c1 = new MessageCollector();
     const attach1 = manager.attach(c1.sink, {
@@ -1924,10 +1937,11 @@ describe("PtyManager PTY lifecycle", () => {
       rows: 24,
       prompt: "first prompt",
     });
-    expect(manager.hasSession(taskId)).toBe(true);
+    expect(manager.hasSession(taskId)).toBe(false);
     expect(manager.input(taskId, "typed-early\r")).toEqual({ ok: true });
     manager.resize(taskId, 100, 30);
     await attach1;
+    expect(manager.hasSession(taskId)).toBe(true);
     await c1.waitForOutput(taskId, "OC:typed-early");
     expect(fs.readFileSync(startedLog, "utf8")).toContain("first prompt");
 
@@ -1963,7 +1977,69 @@ describe("PtyManager PTY lifecycle", () => {
     });
     manager.closeRevoked("t=acme.atlassian.net|jira:SEC-99");
     await attach3;
-    expect(manager.list().find((s) => s.taskId === revokedTaskId)?.state).toBe("exited");
+    expect(manager.list().find((s) => s.taskId === revokedTaskId)).toBeUndefined();
+    expect(fs.existsSync(startedLog) ? fs.readFileSync(startedLog, "utf8") : "").not.toContain("SEC-99");
+  });
+
+  test("simultaneous attaches share one launch and a pending kill prevents spawning", async () => {
+    const stateDir = makeTempDir("clip-pty-inflight-");
+    const log = path.join(stateDir, "launches.log");
+    const script = path.join(stateDir, "launch-log.sh");
+    fs.writeFileSync(script, `#!/bin/sh\necho launch >> "${log}"\necho READY\nsleep 5\n`, {
+      mode: 0o755,
+    });
+    writeUserConfig(stateDir, {
+      harness: "echo-harness",
+      harnessCommand: "/bin/sh",
+      harnessArgs: [script],
+    });
+    const manager = new PtyManager({
+      modelLaunch: { testOnlyUnrestricted: true },
+      stateDir,
+      idleTimeoutMs: 500,
+      shellEnv: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+    });
+    managers.push(manager);
+
+    const taskId = "task-inflight-1";
+    const c1 = new MessageCollector();
+    const c2 = new MessageCollector();
+    const a1 = manager.attach(c1.sink, { taskId, cols: 80, rows: 24 });
+    const a2 = manager.attach(c2.sink, { taskId, cols: 80, rows: 24 });
+    await Promise.all([a1, a2]);
+    await c1.waitForOutput(taskId, "READY");
+    expect(fs.readFileSync(log, "utf8").trim().split("\n")).toHaveLength(1);
+    expect(manager.list().filter((s) => s.taskId === taskId)).toHaveLength(1);
+
+    const taskId2 = "task-inflight-kill";
+    const c3 = new MessageCollector();
+    const a3 = manager.attach(c3.sink, { taskId: taskId2, cols: 80, rows: 24 });
+    manager.kill(taskId2);
+    await a3;
+    expect(manager.list().some((s) => s.taskId === taskId2)).toBe(false);
+  });
+
+  test("detaching does not cancel a pending launch carrying a prompt", async () => {
+    const stateDir = makeTempDir("clip-pty-detach-");
+    writeUserConfig(stateDir, {
+      harness: "echo-harness",
+      harnessCommand: "/bin/sh",
+      harnessArgs: ["-c", "echo READY; sleep 5"],
+    });
+    const manager = new PtyManager({
+      modelLaunch: { testOnlyUnrestricted: true },
+      stateDir,
+      idleTimeoutMs: 500,
+      shellEnv: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+    });
+    managers.push(manager);
+
+    const taskId = "task-detach-prompt";
+    const c1 = new MessageCollector();
+    const attach = manager.attach(c1.sink, { taskId, cols: 80, rows: 24, prompt: "KEEP-ME" });
+    manager.detach(c1.sink, taskId);
+    await attach;
+    expect(manager.list().find((s) => s.taskId === taskId)?.state).toBe("running");
   });
 
   test("closeRevoked kills matching overlay PTY session and deletes workspace context.md", async () => {
@@ -1976,6 +2052,7 @@ describe("PtyManager PTY lifecycle", () => {
     });
 
     const manager = new PtyManager({
+      modelLaunch: { testOnlyUnrestricted: true },
       stateDir,
       idleTimeoutMs: 500,
       shellEnv: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
@@ -2051,7 +2128,7 @@ describe("PtyManager PTY lifecycle", () => {
     });
     ensureCliLauncher(stateDir);
 
-    const daemon = await startDaemon({ stateDir });
+    const daemon = await startDaemon({ stateDir, modelLaunch: { testOnlyUnrestricted: true } });
     if (daemon.alreadyRunning) throw new Error("unexpected running daemon");
     daemonStops.push(daemon.stop);
     const runtime = daemon.runtime;
@@ -2182,6 +2259,7 @@ describe("PtyManager PTY lifecycle", () => {
     );
 
     const manager = new PtyManager({
+      modelLaunch: { testOnlyUnrestricted: true },
       stateDir,
       runtime,
       idleTimeoutMs: 500,
@@ -2264,6 +2342,7 @@ describe("PtyManager PTY lifecycle", () => {
     const stateDir = makeTempDir("clip-pty-nonce-");
     writeLifecycleHarness(stateDir);
     const manager = new PtyManager({
+      modelLaunch: { testOnlyUnrestricted: true },
       stateDir,
       idleTimeoutMs: 5000,
       shellEnv: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
@@ -2307,6 +2386,7 @@ describe("PtyManager PTY lifecycle", () => {
     const stateDir = makeTempDir("clip-pty-wait-");
     writeLifecycleHarness(stateDir);
     const manager = new PtyManager({
+      modelLaunch: { testOnlyUnrestricted: true },
       stateDir,
       idleTimeoutMs: 120,
       shellEnv: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
@@ -2382,6 +2462,7 @@ describe("PtyManager PTY lifecycle", () => {
     const stateDir = makeTempDir("clip-pty-pending-");
     writeLifecycleHarness(stateDir);
     const manager = new PtyManager({
+      modelLaunch: { testOnlyUnrestricted: true },
       stateDir,
       idleTimeoutMs: 5000,
       shellEnv: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
@@ -2441,6 +2522,7 @@ describe("PtyManager PTY lifecycle", () => {
     const stateDir = makeTempDir("clip-pty-clear-pending-");
     writeLifecycleHarness(stateDir);
     const manager = new PtyManager({
+      modelLaunch: { testOnlyUnrestricted: true },
       stateDir,
       idleTimeoutMs: 5000,
       shellEnv: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
@@ -2482,6 +2564,7 @@ describe("PtyManager PTY lifecycle", () => {
     const stateDir = makeTempDir("clip-pty-children-");
     writeLifecycleHarness(stateDir);
     const manager = new PtyManager({
+      modelLaunch: { testOnlyUnrestricted: true },
       stateDir,
       idleTimeoutMs: 5000,
       shellEnv: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
@@ -2556,6 +2639,7 @@ describe("PtyManager PTY lifecycle", () => {
     const stateDir = makeTempDir("clip-pty-idle-prompt-");
     writeLifecycleHarness(stateDir);
     const manager = new PtyManager({
+      modelLaunch: { testOnlyUnrestricted: true },
       stateDir,
       idleTimeoutMs: 5000,
       shellEnv: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
@@ -2638,11 +2722,20 @@ describe("PtyManager PTY lifecycle", () => {
     const runtime = new TaskRuntime({
       stateDir,
       harnessAdapters: new Map([
-        ["pi", new PiRpcAdapter({ command: [process.execPath, FAKE_PI], env: piEnv, killGraceMs: 500 })],
+        [
+          "pi",
+          new PiRpcAdapter({
+            command: [process.execPath, FAKE_PI],
+            env: piEnv,
+            killGraceMs: 500,
+            modelLaunch: { testOnlyUnrestricted: true },
+          }),
+        ],
       ]),
     });
     runtimes.push(runtime);
     const ptyManager = new PtyManager({
+      modelLaunch: { testOnlyUnrestricted: true },
       stateDir,
       runtime,
       idleTimeoutMs: 500,
@@ -2784,7 +2877,7 @@ describe("PtyManager PTY lifecycle", () => {
     });
     ensureCliLauncher(stateDir);
 
-    const daemon = await startDaemon({ stateDir });
+    const daemon = await startDaemon({ stateDir, modelLaunch: { testOnlyUnrestricted: true } });
     if (daemon.alreadyRunning) throw new Error("unexpected running daemon");
     daemonStops.push(daemon.stop);
     const { runtime, ptyManager } = daemon;

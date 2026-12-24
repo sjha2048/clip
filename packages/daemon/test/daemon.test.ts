@@ -268,7 +268,7 @@ describe("daemon Unix socket survival", () => {
     let stopDaemon: (() => void) | null = null;
 
     try {
-      const started = await startDaemon({ stateDir, registerSignals: false });
+      const started = await startDaemon({ modelLaunch: { testOnlyUnrestricted: true }, stateDir, registerSignals: false });
       expect(started.alreadyRunning).toBe(false);
       if (started.alreadyRunning) throw new Error("unexpected alreadyRunning");
       stopDaemon = started.stop;
@@ -356,7 +356,11 @@ describe("daemon Unix socket lifecycle events", () => {
       "utf8",
     );
     try {
-      const started = await startDaemon({ stateDir, registerSignals: false });
+      const started = await startDaemon({
+        stateDir,
+        registerSignals: false,
+        modelLaunch: { testOnlyUnrestricted: true },
+      });
       if (started.alreadyRunning) throw new Error("unexpected alreadyRunning");
       stopDaemon = started.stop;
       const taskId = "task-daemon-pty-event";
@@ -424,6 +428,38 @@ describe("daemon Unix socket lifecycle events", () => {
 describe("native host shim end-to-end", () => {
   test("auto-spawns daemon, survives host exit, and replays on second host attach", async () => {
     const stateDir = createTempStateDir();
+    const prevSkip = process.env.CLIP_SKIP_SHELL_ENV;
+    const prevPath = process.env.PATH;
+    process.env.CLIP_SKIP_SHELL_ENV = "1";
+    fs.writeFileSync(
+      configPath(stateDir),
+      JSON.stringify({
+        harness: "omp",
+        model: "github-copilot/fake-model",
+        approvedProviders: [{ id: "github-copilot", hosts: ["127.0.0.1"], defaultModel: "fake-model" }],
+      }),
+      "utf8",
+    );
+    const fakeBin = fs.mkdtempSync(path.join(os.tmpdir(), "clip-omp-bin-"));
+    const fakeOmp = path.join(fakeBin, "omp");
+    fs.writeFileSync(
+      fakeOmp,
+      `#!/bin/sh
+for a in "$@"; do
+  if [ "$a" = "models" ]; then
+    printf '%s' '{"models":[{"provider":"github-copilot","kind":"chat","id":"fake-model","selector":"github-copilot/fake-model","name":"Fake","contextWindow":128000,"maxTokens":16384,"input":["text"]}]}'
+    exit 0
+  fi
+done
+if [ -n "$CLIP_MODEL_GUARD_PROBE_FILE" ]; then
+  printf '{"ok":true,"nonce":"%s","harness":"omp","version":1}' "$CLIP_MODEL_GUARD_PROBE_NONCE" > "$CLIP_MODEL_GUARD_PROBE_FILE"
+  exit 0
+fi
+exec /bin/sh -i
+`,
+      { mode: 0o700 },
+    );
+    process.env.PATH = `${fakeBin}${path.delimiter}${prevPath ?? "/usr/bin:/bin"}`;
 
     try {
       const host1 = spawnNativeHost(stateDir);
@@ -463,6 +499,10 @@ describe("native host shim end-to-end", () => {
       const exit2 = await host2.proc.exited;
       expect(exit2).toBe(0);
     } finally {
+      if (prevSkip === undefined) delete process.env.CLIP_SKIP_SHELL_ENV;
+      else process.env.CLIP_SKIP_SHELL_ENV = prevSkip;
+      if (prevPath === undefined) delete process.env.PATH;
+      else process.env.PATH = prevPath;
       try {
         const daemonPid = Number.parseInt(fs.readFileSync(pidPath(stateDir), "utf8").trim(), 10);
         if (Number.isInteger(daemonPid) && daemonPid > 0) {
@@ -472,6 +512,7 @@ describe("native host shim end-to-end", () => {
         // Daemon already stopped or pid file absent.
       }
       fs.rmSync(stateDir, { recursive: true, force: true });
+      fs.rmSync(fakeBin, { recursive: true, force: true });
     }
   });
 });
@@ -493,7 +534,7 @@ describe("harness switcher", () => {
 
     const prevSkip = process.env.CLIP_SKIP_SHELL_ENV;
     process.env.CLIP_SKIP_SHELL_ENV = "1";
-    const started = await startDaemon({ stateDir, registerSignals: false });
+    const started = await startDaemon({ modelLaunch: { testOnlyUnrestricted: true }, stateDir, registerSignals: false });
     if (started.alreadyRunning) throw new Error("expected fresh daemon");
 
     try {
@@ -564,7 +605,7 @@ describe("artifact binding and live context", () => {
 
     const prevSkip = process.env.CLIP_SKIP_SHELL_ENV;
     process.env.CLIP_SKIP_SHELL_ENV = "1";
-    const started = await startDaemon({ stateDir, registerSignals: false });
+    const started = await startDaemon({ modelLaunch: { testOnlyUnrestricted: true }, stateDir, registerSignals: false });
     if (started.alreadyRunning) throw new Error("expected fresh daemon");
 
     try {

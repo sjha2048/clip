@@ -35,26 +35,53 @@ export interface CustomHarnessEntry {
 
 export interface ClipUserConfig {
   harness: string;
+  model?: string;
   harnessCommand?: string;
   harnessArgs?: string[];
   repoRoots: string[];
 }
 
-interface ClipConfigFile {
+export interface ClipConfigFile {
   defaultHarness?: string;
   harness?: string | CustomHarnessEntry;
+  model?: string;
+  approvedProviders?: unknown;
   harnessCommand?: string;
   harnessArgs?: string[];
   harnesses?: CustomHarnessEntry[];
   repoRoots?: string[];
   repoOverrides?: Record<string, string>;
+  /** Names or paths of global harness extensions Clip may load. Empty loads none. */
+  allowedExtensions?: string[];
   /** "terminal" runs background tasks in a terminal that `clip attach` can join. */
   runMode?: "background" | "terminal";
   [key: string]: unknown;
 }
 
+/** Thrown when config.json cannot be read or parsed; saving must not overwrite it. */
+export class ConfigFileError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ConfigFileError";
+  }
+}
+
+export interface ConfigFileState {
+  config: ClipConfigFile | null;
+  /** Set when config.json exists but is unreadable or unparseable. */
+  error?: string;
+}
+
 export function loadRunMode(stateDir: string): "rpc" | "pty" {
   return readConfigFile(stateDir)?.runMode === "terminal" ? "pty" : "rpc";
+}
+
+export function loadAllowedExtensions(stateDir: string): string[] {
+  const cfg = readConfigFile(stateDir);
+  if (!Array.isArray(cfg?.allowedExtensions)) return [];
+  return cfg.allowedExtensions
+    .filter((value): value is string => typeof value === "string" && value.trim().length > 0)
+    .map((value) => value.trim());
 }
 
 function expandHome(raw: string): string {
@@ -86,20 +113,44 @@ export function loadRepoConfig(stateDir: string): RepoMatchConfig {
   return out;
 }
 
-function readConfigFile(stateDir: string): ClipConfigFile | null {
+export function readConfigFileState(stateDir: string): ConfigFileState {
+  let raw: string;
   try {
-    const raw = fs.readFileSync(configPath(stateDir), "utf8");
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? (parsed as ClipConfigFile)
-      : null;
-  } catch {
-    return null;
+    raw = fs.readFileSync(configPath(stateDir), "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") return { config: null };
+    const detail = error instanceof Error ? error.message : String(error);
+    return {
+      config: null,
+      error: `config.json could not be read (${detail}); refusing to treat it as empty.`,
+    };
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return {
+        config: null,
+        error: "config.json must contain a JSON object; refusing to treat it as empty.",
+      };
+    }
+    return { config: parsed as ClipConfigFile };
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    return {
+      config: null,
+      error: `config.json is not valid JSON (${detail}); refusing to treat it as empty.`,
+    };
   }
 }
 
+export function readConfigFile(stateDir: string): ClipConfigFile | null {
+  return readConfigFileState(stateDir).config;
+}
+
 export function readUserConfig(stateDir: string): ClipUserConfig {
-  const cfg = readConfigFile(stateDir);
+  const state = readConfigFileState(stateDir);
+  if (state.error) throw new ConfigFileError(state.error);
+  const cfg = state.config;
   let harness: string = DEFAULT_HARNESS.name;
   if (typeof cfg?.harness === "string" && cfg.harness.trim().length > 0) {
     harness = cfg.harness.trim();
@@ -119,6 +170,9 @@ export function readUserConfig(stateDir: string): ClipUserConfig {
       ? [...cfg.harnessArgs]
       : undefined;
 
+  const model =
+    typeof cfg?.model === "string" && cfg.model.trim().length > 0 ? cfg.model.trim() : undefined;
+
   const configuredRoots = Array.isArray(cfg?.repoRoots)
     ? cfg.repoRoots
         .filter((r): r is string => typeof r === "string" && r.trim().length > 0)
@@ -128,6 +182,7 @@ export function readUserConfig(stateDir: string): ClipUserConfig {
 
   return {
     harness,
+    ...(model ? { model } : {}),
     ...(harnessCommand ? { harnessCommand } : {}),
     ...(harnessArgs ? { harnessArgs } : {}),
     repoRoots,
@@ -138,11 +193,21 @@ export function writeUserConfig(
   stateDir: string,
   patch: Partial<ClipUserConfig>,
 ): ClipUserConfig {
-  const existing = readConfigFile(stateDir) ?? {};
+  const state = readConfigFileState(stateDir);
+  if (state.error) throw new ConfigFileError(state.error);
+  const existing = state.config ?? {};
   const next: ClipConfigFile = { ...existing };
 
   if (patch.harness !== undefined) {
     next.harness = patch.harness.trim() || DEFAULT_HARNESS.name;
+  }
+  if (patch.model !== undefined) {
+    const trimmed = patch.model.trim();
+    if (trimmed.length > 0) {
+      next.model = trimmed;
+    } else {
+      delete next.model;
+    }
   }
   if (patch.harnessCommand !== undefined) {
     const trimmed = patch.harnessCommand.trim();
@@ -399,4 +464,52 @@ export function resolveShellEnv(): Record<string, string> {
 
   cachedShellEnv = baseEnv;
   return { ...baseEnv };
+}
+
+
+/** Persist the saved harness/model choice without touching unrelated config keys. */
+export function writeModelChoice(
+  stateDir: string,
+  patch: { harness?: string | null; model?: string | null },
+): void {
+  const state = readConfigFileState(stateDir);
+  if (state.error) throw new ConfigFileError(state.error);
+  const existing = state.config ?? {};
+  const next: ClipConfigFile = { ...existing };
+  if (patch.harness !== undefined) {
+    const trimmed = patch.harness?.trim() ?? "";
+    if (trimmed.length > 0) next.harness = trimmed;
+    else delete next.harness;
+  }
+  if (patch.model !== undefined) {
+    const trimmed = patch.model?.trim() ?? "";
+    if (trimmed.length > 0) next.model = trimmed;
+    else delete next.model;
+  }
+  ensureDir(stateDir);
+  fs.writeFileSync(configPath(stateDir), `${JSON.stringify(next, null, 2)}\n`, {
+    encoding: "utf8",
+    mode: 0o600,
+  });
+}
+
+/** Raw saved harness choice, without defaulting to a harness the user never saved. */
+export function readSavedHarnessChoice(stateDir: string): string | undefined {
+  const cfg = readConfigFile(stateDir);
+  if (!cfg) return undefined;
+  if (typeof cfg.harness === "string" && cfg.harness.trim().length > 0) return cfg.harness.trim();
+  if (cfg.harness && typeof cfg.harness === "object") {
+    const object = cfg.harness as CustomHarnessEntry;
+    const id = object.id || object.name;
+    return typeof id === "string" && id.trim().length > 0 ? id.trim() : undefined;
+  }
+  if (typeof cfg.defaultHarness === "string" && cfg.defaultHarness.trim().length > 0) {
+    return cfg.defaultHarness.trim();
+  }
+  return undefined;
+}
+
+export function readSavedModelChoice(stateDir: string): string | undefined {
+  const model = readConfigFile(stateDir)?.model;
+  return typeof model === "string" && model.trim().length > 0 ? model.trim() : undefined;
 }

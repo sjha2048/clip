@@ -33,6 +33,8 @@ export interface HarnessDiscoveryResult {
 }
 
 export interface HarnessStartOptions {
+  /** Clip state dir used for policy files and guard work. */
+  stateDir?: string;
   taskId: string;
   runId: string;
   submissionId: string;
