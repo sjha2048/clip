@@ -1,0 +1,36 @@
+packages/daemon/src/daemon.ts
+  h_5a0a1d6be5b4d2 425-434
+packages/daemon/src/harness/plugins.ts
+  h_5a0a1d6be5b4d2 1-280
+packages/daemon/src/harness/pty-adapters.ts
+  h_5a0a1d6be5b4d2 2,6-7,19-22,83-100,103-109,144-192,213-228,235-236,245-246,252,283,285,288-290,294-372
+packages/daemon/src/pty-manager.ts
+  h_5a0a1d6be5b4d2 1,10-11,17-20,63,81-85,376-482,626-627,636-637,639-656,658,660-667,669,672-697,699,701-732,734-736,738-740,742-749,751-776,877-882,889,892,950,962
+packages/daemon/test/daemon.test.ts
+  h_5a0a1d6be5b4d2 335-423
+packages/daemon/test/harness-e2e.test.ts
+  h_5a0a1d6be5b4d2 1-1268
+packages/daemon/test/pty-manager.test.ts
+  h_5a0a1d6be5b4d2 12,14-15,300,308-309,330-331,344,355-662,681,1305-1389,1657-2035
+packages/macos/Sources/ClipApp/AppDelegate.swift
+  h_5a0a1d6be5b4d2 15,118,122-126,130-132,134-138,142-157
+packages/macos/Sources/ClipApp/Notifications.swift
+  h_5a0a1d6be5b4d2 61-62,66,69-78,81-102,105-109
+packages/macos/Sources/ClipApp/PanelController.swift
+  h_5a0a1d6be5b4d2 749,761,775
+packages/macos/Sources/ClipApp/Protocol.swift
+  h_5a0a1d6be5b4d2 103-111,120,393,411,453
+packages/shared/src/protocol.ts
+  h_5a0a1d6be5b4d2 430-438,445-454,463,579,795-825,884-891
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "879ad4958c89394ecddfcef8ac138d98f53093eb",
+  "prompts": {},
+  "humans": {
+    "h_5a0a1d6be5b4d2": {
+      "author": "sjha2048 <sjha200000@gmail.com>"
+    }
+  }
+}
