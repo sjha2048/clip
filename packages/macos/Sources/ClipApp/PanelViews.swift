@@ -187,6 +187,7 @@ final class FrostedPanelView: NSView {
 
 /// Button that runs a closure; keeps the values it was built with (e.g. a request's ids).
 final class ActionButton: NSButton {
+    static let quietPadding: CGFloat = 6
     private var handler: () -> Void = {}
     private var isQuiet = false
     private var quietColor: NSColor?
@@ -249,7 +250,7 @@ final class ActionButton: NSButton {
 
     override var intrinsicContentSize: NSSize {
         let base = super.intrinsicContentSize
-        if isQuiet { return NSSize(width: base.width + 12, height: 26) }
+        if isQuiet { return NSSize(width: base.width + Self.quietPadding * 2, height: 26) }
         return NSSize(width: max(base.width + 24, 64), height: 28)
     }
 
@@ -294,6 +295,7 @@ final class ActionButton: NSButton {
             let color = (isHovered || isToggled) ? Palette.primary : (quietColor ?? Palette.secondary)
             let style = NSMutableParagraphStyle()
             style.alignment = .center
+            style.lineBreakMode = .byTruncatingTail
             attributedTitle = NSAttributedString(
                 string: title,
                 attributes: [
@@ -348,6 +350,7 @@ final class ActionButton: NSButton {
 
         let style = NSMutableParagraphStyle()
         style.alignment = .center
+        style.lineBreakMode = .byTruncatingTail
         attributedTitle = NSAttributedString(
             string: title,
             attributes: [

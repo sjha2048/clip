@@ -75,9 +75,15 @@ final class PanelController: NSObject, NSTextViewDelegate, NSWindowDelegate {
     var clipboardText: () -> String? = { NSPasteboard.general.string(forType: .string) }
 
     private var expanded = false {
-        didSet { panel.passEscapeToContent = expanded }
+        didSet {
+            panel.passEscapeToContent = expanded
+            if expanded, modelPicker.isOpen {
+                modelPicker.dismiss(restoreFocus: false)
+            }
+        }
     }
     private var isDocked = false
+    private var isHidingPanel = false
     private var showRail = true
     private var savedAdeFrame: NSRect?
     private var notice: String?
@@ -90,6 +96,22 @@ final class PanelController: NSObject, NSTextViewDelegate, NSWindowDelegate {
     private var activeCwd: String?
     private var activeHarness: String?
     private var modelState: ModelStateInfo?
+    private var pickerHarness: String?
+    private var pickerHarnessTouched = false
+    private lazy var modelPicker: ModelPickerController = {
+        let picker = ModelPickerController()
+        picker.setAppearance(NSAppearance(named: .darkAqua))
+        picker.onPick = { [weak self] harness, selector in
+            self?.pickModel(harness: harness, selector: selector)
+        }
+        picker.onHarnessChange = { [weak self] harness in
+            self?.pickHarness(harness)
+        }
+        picker.onClose = { [weak self] restoreFocus in
+            self?.modelPickerDidClose(restoreFocus: restoreFocus)
+        }
+        return picker
+    }()
     private var clipboardResetTask: Task<Void, Never>?
     /// Unsent compact prompts kept per task while the terminal is showing.
     private var keptDrafts: [String: String] = [:]
@@ -111,6 +133,8 @@ final class PanelController: NSObject, NSTextViewDelegate, NSWindowDelegate {
     private let compactColumn = Views.column(spacing: 10)
     private var compactModelRow: NSStackView!
     private var compactModelChip: ActionButton!
+    private var compactSessionRow: NSView!
+    private var compactSessionLabel: NSTextField!
     let textView = PromptTextView(frame: NSRect(x: 0, y: 0, width: PanelController.compactWidth - 28, height: 33))
     private let inputScroll = NSScrollView()
     private var inputHeight: NSLayoutConstraint!
@@ -137,7 +161,14 @@ final class PanelController: NSObject, NSTextViewDelegate, NSWindowDelegate {
         buildViews()
 
         panel.delegate = self
-        panel.onEscape = { [weak self] in self?.hide(restoreFocus: true) }
+        panel.onEscape = { [weak self] in
+            guard let self else { return }
+            if self.modelPicker.isOpen {
+                self.modelPicker.dismiss(restoreFocus: true)
+            } else {
+                self.hide(restoreFocus: true)
+            }
+        }
         panel.onClose = { [weak self] in self?.hide(restoreFocus: true) }
         panel.onToggleDetails = { [weak self] in self?.toggleDetails() }
         panel.onToggleRail = { [weak self] in self?.toggleRail() }
@@ -196,6 +227,9 @@ final class PanelController: NSObject, NSTextViewDelegate, NSWindowDelegate {
     /// Clicking anywhere outside Clip dismisses the overlay without killing background PTY sessions.
     func windowDidResignKey(_ notification: Notification) {
         guard !offscreen, panel.isVisible else { return }
+        // The picker popover is its own key window. Losing key to it must never hide Clip.
+        // When focus goes to another app instead, the picker close handler hides Clip.
+        if modelPicker.isOpen { return }
         hide(restoreFocus: false)
     }
 
@@ -227,6 +261,9 @@ final class PanelController: NSObject, NSTextViewDelegate, NSWindowDelegate {
 
     /// Hotkey / menu entry point.
     func present() {
+        if modelPicker.isOpen {
+            modelPicker.dismiss(restoreFocus: true)
+        }
         if panel.isVisible {
             if panel.isKeyWindow {
                 if expanded { terminalView.focusTerminal() } else { panel.makeFirstResponder(textView) }
@@ -272,7 +309,12 @@ final class PanelController: NSObject, NSTextViewDelegate, NSWindowDelegate {
 
     /// Hides the overlay without killing the background PTY session.
     func hide(restoreFocus: Bool) {
-        guard panel.isVisible else { return }
+        guard panel.isVisible, !isHidingPanel else { return }
+        isHidingPanel = true
+        defer { isHidingPanel = false }
+        if modelPicker.isOpen {
+            modelPicker.dismiss(restoreFocus: false)
+        }
         current.clearQueued()
         if let taskId = activePtyTaskId {
             daemon?.send(.ptyDetach(taskId: taskId))
@@ -814,6 +856,9 @@ final class PanelController: NSObject, NSTextViewDelegate, NSWindowDelegate {
                 updateBadge()
             }
             sessionRail.update(sessions: ptySessions, activeTaskId: activePtyTaskId)
+            if taskId == (activePtyTaskId ?? current.boundTaskId) {
+                refreshCompactModelRow()
+            }
 
         case .ptySessions(let sessions):
             ptySessions = sessions
@@ -826,6 +871,7 @@ final class PanelController: NSObject, NSTextViewDelegate, NSWindowDelegate {
                 updateBadge()
             }
             sessionRail.update(sessions: ptySessions, activeTaskId: activePtyTaskId)
+            refreshCompactModelRow()
 
         case .error(let error):
             failed(error)
@@ -900,7 +946,7 @@ final class PanelController: NSObject, NSTextViewDelegate, NSWindowDelegate {
     }
 
     func textView(_ textView: NSTextView, shouldChangeTextIn range: NSRange, replacementString: String?) -> Bool {
-        !current.queued
+        !current.queued && !modelPicker.isOpen
     }
 
     func textDidChange(_ notification: Notification) {
@@ -919,6 +965,13 @@ final class PanelController: NSObject, NSTextViewDelegate, NSWindowDelegate {
     }
 
     func textView(_ textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+        if modelPicker.isOpen {
+            // Keys belong to the picker while it is open. Return must never launch a session.
+            if selector == #selector(NSResponder.cancelOperation(_:)) {
+                modelPicker.dismiss(restoreFocus: true)
+            }
+            return true
+        }
         switch selector {
         case #selector(NSResponder.insertNewline(_:)):
             if NSApp.currentEvent?.modifierFlags.contains(.shift) == true {
@@ -1012,94 +1065,180 @@ final class PanelController: NSObject, NSTextViewDelegate, NSWindowDelegate {
 
     private func renderCompactChoice() {
         guard let chip = compactModelChip else { return }
-        let choice = effectiveCompactChoice()
+        let choice = newSessionChoice()
         chip.title = choice.title
         chip.toolTip = choice.tooltip
         chip.isEnabled = daemon != nil || modelState != nil
+        let sessionText = attachedSessionLabel()
+        compactSessionLabel?.stringValue = sessionText ?? ""
+        compactSessionRow?.isHidden = sessionText == nil
+        compactSessionLabel?.toolTip = sessionText
     }
 
-    private func effectiveCompactChoice() -> (title: String, tooltip: String) {
-        if let taskId = activePtyTaskId ?? current.boundTaskId,
-           let session = ptySessions.first(where: { $0.taskId == taskId }),
-           let provider = session.provider, let model = session.model {
-            let label = modelState?.harnesses.first(where: { $0.id == session.harness })?.label ?? session.harness
-            return ("\(label) · \(provider) · \(model)", "This session's effective model")
-        }
+    /// The compact chip always describes the effective choice for new sessions, never the
+    /// model an already running session happens to use.
+    private func newSessionChoice() -> (title: String, tooltip: String) {
         if let effective = modelState?.effective {
-            let label = modelState?.harnesses.first(where: { $0.id == effective.harness })?.label ?? effective.harness
-            return ("\(label) · \(effective.provider) · \(effective.model)", modelState?.reason ?? "Model used for the next session")
+            let text = ModelSelection.choiceText(
+                harnessId: effective.harness, selector: effective.selector, state: modelState)
+            return ("New: \(text)", modelState?.reason?.nonEmptyTrimmed ?? "Model used for new sessions")
         }
-        if let reason = modelState?.reason, !reason.isEmpty {
-            return ("No approved model", reason)
+        if let reason = modelState?.reason?.nonEmptyTrimmed {
+            return ("New: No approved model", reason)
         }
-        return ("Model unavailable", "Waiting for the daemon's model policy")
+        if modelState == nil {
+            return ("New: Choose model", "Waiting for the daemon's model policy")
+        }
+        return ("New: Choose model", "Model used for new sessions")
+    }
+
+    private func attachedSessionForCompact() -> PtySessionInfo? {
+        guard let taskId = activePtyTaskId ?? current.boundTaskId else { return nil }
+        return ptySessions.first(where: { $0.taskId == taskId })
+    }
+
+    private func harnessLabel(_ id: String) -> String {
+        modelState?.harnesses.first(where: { $0.id == id })?.label ?? id
+    }
+
+    /// Describes only the existing session's own harness/provider/model. Never falls back to
+    /// the saved choice when the session has no model information.
+    private func attachedSessionLabel() -> String? {
+        guard let session = attachedSessionForCompact(), !session.harness.isEmpty else { return nil }
+        let harness = harnessLabel(session.harness)
+        if let provider = session.provider, !provider.isEmpty,
+           let model = session.model, !model.isEmpty {
+            return "This session: \(harness) · \(model) · \(ModelSelection.providerName(provider))"
+        }
+        return "This session: \(harness)"
+    }
+
+    private func compactPickerFooterLines() -> [String] {
+        var lines = ["Applies to new sessions."]
+        if let session = attachedSessionForCompact(), !session.harness.isEmpty {
+            let harness = harnessLabel(session.harness)
+            if let model = session.model, !model.isEmpty {
+                lines.append("This session keeps \(harness) · \(model).")
+            } else {
+                lines.append("This session keeps \(harness).")
+            }
+        }
+        return lines
+    }
+
+    private func initialPickerHarness(_ state: ModelStateInfo) -> String {
+        if let effective = state.effective?.harness,
+           state.harnesses.contains(where: { $0.id == effective }) {
+            return effective
+        }
+        if let saved = state.saved.harness,
+           state.harnesses.contains(where: { $0.id == saved }) {
+            return saved
+        }
+        return state.harnesses.first?.id ?? ""
+    }
+
+    private func pickerSelector(_ state: ModelStateInfo, harness: String) -> String? {
+        if let effective = state.effective, effective.harness == harness {
+            return effective.selector
+        }
+        if state.saved.harness == harness {
+            return state.saved.model
+        }
+        return nil
+    }
+
+    private func pushPickerState(_ state: ModelStateInfo) {
+        let harness = pickerHarness ?? initialPickerHarness(state)
+        let selector = pickerSelector(state, harness: harness)
+        modelPicker.update(
+            state: state,
+            selectedHarness: harness,
+            selectedSelector: selector,
+            footerLines: compactPickerFooterLines(),
+            reason: state.reason?.nonEmptyTrimmed
+        )
+    }
+
+    private func syncModelPickerIfOpen() {
+        guard modelPicker.isOpen, let state = modelState else { return }
+        if !pickerHarnessTouched || pickerHarness == nil
+            || !state.harnesses.contains(where: { $0.id == pickerHarness }) {
+            pickerHarness = initialPickerHarness(state)
+            pickerHarnessTouched = false
+        }
+        pushPickerState(state)
+    }
+
+    private func refreshCompactModelRow() {
+        guard !expanded, compactModelChip != nil, panel.isVisible || offscreen else { return }
+        renderCompactChoice()
+        resizeCompactPanel()
+        syncModelPickerIfOpen()
     }
 
     private func openModelPicker() {
-        guard let state = modelState else {
-            daemon?.send(.modelState(refresh: true))
+        if modelPicker.isOpen {
+            modelPicker.dismiss(restoreFocus: true)
             return
         }
-        let menu = NSMenu()
-        let currentHarness = state.effective?.harness ?? state.saved.harness ?? state.harnesses.first?.id
-        let harnessHeader = NSMenuItem(title: "Harness", action: nil, keyEquivalent: "")
-        harnessHeader.isEnabled = false
-        menu.addItem(harnessHeader)
-        for harness in state.harnesses {
-            let item = NSMenuItem(title: harness.label, action: #selector(pickHarness(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = harness.id
-            item.state = harness.id == currentHarness ? .on : .off
-            menu.addItem(item)
+        let state = modelState
+        if state == nil {
+            daemon?.send(.modelState(refresh: true))
         }
-        menu.addItem(.separator())
-        let modelHeader = NSMenuItem(title: "Model", action: nil, keyEquivalent: "")
-        modelHeader.isEnabled = false
-        menu.addItem(modelHeader)
-        let models = state.modelsByHarness?[currentHarness ?? ""] ?? state.models
-        let selected = state.effective?.selector ?? state.saved.model
-        var added = 0
-        for provider in state.approvedProviders {
-            let entry = models.first(where: { $0.provider == provider.id })
-            for model in entry?.models ?? [] {
-                let selector = "\(provider.id)/\(model)"
-                let item = NSMenuItem(title: selector, action: #selector(pickModel(_:)), keyEquivalent: "")
-                item.target = self
-                item.representedObject = selector
-                item.state = selector == selected ? .on : .off
-                menu.addItem(item)
-                added += 1
-            }
-        }
-        if added == 0 {
-            let empty = NSMenuItem(title: state.reason ?? "No approved models", action: nil, keyEquivalent: "")
-            empty.isEnabled = false
-            menu.addItem(empty)
-        }
-        if let reason = state.reason, !reason.isEmpty {
-            menu.addItem(.separator())
-            let reasonItem = NSMenuItem(title: reason, action: nil, keyEquivalent: "")
-            reasonItem.isEnabled = false
-            menu.addItem(reasonItem)
-        }
-        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: compactModelChip.bounds.height + 2), in: compactModelChip)
+        let harness = state.map(initialPickerHarness) ?? ""
+        pickerHarness = harness
+        pickerHarnessTouched = false
+        let selector = state.flatMap { pickerSelector($0, harness: harness) }
+        // Keep the prompt from receiving keys while the popover becomes key.
+        panel.makeFirstResponder(nil)
+        modelPicker.update(
+            state: state,
+            selectedHarness: harness,
+            selectedSelector: selector,
+            footerLines: compactPickerFooterLines(),
+            reason: state?.reason?.nonEmptyTrimmed
+        )
+        modelPicker.show(relativeTo: compactModelChip)
     }
 
-    @objc private func pickHarness(_ sender: NSMenuItem) {
-        guard let id = sender.representedObject as? String else { return }
+    private func pickHarness(_ id: String) {
+        pickerHarness = id
+        pickerHarnessTouched = true
         daemon?.send(.setModelChoice(harness: id, model: nil))
+        if let state = modelState {
+            pushPickerState(state)
+        }
     }
 
-    @objc private func pickModel(_ sender: NSMenuItem) {
-        guard let selector = sender.representedObject as? String else { return }
-        let harness = modelState?.effective?.harness ?? modelState?.saved.harness
+    private func pickModel(harness: String, selector: String) {
         daemon?.send(.setModelChoice(harness: harness, model: selector))
+    }
+
+    private func modelPickerDidClose(restoreFocus: Bool) {
+        pickerHarness = nil
+        pickerHarnessTouched = false
+        guard panel.isVisible, !expanded else { return }
+        if restoreFocus {
+            panel.makeKey()
+            panel.makeFirstResponder(textView)
+            return
+        }
+        panel.makeFirstResponder(textView)
+        // A popover can resign because another Clip surface became key or because focus left Clip.
+        // Wait one run loop turn so an in-panel click has made the panel key before hiding it.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.panel.isVisible, !self.expanded, !self.modelPicker.isOpen else { return }
+            guard !self.panel.isKeyWindow else { return }
+            self.hide(restoreFocus: false)
+        }
     }
 
     func updateModelState(_ state: ModelStateInfo) {
         modelState = state
         renderCompactChoice()
         if !expanded { resizeCompactPanel() }
+        syncModelPickerIfOpen()
     }
 
     private func renderCompactFooter() {
@@ -1253,15 +1392,48 @@ final class PanelController: NSObject, NSTextViewDelegate, NSWindowDelegate {
         compactColumn.addArrangedSubview(inputScroll)
         inputScroll.widthAnchor.constraint(equalTo: compactColumn.widthAnchor).isActive = true
 
-        compactModelChip = ActionButton("Choose model…") { [weak self] in self?.openModelPicker() }
+        compactModelChip = ActionButton("New: Choose model") { [weak self] in self?.openModelPicker() }
         compactModelChip.makeQuiet(Palette.secondary)
         compactModelChip.font = .systemFont(ofSize: 11.5, weight: .medium)
-        compactModelChip.toolTip = "Choose harness, provider and model"
-        compactModelChip.setAccessibilityLabel("Model choice")
-        compactModelRow = Views.row([compactModelChip, Views.spacer()])
-        compactModelRow.edgeInsets = NSEdgeInsets(top: 0, left: Views.gutter, bottom: 0, right: Views.gutter)
+        compactModelChip.toolTip = "Choose harness, provider and model for new sessions"
+        compactModelChip.setAccessibilityLabel("Model choice for new sessions")
+        compactModelChip.lineBreakMode = .byTruncatingTail
+        if let chevron = NSImage(systemSymbolName: "chevron.up.chevron.down", accessibilityDescription: nil) {
+            let config = NSImage.SymbolConfiguration(pointSize: 9, weight: .semibold)
+            compactModelChip.image = chevron.withSymbolConfiguration(config)
+            compactModelChip.imagePosition = .imageTrailing
+            compactModelChip.imageHugsTitle = true
+            compactModelChip.contentTintColor = Palette.secondary
+        }
+        compactModelChip.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        compactSessionLabel = Views.wrapping(11, color: Palette.secondary, lines: 2, weight: .regular)
+        compactSessionLabel.lineBreakMode = .byTruncatingTail
+        compactSessionLabel.translatesAutoresizingMaskIntoConstraints = false
+        compactSessionRow = NSView()
+        compactSessionRow.translatesAutoresizingMaskIntoConstraints = false
+        compactSessionRow.addSubview(compactSessionLabel)
+        NSLayoutConstraint.activate([
+            compactSessionLabel.leadingAnchor.constraint(
+                equalTo: compactSessionRow.leadingAnchor, constant: ActionButton.quietPadding),
+            compactSessionLabel.trailingAnchor.constraint(equalTo: compactSessionRow.trailingAnchor),
+            compactSessionLabel.topAnchor.constraint(equalTo: compactSessionRow.topAnchor),
+            compactSessionLabel.bottomAnchor.constraint(equalTo: compactSessionRow.bottomAnchor),
+        ])
+        compactSessionRow.isHidden = true
+        compactModelRow = Views.column(spacing: 3)
+        compactModelRow.alignment = .leading
+        compactModelRow.detachesHiddenViews = true
+        let rowInset = Views.gutter - ActionButton.quietPadding
+        compactModelRow.edgeInsets = NSEdgeInsets(top: 0, left: rowInset, bottom: 0, right: rowInset)
+        compactModelRow.addArrangedSubview(compactModelChip)
+        compactModelRow.addArrangedSubview(compactSessionRow)
         compactColumn.addArrangedSubview(compactModelRow)
         compactModelRow.widthAnchor.constraint(equalTo: compactColumn.widthAnchor).isActive = true
+        compactModelChip.widthAnchor.constraint(
+            lessThanOrEqualTo: compactModelRow.widthAnchor, constant: -rowInset * 2).isActive = true
+        compactSessionRow.widthAnchor.constraint(
+            equalTo: compactModelRow.widthAnchor, constant: -(Views.gutter + rowInset)).isActive = true
 
         retryButton = ActionButton("Retry") { [weak self] in self?.retry() }
         retryButton.isPrimary = true
@@ -1364,6 +1536,10 @@ final class PanelController: NSObject, NSTextViewDelegate, NSWindowDelegate {
 extension String {
     var trimmed: String { trimmingCharacters(in: .whitespacesAndNewlines) }
     var isBlank: Bool { allSatisfy(\.isWhitespace) }
+    var nonEmptyTrimmed: String? {
+        let value = trimmed
+        return value.isEmpty ? nil : value
+    }
 }
 
 /// Only web pages and the supported apps' deep links may be opened from daemon data.

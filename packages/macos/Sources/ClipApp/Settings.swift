@@ -18,8 +18,8 @@ final class SettingsController: NSObject, NSWindowDelegate {
     private var installButton: ActionButton!
     private var removeButton: ActionButton!
     var daemon: DaemonSending?
-    private let harnessPopup = NSPopUpButton()
-    private let modelPopup = NSPopUpButton()
+    private var modelPickerButton: ActionButton!
+    private var modelPicker: ModelPickerController?
     private let modelReasonLabel = Views.wrapping(11.5, color: .secondaryLabelColor, lines: 4)
     private let repoRootsField = NSTextField()
     private var saveHarnessButton: ActionButton!
@@ -29,7 +29,6 @@ final class SettingsController: NSObject, NSWindowDelegate {
 
     private var modelState: ModelStateInfo?
     private var harnessIds: [String] = []
-    private var modelSelectors: [String] = []
     private var selectedHarnessId = ""
     private var selectedModelSelector = ""
     private var initialRepoRootsString = ""
@@ -58,6 +57,7 @@ final class SettingsController: NSObject, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        modelPicker?.dismiss(restoreFocus: false)
         stopRecording()
     }
 
@@ -113,15 +113,17 @@ final class SettingsController: NSObject, NSWindowDelegate {
         heading("Harness and model")
         note("Harness and model for new sessions. Only installed harnesses and approved providers are offered.")
 
-        harnessPopup.removeAllItems()
-        harnessPopup.widthAnchor.constraint(equalToConstant: 160).isActive = true
-        harnessPopup.target = self
-        harnessPopup.action = #selector(harnessChanged)
-
-        modelPopup.removeAllItems()
-        modelPopup.widthAnchor.constraint(equalToConstant: 330).isActive = true
-        modelPopup.target = self
-        modelPopup.action = #selector(modelChanged)
+        modelPickerButton = ActionButton("Choose model…") { [weak self] in self?.openModelPicker() }
+        modelPickerButton.setAccessibilityLabel("Choose harness and model")
+        modelPickerButton.toolTip = "Choose harness and model for new sessions"
+        modelPickerButton.lineBreakMode = .byTruncatingTail
+        if let chevron = NSImage(systemSymbolName: "chevron.up.chevron.down", accessibilityDescription: nil) {
+            let config = NSImage.SymbolConfiguration(pointSize: 9, weight: .semibold)
+            modelPickerButton.image = chevron.withSymbolConfiguration(config)
+            modelPickerButton.imagePosition = .imageTrailing
+            modelPickerButton.imageHugsTitle = true
+            modelPickerButton.contentTintColor = Palette.buttonText
+        }
 
         repoRootsField.placeholderString = "~/Desktop, ~/code, ~/work"
         repoRootsField.font = .systemFont(ofSize: 12)
@@ -130,15 +132,7 @@ final class SettingsController: NSObject, NSWindowDelegate {
         saveHarnessButton = ActionButton("Save") { [weak self] in self?.saveHarnessConfig() }
         saveHarnessButton.isPrimary = true
 
-        let harnessLabel = Views.label(12, weight: .medium, color: .labelColor)
-        harnessLabel.stringValue = "Harness:"
-        harnessLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
-        section.addArrangedSubview(Views.row([harnessLabel, harnessPopup]))
-
-        let modelLabel = Views.label(12, weight: .medium, color: .labelColor)
-        modelLabel.stringValue = "Model:"
-        modelLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
-        section.addArrangedSubview(Views.row([modelLabel, modelPopup]))
+        Views.add(modelPickerButton, to: section, width: width)
 
         Views.add(modelReasonLabel, to: section, width: width)
         modelReasonLabel.stringValue = ""
@@ -192,73 +186,142 @@ final class SettingsController: NSObject, NSWindowDelegate {
     private func applyModelState(_ state: ModelStateInfo) {
         let installed = state.harnesses
         harnessIds = installed.map(\.id)
-        harnessPopup.removeAllItems()
-        harnessPopup.addItems(withTitles: installed.map(\.label))
         let wantedHarness = state.saved.harness
             ?? state.effective?.harness
             ?? installed.first?.id
             ?? ""
         let harnessIndex = harnessIds.firstIndex(of: wantedHarness) ?? (installed.isEmpty ? -1 : 0)
-        if harnessIndex >= 0 {
-            harnessPopup.selectItem(at: harnessIndex)
+        let pickerOpen = modelPicker?.isOpen == true
+        if pickerOpen, harnessIds.contains(selectedHarnessId) {
+            // Keep the local selection while the picker is open; only refresh its list.
+            let preferred = selectedModelSelector.isEmpty ? nil : selectedModelSelector
+            populateModelSelection(harness: selectedHarnessId, preferred: preferred)
+        } else if harnessIndex >= 0 {
             selectedHarnessId = harnessIds[harnessIndex]
+            populateModelSelection(
+                harness: selectedHarnessId,
+                preferred: state.saved.model
+                    ?? (state.effective?.harness == selectedHarnessId ? state.effective?.selector : nil))
         } else {
             selectedHarnessId = wantedHarness
+            populateModelSelection(
+                harness: selectedHarnessId,
+                preferred: state.saved.model
+                    ?? (state.effective?.harness == selectedHarnessId ? state.effective?.selector : nil))
         }
-        populateModelPopup(
-            harness: selectedHarnessId,
-            preferred: state.saved.model
-                ?? (state.effective?.harness == selectedHarnessId ? state.effective?.selector : nil))
         let reason = state.reason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         modelReasonLabel.stringValue = reason
         modelReasonLabel.isHidden = reason.isEmpty
         harnessSavedLabel.stringValue = ""
+        pushPickerStateIfOpen()
     }
 
-    private func populateModelPopup(harness: String, preferred: String?) {
-        guard let state = modelState else { return }
-        let models = state.modelsByHarness?[harness]
-            ?? (state.effective?.harness == harness ? state.models : [])
-        var rows: [String] = []
-        for provider in state.approvedProviders {
-            let entry = models.first(where: { $0.provider == provider.id })
-            for model in entry?.models ?? [] {
-                rows.append("\(provider.id)/\(model)")
-            }
-        }
-        modelSelectors = rows
-        modelPopup.removeAllItems()
-        if rows.isEmpty {
-            modelPopup.addItem(withTitle: state.reason ?? "No approved models")
-            modelPopup.isEnabled = false
-            selectedModelSelector = preferred ?? state.effective?.selector ?? state.saved.model ?? ""
+    private func populateModelSelection(harness: String, preferred: String?) {
+        guard let state = modelState else {
+            updateModelPickerButton()
             return
         }
-        modelPopup.isEnabled = true
-        modelPopup.addItems(withTitles: rows)
-        let target = preferred.flatMap { rows.contains($0) ? $0 : nil }
-            ?? state.effective.flatMap { $0.harness == harness && rows.contains($0.selector) ? $0.selector : nil }
-            ?? rows[0]
-        if let idx = rows.firstIndex(of: target) {
-            modelPopup.selectItem(at: idx)
+        let rows = ModelSelection.rows(state: state, harness: harness)
+        if rows.isEmpty {
+            selectedModelSelector = ""
+            updateModelPickerButton()
+            return
         }
-        selectedModelSelector = modelSelectors[max(0, modelPopup.indexOfSelectedItem)]
+        let selectors = rows.map(\.selector)
+        let target = preferred.flatMap { selectors.contains($0) ? $0 : nil }
+            ?? state.effective.flatMap {
+                $0.harness == harness && selectors.contains($0.selector) ? $0.selector : nil
+            }
+            ?? rows[0].selector
+        selectedModelSelector = target
+        updateModelPickerButton()
     }
 
-    @objc private func harnessChanged() {
-        let idx = harnessPopup.indexOfSelectedItem
-        guard idx >= 0, idx < harnessIds.count else { return }
-        selectedHarnessId = harnessIds[idx]
+    private func updateModelPickerButton() {
+        guard let button = modelPickerButton else { return }
+        let state = modelState
+        guard !selectedHarnessId.isEmpty else {
+            button.title = state == nil ? "Choose model…" : "No approved model"
+            button.toolTip = state?.reason?.nonEmptyTrimmed ?? "Choose harness and model for new sessions"
+            return
+        }
+        let harness = ModelSelection.harnessLabel(selectedHarnessId, state: state)
+        if let state, ModelSelection.rows(state: state, harness: selectedHarnessId).isEmpty {
+            button.title = "\(harness) · No approved model"
+        } else if !selectedModelSelector.isEmpty {
+            button.title = ModelSelection.choiceText(
+                harnessId: selectedHarnessId, selector: selectedModelSelector, state: state)
+        } else {
+            button.title = harness
+        }
+        button.toolTip = state?.reason?.nonEmptyTrimmed ?? "Choose harness and model for new sessions"
+    }
+
+    private func openModelPicker() {
+        if let picker = modelPicker, picker.isOpen {
+            picker.dismiss(restoreFocus: false)
+            return
+        }
+        let picker: ModelPickerController
+        if let existing = modelPicker {
+            picker = existing
+        } else {
+            let created = ModelPickerController()
+            created.onHarnessChange = { [weak self] id in self?.pickerHarnessChanged(id) }
+            created.onPick = { [weak self] harness, selector in
+                self?.pickerPicked(harness: harness, selector: selector)
+            }
+            created.onClose = { [weak self] restoreFocus in
+                guard let self else { return }
+                self.updateModelPickerButton()
+                if restoreFocus {
+                    self.window?.makeKey()
+                }
+                if let button = self.modelPickerButton {
+                    self.window?.makeFirstResponder(button)
+                }
+            }
+            modelPicker = created
+            picker = created
+        }
+        if modelState == nil {
+            daemon?.send(.modelState(refresh: true))
+        }
+        let harness = harnessIds.contains(selectedHarnessId)
+            ? selectedHarnessId
+            : (harnessIds.first ?? selectedHarnessId)
+        let selector = selectedModelSelector.isEmpty ? nil : selectedModelSelector
+        picker.update(
+            state: modelState, selectedHarness: harness, selectedSelector: selector,
+            footerLines: [], reason: nil)
+        picker.show(relativeTo: modelPickerButton)
+    }
+
+    private func pickerHarnessChanged(_ id: String) {
+        guard harnessIds.contains(id) else { return }
+        selectedHarnessId = id
         let preferred = modelState?.saved.harness == selectedHarnessId ? modelState?.saved.model : nil
-        populateModelPopup(harness: selectedHarnessId, preferred: preferred)
+        populateModelSelection(harness: selectedHarnessId, preferred: preferred)
         harnessSavedLabel.stringValue = ""
+        pushPickerStateIfOpen()
     }
 
-    @objc private func modelChanged() {
-        let idx = modelPopup.indexOfSelectedItem
-        guard idx >= 0, idx < modelSelectors.count else { return }
-        selectedModelSelector = modelSelectors[idx]
+    private func pickerPicked(harness: String, selector: String) {
+        selectedHarnessId = harness
+        selectedModelSelector = selector
         harnessSavedLabel.stringValue = ""
+        updateModelPickerButton()
+    }
+
+    private func pushPickerStateIfOpen() {
+        guard let picker = modelPicker, picker.isOpen else { return }
+        let harness = harnessIds.contains(selectedHarnessId)
+            ? selectedHarnessId
+            : (harnessIds.first ?? selectedHarnessId)
+        let selector = selectedModelSelector.isEmpty ? nil : selectedModelSelector
+        picker.update(
+            state: modelState, selectedHarness: harness, selectedSelector: selector,
+            footerLines: [], reason: nil)
     }
 
     private func display(shortcut: Shortcut, status: HotKeyController.Status, extensionSetUp: Bool) {
