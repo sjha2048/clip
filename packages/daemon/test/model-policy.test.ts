@@ -223,10 +223,12 @@ describe("selection and fallback", () => {
     });
     expect(kept.selector).toBe("approved-b/b-model");
 
-    fs.writeFileSync(
-      path.join(sessionDir, `2026-01-02T00_${sessionId}.jsonl`),
-      `${JSON.stringify({ type: "model_change", model: "decoy/bad" })}\n`,
-    );
+    const newest = path.join(sessionDir, `2026-01-02T00_${sessionId}.jsonl`);
+    fs.writeFileSync(newest, `${JSON.stringify({ type: "model_change", model: "decoy/bad" })}\n`);
+    // Equal mtimes emulate coarse filesystem timestamps: the newer basename must win.
+    const equalMtime = new Date("2026-01-02T00:00:00Z");
+    fs.utimesSync(path.join(sessionDir, `2026-01-01T00_${sessionId}.jsonl`), equalMtime, equalMtime);
+    fs.utimesSync(newest, equalMtime, equalMtime);
     const fallback = await resolveModelSelection({
       stateDir,
       env: { HOME: home, PATH: "/usr/bin:/bin" },

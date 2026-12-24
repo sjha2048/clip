@@ -428,12 +428,18 @@ export function readLastSessionModel(
     files = findSessionFiles(root, sessionId).sort();
   }
   // The most recently written matching file wins if a session was forked.
+  // Equal mtimes (coarse filesystem clocks) fall back to the newest basename.
   files.sort((a, b) => {
+    let diff = 0;
     try {
-      return fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs;
+      diff = fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs;
     } catch {
-      return 0;
+      diff = 0;
     }
+    if (diff !== 0) return diff;
+    const an = path.basename(a);
+    const bn = path.basename(b);
+    return an < bn ? 1 : an > bn ? -1 : 0;
   });
   for (const file of files) {
     let raw: string;
