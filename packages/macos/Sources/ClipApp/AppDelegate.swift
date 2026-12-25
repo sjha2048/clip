@@ -119,8 +119,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             refreshMenu()
         case let .modelState(state):
             modelState = state
-            panel.updateModelState(state)
             settings?.updateModelState(state)
+        case let .error(error) where error.key == nil && error.taskId == nil && error.invocationId == nil && error.submissionId == nil:
+            settings?.choiceRejected(error.message)
         case let .ptySessions(sessions):
             // Initial state lists only seed caches; never notify from a reconnect snapshot.
             for session in sessions {

@@ -1208,6 +1208,15 @@ export function saveModelChoice(
   if (model && !parseSelector(model)) {
     throw new ModelPolicyError(`Model "${model}" must be written as provider/model.`);
   }
+  // Only an incoming model is checked, so an old saved one never blocks a harness-only change.
+  const incoming = parseSelector(patch.model ?? undefined);
+  if (incoming) {
+    const approved = readApprovedProviders(stateDir);
+    if (approved.error) throw new ModelPolicyError(approved.error);
+    if (!providerAllowedById(incoming.provider, approved.providers)) {
+      throw new ModelPolicyError(`Provider "${incoming.provider}" is not in approvedProviders.`);
+    }
+  }
   writeModelChoice(stateDir, patch);
 }
 

@@ -34,6 +34,8 @@ final class SettingsController: NSObject, NSWindowDelegate {
     private var selectedModelSelector = ""
     private var initialRepoRootsString = ""
     private var hadRepoRootsKey = false
+    /// A model choice was sent and the daemon has not answered yet.
+    private var awaitingChoice = false
 
     init(hotKey: HotKeyController) {
         self.hotKey = hotKey
@@ -186,7 +188,18 @@ final class SettingsController: NSObject, NSWindowDelegate {
     func updateModelState(_ state: ModelStateInfo) {
         modelState = state
         applyModelState(state)
+        if awaitingChoice {
+            awaitingChoice = false
+            harnessSavedLabel.stringValue = "Saved"
+        }
         if let window { fit(window) }
+    }
+
+    /// The daemon refused the choice that was just sent.
+    func choiceRejected(_ message: String) {
+        guard awaitingChoice else { return }
+        awaitingChoice = false
+        harnessSavedLabel.stringValue = message
     }
 
     private func applyModelState(_ state: ModelStateInfo) {
@@ -231,7 +244,8 @@ final class SettingsController: NSObject, NSWindowDelegate {
         if rows.isEmpty {
             modelPopup.addItem(withTitle: state.reason ?? "No approved models")
             modelPopup.isEnabled = false
-            selectedModelSelector = preferred ?? state.effective?.selector ?? state.saved.model ?? ""
+            // Nothing to choose from: saving leaves the stored model as it is.
+            selectedModelSelector = ""
             return
         }
         modelPopup.isEnabled = true
@@ -318,8 +332,14 @@ final class SettingsController: NSObject, NSWindowDelegate {
 
     private func saveHarnessConfig() {
         var dict: [String: Any] = [:]
-        if let data = try? Data(contentsOf: configFileURL),
-           let existing = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+        // Writing over a file we can't parse would drop approvedProviders and everything else in it.
+        if FileManager.default.fileExists(atPath: configFileURL.path) {
+            guard let data = try? Data(contentsOf: configFileURL),
+                  let existing = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            else {
+                harnessSavedLabel.stringValue = "Not saved: config.json is not valid JSON."
+                return
+            }
             dict = existing
         }
 
@@ -351,9 +371,10 @@ final class SettingsController: NSObject, NSWindowDelegate {
             return
         }
         if let daemon {
+            awaitingChoice = true
             daemon.send(.setModelChoice(harness: selectedHarness.isEmpty ? nil : selectedHarness,
                                         model: selectedModel.isEmpty ? nil : selectedModel)) { [weak self] ok in
-                self?.harnessSavedLabel.stringValue = ok ? "Saved" : "Save failed"
+                if !ok { self?.choiceRejected("Save failed") }
             }
         } else {
             harnessSavedLabel.stringValue = "Saved"
