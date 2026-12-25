@@ -1,0 +1,32 @@
+{
+  "duration": 22.63,
+  "steps": [
+    {
+      "t": 0.0,
+      "label": "Press ⌥Space on a pull request"
+    },
+    {
+      "t": 1.9,
+      "label": "Ask in plain words"
+    },
+    {
+      "t": 5.27,
+      "label": "Return: omp starts in a PR worktree"
+    },
+    {
+      "t": 5.73,
+      "label": "It reads the changed code"
+    },
+    {
+      "t": 18.1,
+      "label": "Findings with file and line"
+    }
+  ],
+  "source": {
+    "url": "https://github.com/sjha2048/clip/pull/11/files",
+    "model": "anthropic/claude-sonnet-5-6",
+    "realSeconds": 34
+  },
+  "overlayAt": 5.27,
+  "prompt": "Review this PR. Look hard at keyboard handling in the picker. Answer in 15 lines max."
+}

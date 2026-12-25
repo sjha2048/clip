@@ -1,0 +1,32 @@
+{
+  "duration": 24.7,
+  "steps": [
+    {
+      "t": 0.0,
+      "label": "⌥Space reopens the same session"
+    },
+    {
+      "t": 2.63,
+      "label": "Ask for the fix"
+    },
+    {
+      "t": 8.3,
+      "label": "omp edits the PR worktree"
+    },
+    {
+      "t": 15.97,
+      "label": "It builds the app to check"
+    },
+    {
+      "t": 19.7,
+      "label": "Your main checkout is untouched"
+    }
+  ],
+  "source": {
+    "url": "https://github.com/sjha2048/clip/pull/11/files",
+    "model": "anthropic/claude-sonnet-5-6",
+    "realSeconds": 36
+  },
+  "overlayAt": 0.97,
+  "prompt": "Fix 1. Build the Mac app to check it, then show the diff and git status of my main checkout. No commit, no push. Keep it short."
+}
