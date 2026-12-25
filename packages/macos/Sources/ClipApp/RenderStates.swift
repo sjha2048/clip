@@ -108,24 +108,6 @@ struct RenderStates {
                 scene.invoked(task: Self.task(["harnessSessionId": "sess-1"]))
                 scene.panel.toggleDetails()
             }),
-            ("06-compact-existing-model", { scene in
-                scene.deliver(["type": "pty_sessions", "sessions": [[
-                    "taskId": "t",
-                    "title": Self.pageTitle,
-                    "url": "https://example.atlassian.net/browse/PAY-214",
-                    "harness": "pi",
-                    "provider": "approved-gateway",
-                    "model": "gateway-model",
-                    "modelSelector": "approved-gateway/gateway-model",
-                    "cwd": "/Users/dev/code/billing",
-                    "repoRoot": "/Users/dev/code/billing",
-                    "state": "running",
-                    "exitCode": NSNull(),
-                    "createdAt": 1,
-                    "lastActivityAt": 2,
-                ]]])
-                scene.invoked(task: Self.task(["harnessSessionId": "sess-1"]))
-            }),
         ]
     }
 
@@ -154,7 +136,6 @@ struct RenderStates {
                 panel.offscreen = true
                 panel.fixtureSource = ("Google Chrome", .tab(url: "https://example.atlassian.net/browse/PAY-214", title: Self.pageTitle))
                 panel.present()
-                panel.updateModelState(Self.modelStateFixture())
                 fill(Scene(panel: panel, daemon: daemon))
                 write(panel.panel.contentView!, background: .underPageBackgroundColor, margin: 16, "\(name)-\(appearance.0)")
             }
