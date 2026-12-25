@@ -338,6 +338,26 @@ describe("argument and config refusals", () => {
     });
   });
 
+  test("saving a model requires an approved provider, without blocking other changes", () => {
+    const stateDir = tempDir();
+    writeConfig(stateDir, {
+      model: "revoked/old-model",
+      approvedProviders: [{ id: "approved-a", hosts: ["127.0.0.1"] }],
+    });
+    const before = fs.readFileSync(configPath(stateDir), "utf8");
+    expect(() => saveModelChoice(stateDir, { model: "decoy/x" })).toThrow(/approvedProviders/);
+    expect(() => saveModelChoice(stateDir, { harness: "omp", model: "revoked/old-model" })).toThrow(/approvedProviders/);
+    expect(fs.readFileSync(configPath(stateDir), "utf8")).toBe(before);
+
+    saveModelChoice(stateDir, { harness: "pi" });
+    expect(JSON.parse(fs.readFileSync(configPath(stateDir), "utf8"))).toMatchObject({
+      harness: "pi",
+      model: "revoked/old-model",
+    });
+    saveModelChoice(stateDir, { model: "approved-a/a-model" });
+    expect(JSON.parse(fs.readFileSync(configPath(stateDir), "utf8")).model).toBe("approved-a/a-model");
+  });
+
   test("malformed config refuses launch and save without overwriting the file", async () => {
     const stateDir = tempDir();
     const home = tempDir();
