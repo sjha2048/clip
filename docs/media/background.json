@@ -1,0 +1,32 @@
+{
+  "duration": 25.23,
+  "steps": [
+    {
+      "t": 0.0,
+      "label": "Press ⌥Space and start a task"
+    },
+    {
+      "t": 6.2,
+      "label": "Hide it. The agent keeps running"
+    },
+    {
+      "t": 7.53,
+      "label": "⌥Space on another pull request"
+    },
+    {
+      "t": 11.67,
+      "label": "A second task: both in the Agents rail"
+    },
+    {
+      "t": 14.27,
+      "label": "Switch back: the first is still there"
+    }
+  ],
+  "source": {
+    "url": "https://github.com/sjha2048/clip/pull/11/files",
+    "model": "anthropic/claude-sonnet-5-6",
+    "realSeconds": 16
+  },
+  "overlayAt": 5.37,
+  "prompt": "Write a happy-path test checklist for model search in Settings from this PR. 10 lines max."
+}

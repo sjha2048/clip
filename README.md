@@ -24,16 +24,25 @@ Use it two ways, with daemon-owned PTY sessions, shared memory, and workstreams:
 - **Chrome side panel:** a full harness terminal attached to the active tab.
 
 <p align="center">
-  <img src="docs/assets/macos-overlay.png" alt="Clip macOS translucent ADE Overlay running live omp bound to github.com/sjha2048/clip" width="840" />
+  <a href="https://useclip.straystream.com"><img src="docs/assets/clip-review.webp" alt="Clip opens on a GitHub pull request, takes a review prompt, and omp lists its findings in the overlay" width="840" /></a>
   <br />
-  <sub><b>ADE Overlay (macOS):</b> live <code>omp</code> / <code>pi</code> / <code>opencode</code> TUI in bundled local <code>xterm.js</code> over frosted glass, auto-bound to the matching local repo with a collapsible <b>Agents</b> session rail.</sub>
+  <sub>Press <code>⌥Space</code> on a pull request, type a prompt, and <code>omp</code> reviews it in a worktree of that branch. Waits shortened.</sub>
 </p>
 
-<p align="center">
-  <img src="docs/assets/macos-compact.png" alt="Clip Compact Mode quick-ask bar over github.com/sjha2048/clip" width="640" />
-  <br />
-  <sub><b>Compact Mode (macOS):</b> press <code>⌥Space</code> on any new page for the 640px quick-ask bar.</sub>
-</p>
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/media/fix.webp" alt="Clip overlay showing a fix in the PR worktree and a clean main checkout" width="420" />
+      <br />
+      <sub><b>Fix it in a worktree:</b> your main checkout stays as it is.</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/media/background.webp" alt="Clip overlay with two sessions in the Agents list" width="420" />
+      <br />
+      <sub><b>Keep sessions running:</b> hide Clip, open another PR, switch back.</sub>
+    </td>
+  </tr>
+</table>
 
 <table>
   <tr>

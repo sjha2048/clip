@@ -3,267 +3,219 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>useclip: Page-aware local coding harness</title>
-  <meta name="description" content="Press ⌥Space on any PR, ticket, or doc. Clip opens your local omp, pi, or opencode session in the matching git checkout.">
+  <title>Clip: your coding agent on the page you’re looking at</title>
+  <meta name="description" content="Press ⌥Space on a pull request and Clip opens omp, pi or opencode in a worktree of that branch. It runs on your Mac with the logins you already have.">
+  <meta name="theme-color" content="#ffffff">
+  <link rel="canonical" href="https://useclip.straystream.com/">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://useclip.straystream.com/">
+  <meta property="og:title" content="Clip: your coding agent on the page you’re looking at">
+  <meta property="og:description" content="Press ⌥Space on a pull request and Clip opens omp, pi or opencode in a worktree of that branch. It runs on your Mac with the logins you already have.">
+  <meta property="og:image" content="https://useclip.straystream.com/media/review.webp">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Clip: your coding agent on the page you’re looking at">
+  <meta name="twitter:description" content="Press ⌥Space on a pull request and Clip opens omp, pi or opencode in a worktree of that branch. It runs on your Mac with the logins you already have.">
+  <meta name="twitter:image" content="https://useclip.straystream.com/media/review.webp">
   <link rel="icon" type="image/svg+xml" href="assets/logo.svg">
   <link rel="stylesheet" href="styles.css">
+  <script src="site.js" defer></script>
 </head>
 <body>
-  <header class="site-header">
-    <div class="wrap wrap-wide header-inner">
-      <a class="brand" href="#">
-        <img src="assets/logo.svg" alt="" width="24" height="24">
-        <span>useclip</span>
-      </a>
-      <nav class="site-nav" aria-label="Primary">
-        <a href="#mac-app">Mac app</a>
-        <a href="#chrome-panel">Chrome panel</a>
-        <a href="#install">Install</a>
-        <a href="https://github.com/sjha2048/clip" rel="noopener">GitHub</a>
-      </nav>
-    </div>
+  <a class="skip" href="#main">Skip to content</a>
+
+  <header class="top wrap">
+    <a class="brand" href="./"><img src="assets/logo.svg" alt="" width="28" height="28">Clip</a>
+    <nav aria-label="Main">
+      <a href="#workflows">Workflows</a>
+      <a href="#opens">What opens where</a>
+      <a href="#install">Install</a>
+      <a href="https://github.com/sjha2048/clip">GitHub</a>
+    </nav>
+    <a class="button button-small" href="https://github.com/sjha2048/clip/releases/latest">Download</a>
   </header>
 
-  <main>
-    <section class="hero">
-      <div class="wrap">
-        <div class="hero-copy">
-          <h1>Your coding harness, bound to the page.</h1>
-          <p class="lead">
-            Press <kbd>⌥Space</kbd> on a GitHub PR, Jira ticket, or Notion doc. Clip opens
-            <code>omp</code>, <code>pi</code>, or <code>opencode</code> in the matching local checkout.
-          </p>
-          <div class="actions">
-            <a class="btn btn-primary" href="https://github.com/sjha2048/clip/releases/latest" rel="noopener">Download for macOS</a>
-            <a class="btn btn-secondary" href="#install">Install Chrome panel</a>
-          </div>
-          <p class="meta-line">Apple Silicon · macOS 14+ · Runs your local harness · MIT</p>
-        </div>
+  <main id="main">
+    <div class="hero wrap">
+      <h1>Open your coding agent on the page you’re looking at.</h1>
+      <div class="pitch">
+        <p class="lead">Press <span class="nowrap">⌥Space</span> on a pull request and Clip opens omp, pi or opencode in a worktree of that branch. It runs on your Mac with the logins you already have.</p>
+        <button class="try" type="button" aria-haspopup="dialog" hidden><kbd>⌥ Space</kbd> Try it here</button>
       </div>
+      <div class="get">
+        <p class="actions">
+          <a class="button" href="https://github.com/sjha2048/clip/releases/latest">Download for Mac</a>
+          <a href="https://github.com/sjha2048/clip">View on GitHub</a>
+        </p>
+        <p class="fine">Apple Silicon, macOS 14 or later. Free and MIT licensed.</p>
+      </div>
+    </div>
 
-      <div class="wrap wrap-wide">
-        <figure class="stage stage-hero">
-          <div class="stage-frame" role="button" tabindex="0" data-lightbox="assets/macos-overlay.png" data-caption="ADE Overlay (macOS): live omp session bound to github.com/sjha2048/clip" aria-label="Expand ADE Overlay screenshot">
-            <img
-              src="assets/macos-overlay.png"
-              alt="Clip macOS overlay running omp bound to github.com/sjha2048/clip with the Agents session sidebar open"
-              width="2080"
-              height="1440"
-            >
+    <div id="workflows" class="workflows wrap">
+      <section class="scene scene-review" data-scene="review" aria-labelledby="h-review">
+        <div class="head">
+          <h2 id="h-review">Review a pull request</h2>
+        </div>
+        <div class="player">
+          <div class="screen">
+            <video controls muted playsinline preload="metadata" width="1920" height="1200" poster="media/review.webp" aria-label="Recording: Review a pull request">
+              <source src="media/review-m.mp4" type="video/mp4" media="(max-width: 719px)">
+              <source src="media/review.mp4" type="video/mp4">
+            </video>
           </div>
-          <figcaption class="stage-bar">
-            <span><strong>ADE Overlay.</strong> Live TUI bound to the active URL with a collapsible Agents rail.</span>
-            <button type="button" class="expand-link" data-lightbox="assets/macos-overlay.png" data-caption="ADE Overlay (macOS): live omp session bound to github.com/sjha2048/clip">Full size</button>
-          </figcaption>
-        </figure>
+          <div class="under">
+            <button class="toggle" type="button" data-state="play" hidden></button>
+            <button class="expand" type="button" hidden>Full screen</button>
+          </div>
+        </div>
+        <ol class="steps" aria-label="Steps in this recording" hidden></ol>
+      </section>
+
+      <section class="scene scene-fix" data-scene="fix" aria-labelledby="h-fix">
+        <div class="head">
+          <h2 id="h-fix">Fix it without touching your checkout</h2>
+          <p>Each PR gets its own git worktree. Your main checkout, and whatever you have uncommitted in it, stays as it is.</p>
+        </div>
+        <div class="player">
+          <div class="screen">
+            <video controls muted playsinline preload="none" width="1920" height="1200" poster="media/fix.webp" aria-label="Recording: Fix it without touching your checkout">
+              <source src="media/fix-m.mp4" type="video/mp4" media="(max-width: 719px)">
+              <source src="media/fix.mp4" type="video/mp4">
+            </video>
+          </div>
+          <div class="under">
+            <button class="toggle" type="button" data-state="play" hidden></button>
+            <button class="expand" type="button" hidden>Full screen</button>
+          </div>
+        </div>
+        <ol class="steps" aria-label="Steps in this recording" hidden></ol>
+      </section>
+
+      <section class="scene scene-background" data-scene="background" aria-labelledby="h-background">
+        <div class="head">
+          <h2 id="h-background">Close it and the agent keeps going</h2>
+          <p><span class="nowrap">⌥Space</span> hides Clip. The session keeps running, and macOS notifies you when it finishes or needs an answer. Every session is in the Agents list, scrollback included.</p>
+        </div>
+        <div class="player">
+          <div class="screen">
+            <video controls muted playsinline preload="none" width="1920" height="1200" poster="media/background.webp" aria-label="Recording: Close it and the agent keeps going">
+              <source src="media/background-m.mp4" type="video/mp4" media="(max-width: 719px)">
+              <source src="media/background.mp4" type="video/mp4">
+            </video>
+          </div>
+          <div class="under">
+            <button class="toggle" type="button" data-state="play" hidden></button>
+            <button class="expand" type="button" hidden>Full screen</button>
+          </div>
+        </div>
+        <ol class="steps" aria-label="Steps in this recording" hidden></ol>
+      </section>
+
+      <section class="scene scene-memory" data-scene="memory" aria-labelledby="h-memory">
+        <div class="head">
+          <h2 id="h-memory">Come back to the PR next week</h2>
+          <p>Save a note for the page with <code>clip memory add notes</code>. The next session you open there starts with it.</p>
+        </div>
+        <div class="player">
+          <div class="screen">
+            <video controls muted playsinline preload="none" width="1920" height="1200" poster="media/memory.webp" aria-label="Recording: Come back to the PR next week">
+              <source src="media/memory-m.mp4" type="video/mp4" media="(max-width: 719px)">
+              <source src="media/memory.mp4" type="video/mp4">
+            </video>
+          </div>
+          <div class="under">
+            <button class="toggle" type="button" data-state="play" hidden></button>
+            <button class="expand" type="button" hidden>Full screen</button>
+          </div>
+        </div>
+        <ol class="steps" aria-label="Steps in this recording" hidden></ol>
+      </section>
+    </div>
+
+    <section id="opens" class="opens wrap" aria-labelledby="h-opens">
+      <div class="opens-table">
+        <h2 id="h-opens">What opens where</h2>
+        <table>
+          <thead>
+            <tr><th scope="col">Page</th><th scope="col">The agent starts in</th></tr>
+          </thead>
+          <tbody>
+            <tr><th scope="row">GitHub pull request</th><td>A worktree of the PR branch. If one can’t be created, Clip opens your main checkout and tells the agent.</td></tr>
+            <tr><th scope="row">GitHub issue, Actions run or repo</th><td>Your local checkout of that repo</td></tr>
+            <tr><th scope="row">Any other page (Jira, Notion, Slack, Figma, docs) or a repo you have not cloned</th><td>A scratch folder with a <code>context.md</code> holding the address and title</td></tr>
+          </tbody>
+        </table>
       </div>
+      <figure class="still still-pr">
+        <img src="media/page-pr.webp" width="1200" height="750" loading="lazy" alt="Clip’s compact bar over a GitHub pull request">
+        <figcaption>Pull request</figcaption>
+      </figure>
+      <figure class="still">
+        <img src="media/page-actions.webp" width="1200" height="750" loading="lazy" alt="Clip’s compact bar over a GitHub Actions run">
+        <figcaption>Actions run</figcaption>
+      </figure>
+      <figure class="still">
+        <img src="media/page-repo.webp" width="1200" height="750" loading="lazy" alt="Clip’s compact bar over a GitHub repository">
+        <figcaption>Repository</figcaption>
+      </figure>
+      <figure class="still">
+        <img src="media/page-web.webp" width="1200" height="750" loading="lazy" alt="Clip’s compact bar over a documentation page">
+        <figcaption>Docs page</figcaption>
+      </figure>
     </section>
 
-    <section class="section" id="mac-app">
-      <div class="wrap">
-        <div class="section-head">
-          <h2>Press <kbd>⌥Space</kbd> anywhere.</h2>
-          <p>
-            New pages open the quick-ask bar. Dismiss anytime without killing the session;
-            Clip notifies you when background work finishes.
-          </p>
-        </div>
-      </div>
+    <div class="reference wrap">
+      <section aria-labelledby="h-keys">
+        <h2 id="h-keys">Keys</h2>
+        <table class="keys">
+          <tbody>
+            <tr><th scope="row"><kbd>⌥Space</kbd></th><td>Show or hide</td></tr>
+            <tr><th scope="row"><kbd>Return</kbd></th><td>Start</td></tr>
+            <tr><th scope="row"><kbd>⌘D</kbd></th><td>Switch between compact bar and terminal</td></tr>
+            <tr><th scope="row"><kbd>⌘\</kbd></th><td>In the terminal: Agents list</td></tr>
+            <tr><th scope="row"><kbd>⌘W</kbd></th><td>In the terminal: hide, session keeps running</td></tr>
+            <tr><th scope="row"><kbd>Esc</kbd></th><td>Closes the compact bar, goes to the agent in the terminal</td></tr>
+          </tbody>
+        </table>
+      </section>
+      <section class="access" aria-labelledby="h-access">
+        <h2 id="h-access">What Clip can see and do</h2>
+        <p>By itself, Clip reads the address and title of the current tab, and only when you open it. Private windows are skipped.</p>
+        <p>Clip has no account, API key or model of its own. You choose the harness and model in Settings, and it launches only providers you have approved. GitHub Copilot is approved out of the box; add others under <code>approvedProviders</code> in <code>~/.clip/config.json</code>.</p>
+        <p>Sessions, memory and settings are stored in <code>~/.clip</code>. Clip does not sandbox the agent: it can do whatever your harness allows.</p>
+      </section>
+    </div>
 
-      <div class="wrap wrap-wide">
-        <figure class="stage stage-padded">
-          <div class="stage-frame" role="button" tabindex="0" data-lightbox="assets/macos-compact.png" data-caption="Compact Mode (macOS): 640px quick-ask bar on any new page" aria-label="Expand Compact Mode screenshot">
-            <img
-              src="assets/macos-compact.png"
-              alt="Clip Compact Mode quick-ask bar over a GitHub repository page"
-              width="1472"
-              height="452"
-            >
-          </div>
-          <figcaption class="stage-bar">
-            <span><strong>Compact Mode.</strong> Type a prompt or press <kbd>Return</kbd> to launch the full overlay.</span>
-            <button type="button" class="expand-link" data-lightbox="assets/macos-compact.png" data-caption="Compact Mode (macOS): 640px quick-ask bar on any new page">Full size</button>
-          </figcaption>
-        </figure>
-
-        <ul class="shortcut-strip" aria-label="Keyboard shortcuts">
-          <li><kbd>⌥Space</kbd> <span>Show / hide</span></li>
-          <li><kbd>⌘\</kbd> <span>Agents rail</span></li>
-          <li><kbd>⌘W</kbd> <span>Run in background</span></li>
-          <li><strong>Dock</strong> <span>Snap right edge</span></li>
-        </ul>
-      </div>
-    </section>
-
-    <section class="section" id="chrome-panel">
-      <div class="wrap">
-        <div class="section-head">
-          <h2>Review PRs and track specs in Chrome.</h2>
-          <p>
-            Unresolved threads, isolated git worktrees, push approval gates, and editable
-            <code>memory.md</code> per page.
-          </p>
-        </div>
-      </div>
-
-      <div class="wrap wrap-wide">
-        <div class="panel-grid">
-          <figure class="stage stage-panel">
-            <div class="stage-frame stage-frame-panel" role="button" tabindex="0" data-lightbox="assets/pr-author-loop.png" data-caption="PR author loop: review threads, isolated worktrees, and push/reply approval" aria-label="Expand PR author loop screenshot">
-              <img
-                src="assets/pr-author-loop.png"
-                alt="Chrome side panel showing unresolved PR review threads and a push approval gate"
-                width="606"
-                height="924"
-              >
-            </div>
-            <figcaption class="stage-bar">
-              <span><strong>PR author loop.</strong> Isolated worktrees and approval gates for pushes and replies.</span>
-              <button type="button" class="expand-link" data-lightbox="assets/pr-author-loop.png" data-caption="PR author loop: review threads, isolated worktrees, and push/reply approval">Full size</button>
-            </figcaption>
-          </figure>
-
-          <figure class="stage stage-panel">
-            <div class="stage-frame stage-frame-panel" role="button" tabindex="0" data-lightbox="assets/workstream-context.png" data-caption="Workstreams and page deltas: pinned repos, linked tabs, and changes since your last visit" aria-label="Expand workstream context screenshot">
-              <img
-                src="assets/workstream-context.png"
-                alt="Chrome side panel showing linked workstream, pinned repo, and page delta output"
-                width="606"
-                height="924"
-              >
-            </div>
-            <figcaption class="stage-bar">
-              <span><strong>Workstreams &amp; deltas.</strong> Linked tabs, pinned repos, and changes since your last visit.</span>
-              <button type="button" class="expand-link" data-lightbox="assets/workstream-context.png" data-caption="Workstreams and page deltas: pinned repos, linked tabs, and changes since your last visit">Full size</button>
-            </figcaption>
-          </figure>
-        </div>
-      </div>
-    </section>
-
-    <section class="section section-compact">
-      <div class="wrap">
-        <dl class="facts-grid">
-          <div>
-            <dt>Harnesses</dt>
-            <dd><code>omp</code> (default), <code>pi</code>, <code>opencode</code>. Your own logins, keys, and skills; no Clip account.</dd>
-          </div>
-          <div>
-            <dt>Built-in binding</dt>
-            <dd>GitHub, Notion, Jira, Confluence, Slack, Figma, and any URL.</dd>
-          </div>
-          <div>
-            <dt>Local state</dt>
-            <dd>Stored in <code>~/.clip</code>. Opt-in per site; revoke any URL with <code>clip revoke</code>.</dd>
-          </div>
-        </dl>
-      </div>
-    </section>
-
-    <section class="section" id="install">
-      <div class="wrap">
-        <div class="section-head">
-          <h2>Install</h2>
-        </div>
-
-        <div class="install-grid">
-          <div class="install-col">
-            <h3>Mac app</h3>
-            <p>
-              Download <code>Clip-arm64.dmg</code> from
-              <a href="https://github.com/sjha2048/clip/releases/latest" rel="noopener">GitHub Releases</a>,
-              drag <strong>Clip</strong> to Applications, and press <kbd>⌥Space</kbd>.
-            </p>
-            <p class="note">Apple Silicon · macOS 14+ · Bun not required.</p>
-          </div>
-
-          <div class="install-col">
-            <h3>Chrome side panel</h3>
-            <div class="code-block">
-              <div class="code-bar">
-                <span>Daemon</span>
-                <button type="button" class="copy-btn" data-copy-target="install-daemon">Copy</button>
-              </div>
-              <pre><code id="install-daemon">bun add -g @sjha2048/clip-daemon
-clip install-host</code></pre>
-            </div>
-            <p class="note">
-              Then load the unpacked extension zip from
-              <a href="https://github.com/sjha2048/clip/releases/latest" rel="noopener">GitHub Releases</a>
-              in <code>chrome://extensions</code>.
-            </p>
-          </div>
-        </div>
-      </div>
+    <section id="install" class="install wrap" aria-labelledby="h-install">
+      <h2 id="h-install">Install</h2>
+      <ol>
+        <li>Install one of omp, pi or OpenCode&nbsp;2. OpenCode 1.x is not supported.</li>
+        <li><a href="https://github.com/sjha2048/clip/releases/latest">Download the <code>.dmg</code></a> and drag Clip to Applications.</li>
+        <li>Press <kbd>⌥Space</kbd> on any page. macOS asks once per browser for permission to read the tab.</li>
+      </ol>
+      <p>If macOS blocks the app the first time, allow it in System Settings, Privacy &amp; Security.</p>
+      <p class="fine">There is also a <a href="https://github.com/sjha2048/clip#chrome-side-panel">Chrome extension</a> that lets Clip read selected text and page content.</p>
     </section>
   </main>
 
-  <footer class="site-footer">
-    <div class="wrap wrap-wide footer-inner">
-      <span>useclip · MIT License</span>
-      <nav aria-label="Footer">
-        <a href="https://github.com/sjha2048/clip" rel="noopener">GitHub</a>
-        <a href="https://github.com/sjha2048/clip/releases" rel="noopener">Releases</a>
-        <a href="https://github.com/sjha2048/clip#readme" rel="noopener">Docs</a>
-      </nav>
-    </div>
+  <footer class="foot wrap">
+    <a href="https://github.com/sjha2048/clip">GitHub</a>
+    <a href="https://github.com/sjha2048/clip/releases">Releases</a>
+    <a href="https://github.com/sjha2048/clip#readme">Docs</a>
+    <a href="https://github.com/sjha2048/clip/blob/main/LICENSE">MIT</a>
   </footer>
 
-  <dialog class="lightbox" id="lightbox" aria-label="Screenshot viewer">
-    <div class="lightbox-head">
-      <span id="lightbox-caption"></span>
-      <button type="button" class="copy-btn" id="lightbox-close">Close</button>
-    </div>
-    <div class="lightbox-body">
-      <img id="lightbox-img" src="" alt="">
+  <dialog class="bar" aria-label="Clip: choose a recording">
+    <div class="panel" tabindex="-1">
+      <div class="bar-head"><strong>Web</strong> <span>Clip</span></div>
+      <input type="text" role="combobox" aria-label="Prompt" aria-expanded="true" aria-controls="bar-list" aria-autocomplete="list" placeholder="Ask about this page…" autocomplete="off" autocapitalize="off" spellcheck="false">
+      <ul id="bar-list" role="listbox" aria-label="Recordings">
+        <li role="option" id="opt-review" data-pick="review">Review a pull request</li>
+        <li role="option" id="opt-fix" data-pick="fix">Fix a finding in a worktree</li>
+        <li role="option" id="opt-background" data-pick="background">Leave a task running and open another PR</li>
+        <li role="option" id="opt-memory" data-pick="memory">Ask a new session about a saved note</li>
+      </ul>
+      <p class="bar-status"><span class="bar-enter">↩ Watch recording</span> <span>Esc Dismiss</span></p>
     </div>
   </dialog>
-
-  <script>
-    for (const btn of document.querySelectorAll('.copy-btn[data-copy-target]')) {
-      btn.addEventListener('click', async () => {
-        const target = document.getElementById(btn.dataset.copyTarget);
-        if (!target) return;
-        try {
-          await navigator.clipboard.writeText(target.textContent.trim());
-          const prev = btn.textContent;
-          btn.textContent = 'Copied';
-          setTimeout(() => { btn.textContent = prev; }, 1600);
-        } catch {
-          btn.textContent = 'Failed';
-          setTimeout(() => { btn.textContent = 'Copy'; }, 1600);
-        }
-      });
-    }
-
-    const dialog = document.getElementById('lightbox');
-    const lbImg = document.getElementById('lightbox-img');
-    const lbCap = document.getElementById('lightbox-caption');
-    const lbClose = document.getElementById('lightbox-close');
-
-    const openLightbox = (trigger) => {
-      lbImg.src = trigger.dataset.lightbox;
-      lbImg.alt = trigger.dataset.caption || '';
-      lbCap.textContent = trigger.dataset.caption || '';
-      dialog.showModal();
-    };
-
-    for (const trigger of document.querySelectorAll('[data-lightbox]')) {
-      trigger.addEventListener('click', () => openLightbox(trigger));
-      if (trigger.tagName !== 'BUTTON') {
-        trigger.addEventListener('keydown', (e) => {
-          if (e.key === 'Enter' || e.key === ' ') {
-            e.preventDefault();
-            openLightbox(trigger);
-          }
-        });
-      }
-    }
-
-    lbClose.addEventListener('click', () => dialog.close());
-    dialog.addEventListener('click', (e) => {
-      if (e.target === dialog) dialog.close();
-    });
-  </script>
 </body>
 </html>
