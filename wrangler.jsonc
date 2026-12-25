@@ -1,8 +1,11 @@
 {
   "name": "useclip",
   "compatibility_date": "2026-12-23",
+  "main": "worker.js",
   "assets": {
-    "directory": "./docs"
+    "directory": "./docs",
+    "binding": "ASSETS",
+    "run_worker_first": ["/media/*"]
   },
   "routes": [
     {
