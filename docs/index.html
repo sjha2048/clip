@@ -31,7 +31,7 @@
       <a href="#install">Install</a>
       <a href="https://github.com/sjha2048/clip">GitHub</a>
     </nav>
-    <a class="button button-small" href="https://github.com/sjha2048/clip/releases/latest">Download</a>
+    <a class="button button-small" href="#install">Download</a>
   </header>
 
   <main id="main">
@@ -40,7 +40,7 @@
       <p class="lead">Press <span class="nowrap">⌥Space</span> on a pull request and Clip opens omp, pi or opencode in a worktree of that branch. It runs on your Mac with the logins you already have.</p>
       <p class="actions">
         <button class="button try" type="button" aria-haspopup="dialog" hidden>Try it here <kbd>⌥ Space</kbd></button>
-        <a class="button button-outline" href="https://github.com/sjha2048/clip/releases/latest">Download for Mac</a>
+        <a class="button button-outline" href="#install">Download for Mac</a>
         <a href="https://github.com/sjha2048/clip">View on GitHub</a>
       </p>
       <p class="fine">Apple Silicon, macOS 14 or later. Free and MIT licensed.</p>
@@ -185,10 +185,15 @@
       <h2 id="h-install">Install</h2>
       <ol>
         <li>Install one of omp, pi or OpenCode&nbsp;2. OpenCode 1.x is not supported.</li>
-        <li><a href="https://github.com/sjha2048/clip/releases/latest">Download the <code>.dmg</code></a> and drag Clip to Applications.</li>
+        <li>Paste the command below into Terminal. It puts the latest Clip in Applications and opens it.</li>
         <li>Press <kbd>⌥Space</kbd> on any page. macOS asks once per browser for permission to read the tab.</li>
       </ol>
-      <p>If macOS blocks the app the first time, allow it in System Settings, Privacy &amp; Security.</p>
+      <div class="command">
+        <pre tabindex="0" aria-label="Install command"><code>curl -fsSL https://useclip.straystream.com/install.sh | bash</code></pre>
+        <button class="copy" type="button" hidden>Copy</button>
+      </div>
+      <p>Run it again to update. You can <a href="https://github.com/sjha2048/clip/blob/main/docs/install.sh">read the script</a> first.</p>
+      <p>Or <a href="https://github.com/sjha2048/clip/releases/latest">download the <code>.dmg</code></a> and drag Clip to Applications. macOS blocks that copy the first time; allow it in System Settings, Privacy &amp; Security.</p>
       <p class="fine">There is also a <a href="https://github.com/sjha2048/clip#chrome-side-panel">Chrome extension</a> that lets Clip read selected text and page content.</p>
     </section>
   </main>

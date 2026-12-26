@@ -85,13 +85,19 @@ Built-in artifact binding for:
 
 Requires an Apple Silicon Mac with macOS 14 or later, and at least one local harness (`omp`, `pi`, or `opencode`; defaults to `omp`). Bun is not needed.
 
-1. Download `Clip-<version>-arm64.dmg` from [GitHub Releases](https://github.com/sjha2048/clip/releases) and drag **Clip** into Applications.
-2. Open Clip. It lives in the menu bar. Builds that are not notarized are blocked the first time; allow them under System Settings → Privacy & Security.
-3. On any page, press **⌥Space** (configurable in Settings). macOS asks once per browser for permission to read the active tab's address and title.
+```sh
+curl -fsSL https://useclip.straystream.com/install.sh | bash
+```
+
+This downloads the latest release, checks it against the published checksum, puts **Clip** in Applications and opens it. Run it again to update; if Clip is running, it asks before quitting it, because that ends open agent sessions. It never uses `sudo`. [Read the script](docs/install.sh).
+
+You can also download `Clip-<version>-arm64.dmg` from [GitHub Releases](https://github.com/sjha2048/clip/releases) and drag **Clip** into Applications. macOS blocks that copy the first time because Clip is not notarized; allow it under System Settings → Privacy & Security.
+
+1. Clip lives in the menu bar. On any page, press **⌥Space** (configurable in Settings). macOS asks once per browser for permission to read the active tab's address and title.
    - **New page -> Compact Mode:** 640px frosted quick-ask bar. Type a prompt and press Return (or press Return on empty input) to launch the harness.
    - **Existing session or after submit -> ADE Overlay:** resizable 960x640 frosted overlay (with right-edge **Dock** and collapsible **Agents** session rail) running the live harness TUI in bundled local `xterm.js` (zero network dependency, truecolor, clickable URLs, bracketed paste).
    - **Background notifications:** clicking outside Clip, pressing **⌘W**, clicking **×**, or hitting **⌥Space** hides the overlay while the PTY keeps running in the daemon. When a hidden session finishes its task (or exits), Clip posts a macOS notification that jumps straight back into that session.
-4. Optional: to include selections and page content, install the Chrome extension, set up Chrome in Clip's Settings, turn on **Share pages with the Clip app** in the extension's side panel, and click **Allow on this site** for each site you want.
+2. Optional: to include selections and page content, install the Chrome extension, set up Chrome in Clip's Settings, turn on **Share pages with the Clip app** in the extension's side panel, and click **Allow on this site** for each site you want.
 
 | Key / Control | Action |
 |---|---|

@@ -315,3 +315,15 @@ bar.addEventListener("click", (event) => {
 
 tryKey.hidden = false;
 tryKey.addEventListener("click", open);
+
+const copy = document.querySelector(".copy");
+const command = document.querySelector(".command code");
+let copied = 0;
+
+copy.hidden = !navigator.clipboard;
+copy.addEventListener("click", async () => {
+  await navigator.clipboard.writeText(command.textContent);
+  copy.textContent = "Copied";
+  clearTimeout(copied);
+  copied = setTimeout(() => (copy.textContent = "Copy"), 2000);
+});
