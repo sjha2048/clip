@@ -5,6 +5,8 @@ struct TaskReference {
     let taskId: String
     let runId: String?
     let returnUrl: String?
+    /// Set for a conversation of the new window.
+    var conversationId: String?
 }
 
 private final class ClosureMenuItem: NSMenuItem {
@@ -32,6 +34,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let menu = NSMenu()
     private var status: MenuStatus?
+    /// Waiting first, then running, then the latest; empty with the old window.
+    private var conversations: [ConversationSummary] = []
     private var connected = false
 
     override init() {
@@ -48,13 +52,18 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         updateBadge()
     }
 
+    func update(_ conversations: [ConversationSummary]) {
+        self.conversations = conversations
+        updateBadge()
+    }
+
     func setConnected(_ connected: Bool) {
         self.connected = connected
     }
 
     /// Re-renders the badge after a hotkey or status change.
     func updateBadge() {
-        let waiting = status?.needsInput.count ?? 0
+        let waiting = (status?.needsInput.count ?? 0) + conversations.count { $0.status == .waiting }
         let conflicted = hotKeyDescription().problem != nil
         let label = waiting > 0 ? "Clip, \(waiting) waiting for you" : conflicted ? "Clip, shortcut unavailable" : "Clip"
         let image: NSImage? = conflicted
@@ -78,9 +87,9 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
     private func rebuild() {
         menu.removeAllItems()
-        addSection("Needs input", status?.needsInput ?? [])
-        addSection("Running", status?.running ?? [])
-        addSection("Recently finished", status?.recentlyFinished ?? [])
+        addSection("Needs input", status?.needsInput ?? [], conversations.filter { $0.status == .waiting })
+        addSection("Running", status?.running ?? [], conversations.filter { $0.status.isRunning && $0.status != .waiting })
+        addSection("Recently finished", status?.recentlyFinished ?? [], conversations.filter { !$0.status.isRunning })
 
         if menu.items.isEmpty { menu.addItem(disabled("No tasks yet")) }
 
@@ -100,9 +109,17 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         menu.addItem(ClosureMenuItem("Quit Clip") { NSApp.terminate(nil) })
     }
 
-    private func addSection(_ title: String, _ entries: [MenuStatus.Entry]) {
-        if entries.isEmpty { return }
+    private func addSection(_ title: String, _ entries: [MenuStatus.Entry], _ conversations: [ConversationSummary]) {
+        if entries.isEmpty, conversations.isEmpty { return }
         menu.addItem(.sectionHeader(title: title))
+        for conversation in conversations.prefix(8) {
+            var text = "\(conversation.pageLabel): \(conversation.title)"
+            if conversation.status == .failed { text = "Failed: \(text)" }
+            if conversation.status == .stopped { text = "Stopped: \(text)" }
+            let reference = TaskReference(
+                taskId: conversation.taskId, runId: nil, returnUrl: nil, conversationId: conversation.conversationId)
+            menu.addItem(entry(text, opening: reference))
+        }
         for entry in entries.prefix(8) {
             let detail = entry.pendingRequest?.title ?? entry.approvals?.first?.summary ?? entry.run?.prompt ?? ""
             let line = detail.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
@@ -112,9 +129,13 @@ final class MenuBarController: NSObject, NSMenuDelegate {
                 taskId: entry.task.taskId,
                 runId: entry.pendingRequest?.runId ?? entry.approvals?.first?.runId ?? entry.run?.runId,
                 returnUrl: entry.task.returnUrl)
-            menu.addItem(ClosureMenuItem(text.count > 64 ? "\(text.prefix(63))…" : text) { [weak self] in
-                self?.onOpenTask(reference)
-            })
+            menu.addItem(self.entry(text, opening: reference))
+        }
+    }
+
+    private func entry(_ text: String, opening reference: TaskReference) -> NSMenuItem {
+        ClosureMenuItem(text.count > 64 ? "\(text.prefix(63))…" : text) { [weak self] in
+            self?.onOpenTask(reference)
         }
     }
 

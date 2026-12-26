@@ -12,6 +12,8 @@ final class ClipPanel: NSPanel {
     var onToggleWorkspace: () -> Void = {}
     var onCopy: (() -> Bool)?
     var onPaste: (() -> Bool)?
+    /// Sees key equivalents first; true means handled.
+    var onCommand: ((NSEvent) -> Bool)?
 
     init(width: CGFloat) {
         super.init(
@@ -52,6 +54,7 @@ final class ClipPanel: NSPanel {
 
     /// An accessory app has no Edit menu, so route overlay and editing keys here.
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if onCommand?(event) == true { return true }
         let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
         if flags == .command, let key = event.charactersIgnoringModifiers?.lowercased() {
             switch key {
@@ -103,6 +106,7 @@ final class PromptTextView: NSTextView {
     var placeholder = "Ask anything…" {
         didSet { needsDisplay = true }
     }
+    var placeholderColor = Palette.placeholder
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
@@ -113,7 +117,7 @@ final class PromptTextView: NSTextView {
             at: origin,
             withAttributes: [
                 .font: font ?? .systemFont(ofSize: 20),
-                .foregroundColor: Palette.placeholder,
+                .foregroundColor: placeholderColor,
             ])
     }
 

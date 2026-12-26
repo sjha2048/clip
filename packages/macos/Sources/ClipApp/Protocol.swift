@@ -51,6 +51,7 @@ struct ChangeEntry: Decodable, Sendable {
     let id: String
     let kind: String
     let summary: String
+    let section: String?
     let before: String?
     let after: String?
     let confidence: String
@@ -317,6 +318,15 @@ enum ClientMessage: Sendable {
     case ptyList
     case modelState(refresh: Bool?)
     case setModelChoice(harness: String?, model: String?)
+    case conversationStart(conversationId: String, taskId: String, prompt: String, snapshot: JSONValue?)
+    case conversationPrompt(conversationId: String, prompt: String)
+    case conversationOpen(conversationId: String)
+    case conversationLeave(conversationId: String)
+    case conversationAnswer(conversationId: String, requestId: String, answer: ConversationAnswer)
+    case conversationStop(conversationId: String)
+    /// Without a task: what is going on anywhere, for the menu bar.
+    case conversationList(taskId: String?)
+    case conversationTerminal(conversationId: String)
 }
 
 extension ClientMessage: Encodable {
@@ -324,6 +334,7 @@ extension ClientMessage: Encodable {
         case type, invocationId, url, title, taskId, snapshot, submissionId, prompt, continueTaskId
         case runId, requestId, answer, notificationId, key, id, decision, decisionId, text
         case cols, rows, harness, cwd, clipboardText, data, encoding, refresh, model
+        case conversationId, optionId, values, decline
     }
 
     private struct SelectionSnapshot: Encodable {
@@ -425,6 +436,40 @@ extension ClientMessage: Encodable {
             try c.encode("set_model_choice", forKey: .type)
             try c.encodeIfPresent(harness, forKey: .harness)
             try c.encodeIfPresent(model, forKey: .model)
+        case let .conversationStart(conversationId, taskId, prompt, snapshot):
+            try c.encode("conversation_start", forKey: .type)
+            try c.encode(conversationId, forKey: .conversationId)
+            try c.encode(taskId, forKey: .taskId)
+            try c.encode(prompt, forKey: .prompt)
+            try c.encodeIfPresent(snapshot, forKey: .snapshot)
+        case let .conversationPrompt(conversationId, prompt):
+            try c.encode("conversation_prompt", forKey: .type)
+            try c.encode(conversationId, forKey: .conversationId)
+            try c.encode(prompt, forKey: .prompt)
+        case let .conversationOpen(conversationId):
+            try c.encode("conversation_open", forKey: .type)
+            try c.encode(conversationId, forKey: .conversationId)
+        case let .conversationLeave(conversationId):
+            try c.encode("conversation_leave", forKey: .type)
+            try c.encode(conversationId, forKey: .conversationId)
+        case let .conversationAnswer(conversationId, requestId, answer):
+            try c.encode("conversation_answer", forKey: .type)
+            try c.encode(conversationId, forKey: .conversationId)
+            try c.encode(requestId, forKey: .requestId)
+            switch answer {
+            case .option(let optionId): try c.encode(optionId, forKey: .optionId)
+            case .values(let values): try c.encode(values, forKey: .values)
+            case .decline: try c.encode(true, forKey: .decline)
+            }
+        case let .conversationStop(conversationId):
+            try c.encode("conversation_stop", forKey: .type)
+            try c.encode(conversationId, forKey: .conversationId)
+        case let .conversationList(taskId):
+            try c.encode("conversation_list", forKey: .type)
+            try c.encodeIfPresent(taskId, forKey: .taskId)
+        case let .conversationTerminal(conversationId):
+            try c.encode("conversation_terminal", forKey: .type)
+            try c.encode(conversationId, forKey: .conversationId)
         }
     }
 }
@@ -436,6 +481,7 @@ struct ServerError: Decodable, Sendable {
     let invocationId: String?
     let submissionId: String?
     let taskId: String?
+    let conversationId: String?
 }
 
 enum ServerMessage: Sendable {
@@ -466,6 +512,10 @@ enum ServerMessage: Sendable {
     case ptySessions([PtySessionInfo])
     case modelState(ModelStateInfo)
     case error(ServerError)
+    case conversationOpened(state: ConversationState, items: [ConversationItem])
+    case conversationItems(conversationId: String, changes: [ItemChange])
+    case conversationState(ConversationState)
+    case conversationList(taskId: String?, page: [ConversationSummary], elsewhere: [ConversationSummary])
     /// Terminal/session traffic meant for other clients.
     case other
 }
@@ -474,6 +524,7 @@ extension ServerMessage: Decodable {
     private enum Key: String, CodingKey {
         case type, result, submissionId, taskId, run, status, task, runs, notification, key, approvals, brief
         case data, replay, state, activity, exitCode, harness, provider, model, modelSelector, cwd, repoRoot, title, url, lastActivityAt, sessions
+        case items, conversationId, changes, page, elsewhere
     }
 
     init(from decoder: Decoder) throws {
@@ -532,6 +583,21 @@ extension ServerMessage: Decodable {
             self = .modelState(try c.decode(ModelStateInfo.self, forKey: .state))
         case "error":
             self = .error(try ServerError(from: decoder))
+        case "conversation_opened":
+            self = .conversationOpened(
+                state: try c.decode(ConversationState.self, forKey: .state),
+                items: try c.decode([ConversationItem].self, forKey: .items))
+        case "conversation_items":
+            self = .conversationItems(
+                conversationId: try c.decode(String.self, forKey: .conversationId),
+                changes: try c.decode([ItemChange].self, forKey: .changes))
+        case "conversation_state":
+            self = .conversationState(try c.decode(ConversationState.self, forKey: .state))
+        case "conversation_list":
+            self = .conversationList(
+                taskId: try c.decodeIfPresent(String.self, forKey: .taskId),
+                page: try c.decode([ConversationSummary].self, forKey: .page),
+                elsewhere: try c.decode([ConversationSummary].self, forKey: .elsewhere))
         default:
             self = .other
         }

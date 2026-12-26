@@ -1,0 +1,1314 @@
+// The one window of ADR 0005: a prompt that grows into a conversation. The daemon keeps the
+// conversation; this draws what it sends and forwards what the user does.
+import AppKit
+
+/// What the app needs from the window it opens: the terminal overlay or the conversation window.
+@MainActor
+protocol PromptSurface: AnyObject {
+    var onBackgroundFailure: (_ message: String, _ taskId: String) -> Void { get set }
+    func toggle()
+    func present()
+    func open(taskId: String, runId: String?, returnUrl: String?)
+    func hide(restoreFocus: Bool)
+    func isViewing(taskId: String) -> Bool
+    func handle(_ message: ServerMessage)
+    func connectionChanged(_ connected: Bool)
+}
+
+extension PanelController: PromptSurface {}
+
+enum NewWindowSetting {
+    static let key = "newWindow"
+    static var isOn: Bool { UserDefaults.standard.object(forKey: key) as? Bool ?? ClipVariant.isDev }
+}
+
+@MainActor
+final class ConversationController: NSObject, PromptSurface, NSTextViewDelegate, NSWindowDelegate {
+    private static let width: CGFloat = 680
+    /// Key codes of 1…9, which are the same keys on every layout.
+    private static let digitKeys: [UInt16] = [18, 19, 20, 21, 23, 22, 26, 28, 25]
+
+    /// A message that may still be refused, in which case its text goes back to the prompt.
+    private struct Sent {
+        let conversationId: String
+        let taskId: String
+        let text: String
+        /// The `conversation_start` to repeat after a reconnect; nil for a later prompt.
+        let start: ClientMessage?
+        /// Sent while a turn was running, so the daemon holds it and a stop drops it.
+        var duringTurn = false
+        /// ⌘. was pressed before the daemon said what became of it.
+        var stopped = false
+    }
+
+    /// Unsent text kept for a page, with the session it was meant for.
+    private struct Draft {
+        let text: String
+        /// Nil is a new session.
+        let session: String?
+        /// The session is the user's choice, not just the list's first.
+        let chosen: Bool
+    }
+
+    /// More sessions than this collapse behind "Show all".
+    private static let listLimit = 5
+
+    let panel = ClipPanel(width: ConversationController.width)
+    let view = ConversationContentView()
+    private let daemon: DaemonSending
+    /// Set by `--render-states`: the views are filled but no window is ever shown.
+    var offscreen = false
+    var fixtureSource: (appName: String, capture: Capture?)?
+    /// The clock the list's ages are told by.
+    var now: () -> Date = Date.init
+    var onBackgroundFailure: (_ message: String, _ taskId: String) -> Void = { _, _ in }
+    /// The user stopped a turn, which then needs no notification.
+    var onStop: (_ conversationId: String) -> Void = { _ in }
+
+    private var current = Invocation(app: nil)
+    private var previousApp: NSRunningApplication?
+
+    // The page.
+    private var snapshot: JSONValue?
+    private var candidates: [BindingCandidate] = []
+    private var candidateCard: CardView?
+    private var changes: [ChangeEntry] = []
+
+    // The sessions of the page.
+    /// The task whose list was asked for.
+    private var listTask: String?
+    private var listPending = false
+    private var pageSessions: [ConversationSummary] = []
+    private var elsewhere: [ConversationSummary] = []
+    private var showAll = false
+    /// The session Return goes to; nil starts a new one.
+    private var selection: String?
+    /// The user chose (arrows, ⌘N, a kept draft): a fresh list does not move the selection.
+    private var userChose = false
+    /// Opened for one task: show its first session as soon as the list says which.
+    private var openSelected = false
+    private var menuOpen = false
+    private var menuSelection: String?
+    private var clock: Task<Void, Never>?
+
+    // The conversation shown.
+    private var conversationId: String?
+    private var state: ConversationState?
+    /// Its items are on screen.
+    private var loaded = false
+    /// Its row in the last list that had it.
+    private var summary: ConversationSummary?
+    /// From the latest list; a list without the conversation says nothing against continuing it.
+    private var listedReadOnly: String?
+    /// In the order sent: a refusal is of the oldest one for its conversation.
+    private var unconfirmed: [Sent] = []
+    private var returnedHeld: String?
+    /// ⌘T was pressed for it and may still be refused.
+    private var terminalAsked: String?
+    /// A send was refused because a terminal has it; no list has said so yet.
+    private var heldByTerminal = false
+    private var requestCards: [String: (card: CardView, numbered: Bool)] = [:]
+
+    private var drafts: [String: Draft] = [:]
+    private var labels: [String: String] = [:]
+    /// The title of the page in front, with its name.
+    private var pageTitle: String?
+    /// The first list of this page has been shown: from here text in the prompt keeps its aim.
+    private var listShown = false
+    private var agentLine = "omp"
+    private var notice: (text: String, isError: Bool)?
+
+    private var shrunk = false
+    private var fullHeight = false
+    private var userWidth: CGFloat?
+    private var userHeight: CGFloat?
+    /// Where the top of the window rests; it grows downwards from here.
+    private var top: CGFloat = 0
+    private var placing = false
+
+    private var textView: PromptTextView { view.promptView }
+
+    init(daemon: DaemonSending) {
+        self.daemon = daemon
+        super.init()
+        panel.contentView = view
+        panel.minSize = NSSize(width: 520, height: 136)
+        panel.delegate = self
+        panel.onEscape = { [weak self] in
+            guard let self else { return }
+            if self.menuOpen {
+                self.closeMenu()
+            } else {
+                self.hide(restoreFocus: true)
+            }
+        }
+        panel.onClose = { [weak self] in self?.hide(restoreFocus: true) }
+        panel.onCommand = { [weak self] event in self?.command(event) ?? false }
+        view.onHide = { [weak self] in self?.hide(restoreFocus: true) }
+        view.onShrink = { [weak self] in
+            guard let self, self.loaded else { return }
+            self.menuOpen = false
+            self.shrunk.toggle()
+            self.render()
+            // A hidden transcript must not keep the keyboard.
+            if self.shrunk { self.focusInput() }
+        }
+        view.onZoom = { [weak self] in
+            guard let self, self.loaded else { return }
+            self.fullHeight.toggle()
+            self.shrunk = false
+            self.render()
+        }
+        view.onSessions = { [weak self] in self?.toggleMenu() }
+        view.onNewSession = { [weak self] in self?.newSession() }
+        view.sessions.onPick = { [weak self] id in self?.pickSession(id) }
+        view.sessions.onShowAll = { [weak self] in
+            self?.showAll = true
+            self?.render()
+        }
+        view.sessions.keyView.onMove = { [weak self] delta in self?.moveSelection(delta) }
+        view.sessions.keyView.onReturn = { [weak self] in
+            if let id = self?.menuSelection { self?.pickSession(id) }
+        }
+        textView.delegate = self
+        view.transcript.onToggle = { [weak self] in
+            guard let self else { return }
+            self.resize()
+            self.view.layoutSubtreeIfNeeded()
+        }
+        view.transcript.textView.onType = { [weak self] event in
+            guard let self, self.readOnly == nil else { return }
+            self.panel.makeFirstResponder(self.textView)
+            self.textView.keyDown(with: event)
+        }
+        view.transcript.textView.onPaste = { [weak self] in
+            guard let self, self.readOnly == nil else { return }
+            self.panel.makeFirstResponder(self.textView)
+            self.textView.paste(nil)
+        }
+
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  app.processIdentifier != getpid()
+            else { return }
+            MainActor.assumeIsolated { self?.previousApp = app }
+        }
+    }
+
+    private var isShown: Bool { offscreen || panel.isVisible }
+
+    // MARK: - Summon / Dismiss
+
+    func toggle() {
+        if panel.isVisible {
+            hide(restoreFocus: true)
+        } else {
+            present()
+        }
+    }
+
+    func present() {
+        if panel.isVisible, panel.isKeyWindow {
+            panel.makeFirstResponder(textView)
+            return
+        }
+        rememberPreviousApp()
+        let invocation = fixtureSource.map { Invocation(appName: $0.appName) } ?? Invocation(app: previousApp)
+        begin(invocation)
+        startCapture(invocation)
+        showPanel()
+        if invocation.capture != nil { captureResolved(invocation) }
+    }
+
+    /// Opens one task, from the menu bar or a notification.
+    func open(taskId: String, runId: String?, returnUrl: String?) {
+        rememberPreviousApp()
+        let invocation = Invocation(app: previousApp, requestedTaskId: taskId)
+        invocation.returnUrl = returnUrl
+        begin(invocation)
+        showPanel()
+        requestList(taskId)
+        openSelected = true
+        sendInvoke(invocation)
+    }
+
+    private func begin(_ invocation: Invocation) {
+        stashDraft()
+        detach()
+        current = invocation
+        resetPage()
+        setText("")
+    }
+
+    private func resetPage() {
+        snapshot = nil
+        candidates = []
+        candidateCard = nil
+        changes = []
+        listTask = nil
+        listPending = false
+        listShown = false
+        pageTitle = nil
+        pageSessions = []
+        elsewhere = []
+        showAll = false
+        selection = nil
+        userChose = false
+        openSelected = false
+        menuOpen = false
+        notice = nil
+    }
+
+    /// Opens one conversation, from a notification or the menu bar.
+    func open(conversationId id: String, taskId: String) {
+        rememberPreviousApp()
+        if panel.isVisible, loaded, conversationId == id {
+            panel.makeKeyAndOrderFront(nil)
+            return
+        }
+        let invocation = Invocation(app: previousApp, requestedTaskId: taskId)
+        begin(invocation)
+        attach(id)
+        showPanel()
+        requestList(taskId)
+        sendInvoke(invocation)
+    }
+
+    /// Stops following the conversation shown. The work goes on.
+    private func detach() {
+        if let id = conversationId {
+            conversationId = nil
+            daemon.send(.conversationLeave(conversationId: id))
+        }
+        state = nil
+        loaded = false
+        summary = nil
+        listedReadOnly = nil
+        shrunk = false
+        returnedHeld = nil
+        heldByTerminal = false
+        terminalAsked = nil
+        requestCards = [:]
+    }
+
+    func hide(restoreFocus: Bool) {
+        guard isShown else { return }
+        stashDraft()
+        current.clearQueued()
+        detach()
+        resetPage()
+        clock?.cancel()
+        setText("")
+        panel.orderOut(nil)
+        if restoreFocus, let previousApp, !previousApp.isTerminated { previousApp.activate() }
+    }
+
+    func isViewing(taskId: String) -> Bool {
+        panel.isVisible && loaded && (state?.taskId ?? current.task?.taskId) == taskId
+    }
+
+    func isViewing(conversationId id: String) -> Bool {
+        panel.isVisible && loaded && !menuOpen && conversationId == id
+    }
+
+    /// Clicking anywhere outside Clip hides the window. The work goes on.
+    func windowDidResignKey(_ notification: Notification) {
+        guard !offscreen, panel.isVisible else { return }
+        hide(restoreFocus: false)
+    }
+
+    private func rememberPreviousApp() {
+        if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != getpid() {
+            previousApp = front
+        }
+    }
+
+    private func stashDraft() {
+        guard let taskId = state?.taskId ?? current.task?.taskId, !textView.string.isBlank else { return }
+        drafts[taskId] = Draft(
+            text: textView.string, session: conversationId ?? selection, chosen: conversationId != nil || userChose)
+    }
+
+    // MARK: - Window size
+
+    private var visibleFrame: NSRect {
+        // A fixed screen keeps rendered states the same on every Mac.
+        if offscreen { return NSRect(x: 0, y: 0, width: 1440, height: 1000) }
+        return (panel.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
+            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+    }
+
+    private func showPanel() {
+        if !offscreen { panel.animationBehavior = .none }
+        let visible = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? visibleFrame
+        let screen = offscreen ? visibleFrame : visible
+        top = screen.maxY - screen.height * 0.18
+        place(NSRect(x: screen.midX - (userWidth ?? Self.width) / 2, y: top - 136, width: userWidth ?? Self.width, height: 136))
+        render()
+        guard !offscreen else { return }
+        panel.makeKeyAndOrderFront(nil)
+        panel.makeFirstResponder(textView)
+        // "running · 3m" and "2h ago" move on by themselves.
+        clock?.cancel()
+        clock = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(30))
+                guard let self, !Task.isCancelled else { return }
+                if self.view.showsList || self.view.showsMenu { self.renderList() }
+            }
+        }
+    }
+
+    private func place(_ frame: NSRect) {
+        placing = true
+        panel.setFrame(frame, display: panel.isVisible)
+        placing = false
+        view.needsLayout = true
+    }
+
+    /// Fits the window to what it holds: the prompt's height, or up to 60% of the screen.
+    private func resize() {
+        view.needsLayout = true
+        guard !panel.inLiveResize else { return }
+        let visible = visibleFrame
+        let width = min(userWidth ?? Self.width, visible.width - 24)
+        let maximum = visible.height - 24
+        let height: CGFloat
+        let expanded = view.showsTranscript || view.showsMenu
+        if expanded, fullHeight {
+            height = maximum
+        } else if expanded, let userHeight {
+            height = min(userHeight, maximum)
+        } else {
+            height = min(view.naturalHeight(width: width), floor(visible.height * 0.6))
+        }
+        let ceiling = expanded && fullHeight ? visible.maxY - 12 : top
+        let y = max(ceiling - height, visible.minY + 12)
+        let frame = NSRect(x: panel.frame.midX - width / 2, y: y, width: width, height: height)
+        if frame != panel.frame { place(frame) }
+    }
+
+    func windowDidMove(_ notification: Notification) {
+        if !placing { top = panel.frame.maxY }
+    }
+
+    func windowDidResize(_ notification: Notification) {
+        view.needsLayout = true
+    }
+
+    /// A size the user chose is kept.
+    func windowDidEndLiveResize(_ notification: Notification) {
+        userWidth = panel.frame.width
+        top = panel.frame.maxY
+        if view.showsTranscript || view.showsMenu {
+            userHeight = panel.frame.height
+            fullHeight = false
+        }
+        resize()
+    }
+
+    // MARK: - Capture & Binding
+
+    private func startCapture(_ invocation: Invocation) {
+        if let fixtureSource {
+            invocation.capture = fixtureSource.capture
+            return
+        }
+        guard let bundleId = invocation.bundleId, BrowserCapture.isBrowser(bundleId) else {
+            invocation.capture = .notBrowser
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let capture = BrowserCapture.capture(bundleId: bundleId)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    invocation.capture = capture
+                    self?.captureResolved(invocation)
+                }
+            }
+        }
+    }
+
+    private func captureResolved(_ invocation: Invocation) {
+        guard invocation === current, isShown else { return }
+        sendInvoke(invocation)
+        render()
+    }
+
+    private func sendInvoke(_ invocation: Invocation) {
+        invocation.bindingError = nil
+        invocation.bindingAttempt += 1
+        let attempt = invocation.bindingAttempt
+        var url: String?
+        var title: String?
+        if case .tab(let tabURL, let tabTitle) = invocation.capture {
+            url = tabURL
+            title = tabTitle
+        }
+        daemon.send(.invoke(invocationId: invocation.id, url: url, title: title, taskId: invocation.requestedTaskId)) {
+            [weak self] ok in
+            if !ok { self?.bindingFailed(invocation, Helpers.unreachableMessage) }
+        }
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(10))
+            if invocation.bindingAttempt == attempt, invocation.bindingError == nil, invocation.result == nil {
+                self?.bindingFailed(invocation, "Clip took too long to read the page. Try again.")
+            }
+        }
+    }
+
+    private func bindingFailed(_ invocation: Invocation, _ message: String) {
+        guard invocation === current, invocation.result == nil, invocation.task == nil else { return }
+        invocation.bindingError = message
+        invocation.clearQueued()
+        render()
+    }
+
+    private func invoked(_ result: InvocationResult) {
+        let invocation = current
+        guard result.invocationId == invocation.id else { return }
+        if let requested = invocation.requestedTaskId, result.task.taskId != requested { return }
+        invocation.result = result
+        invocation.bindingError = nil
+
+        if result.bindingStatus == "ambiguous", invocation.requestedTaskId == nil,
+           let options = result.candidates, !options.isEmpty {
+            // The text stays in the prompt; sending it needs a target first.
+            invocation.clearQueued()
+            pageTitle = nil
+            candidates = options
+            candidateCard = OptionsCard(
+                heading: result.ambiguityReason ?? "Which one do you mean?", detail: nil, note: nil,
+                options: options.map(\.label), numbered: true, stacked: true
+            ) { [weak self] index in self?.choose(index) }
+            render()
+            return
+        }
+        bound(result.task, snapshot: result.snapshot, changes: result.pendingChanges)
+    }
+
+    private func choose(_ index: Int) {
+        guard candidates.indices.contains(index) else { return }
+        let candidate = candidates[index]
+        candidates = []
+        candidateCard = nil
+        notice = nil
+        bound(candidate.task, snapshot: candidate.snapshot, changes: candidate.task.pendingChanges)
+    }
+
+    private func bound(_ task: DurableTask, snapshot: JSONValue?, changes: [ChangeEntry]) {
+        current.task = task
+        self.snapshot = snapshot
+        self.changes = changes
+        labels[task.taskId] = switch task.kind {
+        case "scratch": current.appName
+        // "demo-repo #42", as the daemon names the page in its lists.
+        case "github-pr", "github-issue":
+            task.label.replacingOccurrences(of: "(?<=\\S)#", with: " #", options: .regularExpression)
+        default: task.label
+        }
+        var captured: String?
+        if case .object(let fields) = snapshot, case .string(let title) = fields["title"] { captured = title }
+        if captured == nil, case .tab(_, let title) = current.capture { captured = title }
+        pageTitle = PageTitle.window(kind: task.kind, label: labels[task.taskId] ?? task.label, title: captured)
+        guard isShown else {
+            current.clearQueued()
+            return
+        }
+        // A kept reply must not land in another conversation that is already open.
+        if textView.string.isEmpty, let draft = drafts[task.taskId],
+           conversationId == nil || draft.session == conversationId {
+            drafts[task.taskId] = nil
+            setText(draft.text)
+            if draft.chosen { (selection, userChose) = (draft.session, true) }
+        }
+        if listTask != task.taskId { requestList(task.taskId) }
+        flushQueued()
+        render()
+    }
+
+    // MARK: - Sessions
+
+    private func requestList(_ taskId: String) {
+        listTask = taskId
+        listPending = true
+        daemon.send(.conversationList(taskId: taskId)) { [weak self] ok in
+            guard let self, !ok, self.listTask == taskId else { return }
+            self.listPending = false
+            self.flushQueued()
+        }
+    }
+
+    private func listed(page: [ConversationSummary], others: [ConversationSummary]) {
+        pageSessions = page.sorted(by: ConversationSummary.listOrder)
+        elsewhere = others.sorted(by: ConversationSummary.listOrder)
+        listPending = false
+        let gone = selection != nil && !pageSessions.contains { $0.conversationId == selection }
+        if gone, !textView.string.isBlank {
+            // What is typed was meant for a session that is no longer there: aim it nowhere else.
+            (selection, userChose) = (nil, true)
+        } else if textView.string.isBlank || !listShown {
+            // The first one, until the user chooses; "new" only when they asked for it.
+            if gone || !userChose { selection = pageSessions.first?.conversationId }
+        }
+        listShown = true
+        if let id = conversationId {
+            let row = (page + others).first { $0.conversationId == id }
+            let wasInTerminal = readOnly == ConversationMessage.inTerminal
+            listedReadOnly = row?.readOnly
+            if let row {
+                summary = row
+                heldByTerminal = false
+                // Opening it again brings in the turns made in the terminal.
+                if wasInTerminal, row.readOnly == nil { send(.conversationOpen(conversationId: id), for: id) }
+            }
+        }
+        if menuOpen, !(pageSessions + elsewhere).contains(where: { $0.conversationId == menuSelection }) {
+            menuSelection = (pageSessions + elsewhere).first?.conversationId
+        }
+        if openSelected {
+            openSelected = false
+            if conversationId == nil, !userChose, let id = selection { attach(id) }
+        }
+        flushQueued()
+        render()
+    }
+
+    /// Return was pressed before the page and its sessions were known.
+    private func flushQueued() {
+        guard current.queued, conversationId == nil, current.task != nil, !listPending else { return }
+        current.clearQueued()
+        // With sessions on the page the text waits: the user has not seen where it would go.
+        if selection == nil || pageSessions.isEmpty { submit() }
+    }
+
+    private var selected: ConversationSummary? {
+        pageSessions.first { $0.conversationId == selection }
+    }
+
+    private func moveSelection(_ delta: Int) {
+        let rows = menuOpen ? pageSessions + elsewhere : pageSessions
+        // While a session is opening from the list, the prompt must keep naming it.
+        guard !rows.isEmpty, menuOpen || conversationId == nil else { return }
+        let from = menuOpen ? menuSelection : selection
+        let index = rows.firstIndex { $0.conversationId == from }
+            .map { min(max($0 + delta, 0), rows.count - 1) } ?? 0
+        if menuOpen {
+            menuSelection = rows[index].conversationId
+        } else {
+            selection = rows[index].conversationId
+            userChose = true
+            if index >= Self.listLimit { showAll = true }
+        }
+        notice = nil
+        render()
+    }
+
+    /// A row was clicked, or Return was pressed in the menu. Nothing typed is sent by this.
+    private func pickSession(_ id: String) {
+        if menuOpen {
+            if id == conversationId {
+                if loaded { closeMenu() }
+                return
+            }
+            // What was typed belongs to the conversation being left.
+            stashDraft()
+            setText("")
+            detach()
+            menuSelection = id
+        } else {
+            if current.queued { return }
+            selection = id
+            userChose = true
+            if conversationId == id { return }
+            detach()
+        }
+        notice = nil
+        attach(id)
+        render()
+    }
+
+    private func toggleMenu() {
+        if menuOpen {
+            closeMenu()
+            return
+        }
+        guard loaded, let id = conversationId else { return }
+        menuOpen = true
+        let rows = pageSessions + elsewhere
+        menuSelection = rows.contains { $0.conversationId == id } ? id : rows.first?.conversationId
+        render()
+        panel.makeFirstResponder(view.sessions.keyView)
+    }
+
+    private func closeMenu() {
+        menuOpen = false
+        // Closing while another session is still opening gives that up.
+        if !loaded { detach() }
+        render()
+        focusInput()
+    }
+
+    /// The prompt, or the transcript when there is nothing to type into.
+    private func focusInput() {
+        panel.makeFirstResponder(readOnly == nil ? textView : view.transcript.textView)
+    }
+
+    private var readOnly: String? {
+        loaded ? listedReadOnly ?? (heldByTerminal ? ConversationMessage.inTerminal : nil) : nil
+    }
+
+    /// ⌘T: the session on screen, or the selected row.
+    private func openInTerminal() {
+        let target: String? = if menuOpen {
+            menuSelection
+        } else if loaded {
+            conversationId
+        } else if view.showsList, conversationId == nil {
+            selection
+        } else {
+            nil
+        }
+        guard let id = target else { return }
+        terminalAsked = id
+        notice = nil
+        send(.conversationTerminal(conversationId: id), for: id)
+        render()
+    }
+
+    // MARK: - Conversation
+
+    private func attach(_ id: String) {
+        conversationId = id
+        state = nil
+        loaded = false
+        summary = (pageSessions + elsewhere).first { $0.conversationId == id }
+        listedReadOnly = summary?.readOnly
+        heldByTerminal = false
+        terminalAsked = nil
+        send(.conversationOpen(conversationId: id), for: id)
+    }
+
+    private func send(_ message: ClientMessage, for id: String) {
+        daemon.send(message) { [weak self] ok in
+            if !ok { self?.refused(id, Helpers.unreachableMessage) }
+        }
+    }
+
+    /// Return in the prompt.
+    private func submit() {
+        guard !current.queued, !menuOpen else { return }
+        let text = textView.string.trimmed
+        if current.bindingError != nil, conversationId == nil {
+            sendInvoke(current)
+            current.queued = !text.isEmpty
+            render()
+            return
+        }
+        if let id = conversationId {
+            guard !text.isEmpty, readOnly == nil else { return }
+            // Until it is open, or its start is answered, the text waits: a refusal now can only mean
+            // that it cannot be opened or was never started.
+            guard loaded, !isStarting(id), let taskId = state?.taskId ?? current.task?.taskId ?? current.requestedTaskId
+            else {
+                current.queued = true
+                render()
+                return
+            }
+            // Something already on its way starts the turn this one would be held by.
+            let duringTurn = isRunning || unconfirmed.contains { $0.conversationId == id }
+            unconfirmed.append(
+                Sent(conversationId: id, taskId: taskId, text: text, start: nil, duringTurn: duringTurn))
+            setText("")
+            shrunk = false
+            notice = nil
+            view.transcript.follow()
+            send(.conversationPrompt(conversationId: id, prompt: text), for: id)
+        } else if !candidates.isEmpty {
+            if !text.isEmpty { notice = ("Choose one with ⌘1…⌘\(min(candidates.count, 9)) first.", false) }
+        } else if current.task == nil || listPending {
+            current.queued = !text.isEmpty
+        } else if let session = selected {
+            if !text.isEmpty, let reason = session.readOnly {
+                notice = (reason, true)
+            } else {
+                attach(session.conversationId)
+                current.queued = !text.isEmpty
+            }
+        } else if let task = current.task, !text.isEmpty {
+            start(text, taskId: task.taskId)
+        }
+        render()
+    }
+
+    private func start(_ text: String, taskId: String) {
+        let id = UUID().uuidString.lowercased()
+        let message = ClientMessage.conversationStart(conversationId: id, taskId: taskId, prompt: text, snapshot: snapshot)
+        unconfirmed.append(Sent(conversationId: id, taskId: taskId, text: text, start: message))
+        // If it is refused, the text is still meant for a new session.
+        (selection, userChose) = (nil, true)
+        conversationId = id
+        state = nil
+        summary = nil
+        listedReadOnly = nil
+        loaded = true
+        shrunk = false
+        notice = nil
+        setText("")
+        // The daemon's snapshot replaces this as soon as it arrives.
+        view.transcript.show(id, [ConversationItem(id: "sending", content: .message(text))])
+        send(message, for: id)
+    }
+
+    /// The daemon (or the socket) turned down something sent for this conversation.
+    private func refused(_ id: String, _ message: String) {
+        // A refused ⌘T says nothing about whether the conversation can be shown.
+        let terminal = terminalAsked == id
+        if terminal { terminalAsked = nil }
+        let wasShown = conversationId == id
+        var concernsThisWindow = wasShown || terminal
+        if wasShown {
+            requestCards.values.forEach { $0.card.isAnswered = false }
+            if loaded, message == ConversationMessage.inTerminal {
+                heldByTerminal = true
+                // So that the daemon's last list says it too, and the one after it lets go differs.
+                if let listTask { daemon.send(.conversationList(taskId: listTask)) }
+            }
+            // It could not be opened, or may no longer be shown.
+            if (!loaded && !terminal) || message == ConversationMessage.removed {
+                current.clearQueued()
+                forget()
+            }
+        }
+        if !terminal, let index = unconfirmed.firstIndex(where: { $0.conversationId == id }) {
+            let sent = unconfirmed.remove(at: index)
+            concernsThisWindow = true
+            if sent.start != nil {
+                unconfirmed.removeAll { $0.conversationId == id }
+                if conversationId == id {
+                    current.clearQueued()
+                    forget()
+                }
+            }
+            // A start came before whatever waited behind it in the prompt.
+            giveBack(sent, first: sent.start != nil, wasShown: wasShown)
+            if !isShown { onBackgroundFailure(message, sent.taskId) }
+        }
+        guard isShown, concernsThisWindow else { return }
+        notice = (message, true)
+        render()
+        focusInput()
+    }
+
+    /// Puts text the daemon did not keep back where it can be sent again.
+    private func giveBack(_ sent: Sent, first: Bool, wasShown: Bool) {
+        let here = wasShown || (conversationId == nil && current.task?.taskId == sent.taskId)
+        func joined(_ kept: String) -> String {
+            if kept.isBlank { return sent.text }
+            return first ? "\(sent.text)\n\n\(kept)" : "\(kept)\n\n\(sent.text)"
+        }
+        if isShown, here {
+            setText(joined(textView.string))
+        } else {
+            drafts[sent.taskId] = Draft(
+                text: joined(drafts[sent.taskId]?.text ?? ""),
+                session: sent.start == nil ? sent.conversationId : nil, chosen: true)
+        }
+    }
+
+    private func isStarting(_ id: String) -> Bool {
+        unconfirmed.contains { $0.conversationId == id && $0.start != nil }
+    }
+
+    /// Drops what a state shows the daemon has taken, and gives back what a stop dropped.
+    private func confirm(_ new: ConversationState) {
+        let id = new.conversationId
+        var dropped: [Sent] = []
+        unconfirmed = unconfirmed.compactMap { sent in
+            var sent = sent
+            guard sent.conversationId == id else { return sent }
+            // A refused start has no state at all.
+            if sent.start != nil { return nil }
+            if sent.stopped {
+                guard !new.status.isRunning else { return sent }
+                dropped.append(sent)
+                return nil
+            }
+            if new.held?.contains(sent.text) == true { return nil }
+            if new.status.isRunning { return sent.duringTurn ? sent : nil }
+            // The turn it was sent into is over, so it starts one of its own.
+            sent.duringTurn = false
+            return sent
+        }
+        for sent in dropped { giveBack(sent, first: false, wasShown: conversationId == id) }
+    }
+
+    private func forget() {
+        conversationId = nil
+        state = nil
+        summary = nil
+        listedReadOnly = nil
+        loaded = false
+        menuOpen = false
+        requestCards = [:]
+        view.transcript.clear()
+    }
+
+    private var isRunning: Bool {
+        guard conversationId != nil else { return false }
+        if let state { return state.status.isRunning }
+        return conversationId.map(isStarting) ?? false
+    }
+
+    private func stop() {
+        guard let id = conversationId, isRunning else { return }
+        onStop(id)
+        send(.conversationStop(conversationId: id), for: id)
+        // A second press has nothing more to give back.
+        if unconfirmed.contains(where: { $0.conversationId == id && $0.stopped }) { return }
+        let held = state?.held
+        // A message not yet reported as held is dropped too, unless it turns out to have started a turn.
+        for index in unconfirmed.indices where unconfirmed[index].conversationId == id && unconfirmed[index].duringTurn {
+            if held?.contains(unconfirmed[index].text) != true { unconfirmed[index].stopped = true }
+        }
+        // Stopping drops the held message, so it goes back into the prompt.
+        if let held, held != returnedHeld {
+            unconfirmed.removeAll { $0.conversationId == id && $0.start == nil && held.contains($0.text) }
+            returnedHeld = held
+            setText(textView.string.isBlank ? held : "\(held)\n\n\(textView.string)")
+            render()
+        }
+    }
+
+    /// The next message starts a session; the others stay in the list.
+    private func newSession() {
+        current.clearQueued()
+        menuOpen = false
+        detach()
+        (selection, userChose) = (nil, true)
+        openSelected = false
+        notice = nil
+        view.transcript.clear()
+        render()
+        panel.makeFirstResponder(textView)
+    }
+
+    private func answer(_ requestId: String, _ answer: ConversationAnswer) {
+        guard let id = conversationId, let entry = requestCards[requestId], !entry.card.isAnswered else { return }
+        entry.card.isAnswered = true
+        send(.conversationAnswer(conversationId: id, requestId: requestId, answer: answer), for: id)
+    }
+
+    /// ⌘1…⌘9: the targets of an ambiguous page, else the options of the first approval.
+    private func pick(_ index: Int) {
+        // Never answer something the menu hides.
+        guard !menuOpen else { return }
+        if !candidates.isEmpty {
+            choose(index)
+        } else if loaded, let request = state?.requests.first(where: \.isApproval),
+                  let options = request.options, options.indices.contains(index) {
+            answer(request.id, .option(options[index].id))
+        }
+    }
+
+    private func command(_ event: NSEvent) -> Bool {
+        guard event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command else { return false }
+        if let index = Self.digitKeys.firstIndex(of: event.keyCode) {
+            // Held keys must not answer the next approval too.
+            if !event.isARepeat { pick(index) }
+            return true
+        }
+        // Caps Lock makes these capitals.
+        switch event.charactersIgnoringModifiers?.lowercased() {
+        case ".": stop()
+        case "n": newSession()
+        case "k" where conversationId != nil: toggleMenu()
+        case "t": openInTerminal()
+        default: return false
+        }
+        return true
+    }
+
+    // MARK: - Daemon Events
+
+    func handle(_ message: ServerMessage) {
+        switch message {
+        case .invoked(let result):
+            invoked(result)
+
+        case let .conversationOpened(new, items):
+            agentLine = Self.agentLine(new)
+            unconfirmed.removeAll { $0.conversationId == new.conversationId && $0.start != nil }
+            guard new.conversationId == conversationId else { return }
+            let arriving = !loaded
+            state = new
+            loaded = true
+            menuOpen = false
+            heldByTerminal = false
+            requestCards = [:]
+            view.transcript.show(new.conversationId, items)
+            render()
+            if arriving { focusInput() }
+            if current.queued {
+                current.clearQueued()
+                submit()
+            }
+
+        case let .conversationItems(id, changes):
+            for case .put(let item) in changes {
+                // A message held with others arrives joined to them.
+                if case .message(let text) = item.content {
+                    unconfirmed.removeAll { $0.conversationId == id && $0.start == nil && text.contains($0.text) }
+                }
+            }
+            guard id == conversationId, loaded else { return }
+            view.transcript.apply(changes)
+            resize()
+
+        case .conversationState(let new):
+            agentLine = Self.agentLine(new)
+            confirm(new)
+            guard new.conversationId == conversationId else { return }
+            state = new
+            if new.held == nil { returnedHeld = nil }
+            render()
+
+        case let .conversationList(taskId, page, others):
+            guard let taskId, taskId == listTask else { return }
+            listed(page: page, others: others)
+
+        case .error(let error):
+            if let id = error.conversationId {
+                refused(id, error.message)
+            } else if error.invocationId == current.id {
+                bindingFailed(current, error.message)
+            }
+
+        case .modelState, .runAccepted, .runUpdated, .menuStatus, .taskDetail, .notification, .approvals,
+             .briefPreview, .ptyOutput, .ptyStatus, .ptySessions, .other:
+            break
+        }
+    }
+
+    func connectionChanged(_ connected: Bool) {
+        if connected {
+            // Repeating a start never starts twice, and a fresh snapshot covers what was missed.
+            // Whether a prompt arrived is not known; the snapshot shows it if it did.
+            unconfirmed.removeAll { $0.start == nil }
+            for sent in unconfirmed { if let start = sent.start { send(start, for: sent.conversationId) } }
+            if isShown, let listTask { requestList(listTask) }
+            if isShown, let id = conversationId {
+                send(.conversationOpen(conversationId: id), for: id)
+                notice = nil
+                render()
+            }
+            return
+        }
+        listPending = false
+        guard isShown else { return }
+        if current.result == nil, current.task == nil {
+            bindingFailed(current, "Clip stopped responding. Try again.")
+        }
+        if conversationId != nil {
+            notice = ("Clip stopped responding.", true)
+            render()
+        }
+    }
+
+    // MARK: - Prompt
+
+    private func setText(_ text: String) {
+        textView.string = text
+        textView.undoManager?.removeAllActions()
+        textView.setSelectedRange(NSRange(location: (text as NSString).length, length: 0))
+        textView.needsDisplay = true
+        view.needsLayout = true
+    }
+
+    func textView(_ textView: NSTextView, shouldChangeTextIn range: NSRange, replacementString: String?) -> Bool {
+        !current.queued && readOnly == nil
+    }
+
+    func textDidChange(_ notification: Notification) {
+        if notice != nil || view.showsList {
+            notice = nil
+            render()
+        } else {
+            resize()
+        }
+    }
+
+    func textView(_ textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+        switch selector {
+        case #selector(NSResponder.insertNewline(_:)):
+            if NSApp.currentEvent?.modifierFlags.contains(.shift) == true {
+                textView.insertNewlineIgnoringFieldEditor(nil)
+            } else {
+                submit()
+            }
+            return true
+        case #selector(NSResponder.moveUp(_:)) where view.showsList && caretIsOnEdgeLine(first: true):
+            moveSelection(-1)
+            return true
+        case #selector(NSResponder.moveDown(_:)) where view.showsList && caretIsOnEdgeLine(first: false):
+            moveSelection(1)
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// The arrows choose a session while they would not move the caret to another line.
+    private func caretIsOnEdgeLine(first: Bool) -> Bool {
+        let range = textView.selectedRange()
+        guard range.length == 0, let manager = textView.layoutManager, manager.numberOfGlyphs > 0 else {
+            return range.length == 0
+        }
+        let length = (textView.string as NSString).length
+        func lineTop(_ index: Int) -> CGFloat {
+            // A trailing newline leaves an empty last line with no glyph of its own.
+            if index >= length, manager.extraLineFragmentRect.height > 0 { return manager.extraLineFragmentRect.minY }
+            let glyph = min(manager.glyphIndexForCharacter(at: index), manager.numberOfGlyphs - 1)
+            return manager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil).minY
+        }
+        return lineTop(range.location) == lineTop(first ? 0 : length)
+    }
+
+    // MARK: - Rendering
+
+    private var title: String {
+        let pageTask = current.task?.taskId ?? current.requestedTaskId
+        if loaded {
+            // The conversation's page, which need not be the one in front: then its label alone.
+            if let taskId = state?.taskId ?? summary?.taskId ?? pageTask, taskId != pageTask {
+                return labels[taskId] ?? summary?.pageLabel ?? state?.title ?? "Clip"
+            }
+        }
+        if let pageTitle { return pageTitle }
+        if let pageTask, let label = labels[pageTask] { return label }
+        if loaded, let title = summary?.pageLabel ?? state?.title { return title }
+        if case .tab(let url, let title) = current.capture { return title.isEmpty ? (URL(string: url)?.host() ?? url) : title }
+        return current.requestedTaskId == nil ? current.appName : "Clip"
+    }
+
+    private func render() {
+        view.showsMenu = menuOpen
+        view.showsTranscript = loaded && !shrunk && !menuOpen
+        view.showsList = !menuOpen && !loaded && candidates.isEmpty && !pageSessions.isEmpty
+        view.sessionsTitle = menuOpen ? "Sessions ▴" : (loaded ? "Sessions ▾" : nil)
+        view.title = title
+        textView.textColor = current.queued ? Theme.dim : Theme.text
+        renderList()
+        renderCards()
+        let held = loaded ? state?.held : nil
+        view.setHeld(held == returnedHeld ? nil : held)
+        view.changeLine = loaded || !candidates.isEmpty ? nil : changeLine
+        view.readOnlyReason = readOnly
+        if readOnly != nil, panel.firstResponder === textView { focusInput() }
+        renderNotice()
+        renderStatus()
+        resize()
+    }
+
+    private var changeLine: String? {
+        guard !changes.isEmpty else { return nil }
+        if changes.count == 1, changes[0].kind == "commits-added" { return "\(changes[0].summary) since you were last here" }
+        return changes.map { change in
+            if change.section == "status", let before = change.before, let after = change.after {
+                return "Status changed: \(before) → \(after)"
+            }
+            return change.summary
+        }.joined(separator: " · ")
+    }
+
+    private func renderList() {
+        let now = now()
+        if view.showsMenu {
+            var sections: [SessionSection] = []
+            if !pageSessions.isEmpty {
+                sections.append(SessionSection(heading: "This page", rows: pageSessions.map {
+                    SessionRowText.row(
+                        $0, chip: $0.passage, turns: false, isOpen: $0.conversationId == conversationId, now: now)
+                }))
+            }
+            if !elsewhere.isEmpty {
+                sections.append(SessionSection(heading: "Working on other pages", rows: elsewhere.map {
+                    SessionRowText.row(
+                        $0, chip: $0.pageLabel, turns: false, isOpen: $0.conversationId == conversationId, now: now)
+                }))
+            }
+            view.sessions.show(sections, selected: menuSelection)
+        } else if view.showsList {
+            if let index = pageSessions.firstIndex(where: { $0.conversationId == selection }), index >= Self.listLimit {
+                showAll = true
+            }
+            let shown = showAll ? pageSessions[...] : pageSessions.prefix(Self.listLimit)
+            let heading = switch current.task?.kind {
+            case "github-pr": "On this pull request"
+            case "jira", "github-issue": "On this ticket"
+            default: "On this page"
+            }
+            view.sessions.show(
+                [SessionSection(
+                    heading: heading,
+                    rows: shown.map { SessionRowText.row($0, chip: $0.passage, turns: true, isOpen: false, now: now) },
+                    hidden: pageSessions.count - shown.count)],
+                selected: selection)
+        }
+    }
+
+    private func renderCards() {
+        if let candidateCard {
+            view.setCards([candidateCard])
+            return
+        }
+        guard loaded, let state else {
+            requestCards = [:]
+            view.setCards([])
+            return
+        }
+        var cards: [CardView] = []
+        var kept: [String: (card: CardView, numbered: Bool)] = [:]
+        var numberNext = true
+        var newQuestion: QuestionCard?
+        for request in state.requests {
+            let numbered = request.isApproval && numberNext
+            if request.isApproval { numberNext = false }
+            let entry: (card: CardView, numbered: Bool)
+            if let existing = requestCards[request.id], existing.numbered == numbered {
+                entry = existing
+            } else if request.isApproval {
+                let card = approvalCard(request, numbered: numbered)
+                card.isAnswered = requestCards[request.id]?.card.isAnswered ?? false
+                entry = (card, numbered)
+            } else if request.kind == "question" {
+                let card = QuestionCard(request) { [weak self] answer in self?.answer(request.id, answer) }
+                newQuestion = card
+                entry = (card, false)
+            } else {
+                continue
+            }
+            kept[request.id] = entry
+            cards.append(entry.card)
+        }
+        requestCards = kept
+        view.setCards(cards)
+        // Only when nothing is being typed: a question must not take the keyboard from a reply.
+        if !offscreen, textView.string.isEmpty, let input = newQuestion?.firstInput {
+            view.layoutSubtreeIfNeeded()
+            panel.makeFirstResponder(input)
+        }
+    }
+
+    private func approvalCard(_ request: ConversationRequest, numbered: Bool) -> OptionsCard {
+        let command = request.command.flatMap { $0.isEmpty ? nil : $0 }
+        let title = request.title ?? ""
+        // The agent's own title is shown when it says more than the command does.
+        let note = command.flatMap { title.isEmpty || title.contains($0) || $0.contains(title) ? nil : title }
+        let options = request.options ?? []
+        return OptionsCard(
+            heading: command == nil ? "Allow this?" : "Run this command?", detail: command ?? title, note: note,
+            options: options.map(\.name), numbered: numbered, stacked: false
+        ) { [weak self] index in self?.answer(request.id, .option(options[index].id)) }
+    }
+
+    private func renderNotice() {
+        var shown = notice
+        if menuOpen {
+            // Only what was asked in the menu; the conversation's own lines are behind it.
+        } else if let error = current.bindingError {
+            shown = (error, true)
+        } else if shown == nil, loaded, let state, state.status == .failed {
+            shown = ("\(state.error ?? "The agent stopped with an error.")\nSend a message to try again.", true)
+        } else if shown == nil, !loaded {
+            if case .failed(let denied) = current.capture {
+                shown = (denied
+                    ? "Allow Clip to control \(current.appName) in System Settings → Privacy & Security → Automation."
+                    : "Couldn't read the tab in \(current.appName).", true)
+            } else if case .privateWindow = current.capture {
+                shown = ("Private window. Clip didn't read the page.", false)
+            }
+        }
+        view.setNotice(shown?.text, isError: shown?.isError ?? false)
+    }
+
+    private static func agentLine(_ state: ConversationState) -> String {
+        state.model.map { "\(state.agent) · \($0)" } ?? state.agent
+    }
+
+    private func renderStatus() {
+        var line = (loaded ? state.map(Self.agentLine) : nil) ?? agentLine
+        if menuOpen {
+            view.setStatus("⌘K Close · ↑↓ Choose", hints: "⌘T Open in Terminal · ⌘N New session")
+            return
+        }
+        let word: String? = if loaded {
+            switch state?.status {
+            case nil, .starting: "starting…"
+            case .working: "working"
+            case .waiting: "waiting for you"
+            case .stopped: "stopped"
+            case .failed: "failed"
+            case .idle: nil
+            }
+        } else if conversationId != nil {
+            "opening…"
+        } else if current.queued {
+            "reading the page…"
+        } else {
+            nil
+        }
+        if let word { line += " · \(word)" }
+
+        if view.showsList {
+            // Under a list the status line says what Return will do instead.
+            let verb: String? = if let session = selected {
+                if session.readOnly != nil {
+                    // Return opens it, but will not send what is typed to it.
+                    textView.string.isBlank ? "⏎ Open" : nil
+                } else if session.status.isRunning {
+                    textView.string.isBlank ? "⏎ Open" : "⏎ Send"
+                } else {
+                    "⏎ Continue"
+                }
+            } else {
+                "⏎ Send"
+            }
+            view.setStatus(word ?? verb.map { "\($0) · ↑↓ Choose" } ?? "↑↓ Choose", hints: "⌘N New session")
+            textView.placeholder = placeholder
+            return
+        }
+
+        let hints: String
+        if !candidates.isEmpty {
+            hints = "⌘1 Choose · Esc Hide"
+        } else if current.bindingError != nil, conversationId == nil {
+            hints = "⏎ Retry · Esc Hide"
+        } else if isRunning {
+            hints = "⌘. Stop · Esc Hide"
+        } else if readOnly != nil {
+            hints = "Esc Hide"
+        } else if loaded {
+            hints = "⏎ Send · ⌘N New · Esc Hide"
+        } else {
+            hints = "⏎ Send · Esc Hide"
+        }
+        view.setStatus(line, hints: hints)
+        textView.placeholder = placeholder
+    }
+
+    /// Always names the session the text will go to.
+    private var placeholder: String {
+        if loaded { return isRunning ? "Reply or steer…" : "Reply…" }
+        if view.showsList {
+            guard let session = selected else { return "Ask in a new session…" }
+            let title = session.title.count > 52 ? session.title.prefix(51) + "…" : session.title[...]
+            let verb = session.readOnly != nil ? "Read" : (session.status == .waiting ? "Answer" : "Continue")
+            return "\(verb) “\(title)”…"
+        }
+        if case .tab = current.capture { return "Ask about this page…" }
+        return "Ask anything…"
+    }
+}

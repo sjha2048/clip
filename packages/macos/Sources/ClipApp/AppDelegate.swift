@@ -3,7 +3,10 @@ import AppKit
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let benchmarkIterations: Int?
-    private var panel: PanelController!
+    private var panel: PromptSurface!
+    private var usesNewWindow = false
+    /// Menu entries and notifications for conversations; only with the new window.
+    private var monitor: ConversationMonitor?
     private var daemon: DaemonClient?
     private var menuBar: MenuBarController?
     private var notifier: Notifier?
@@ -24,8 +27,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         if let benchmarkIterations {
             // No daemon, hotkey, menu bar item or capture: only the input path is measured.
-            panel = PanelController(daemon: nil)
-            benchmark = WarmBenchmark(panel: panel, iterations: benchmarkIterations)
+            let controller = PanelController(daemon: nil)
+            panel = controller
+            benchmark = WarmBenchmark(panel: controller, iterations: benchmarkIterations)
             benchmark?.start()
             return
         }
@@ -35,6 +39,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             onConnectionChange: { [weak self] connected in
                 self?.menuBar?.setConnected(connected)
                 self?.panel.connectionChanged(connected)
+                self?.monitor?.connectionChanged(connected)
                 if connected {
                     self?.refreshMenu()
                     self?.daemon?.send(.ptyList)
@@ -42,7 +47,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             })
         self.daemon = daemon
-        panel = PanelController(daemon: daemon)
+        buildPanel(daemon)
 
         let hotKey = HotKeyController { [weak self] _ in self?.panel.toggle() }
         hotKey.register(hotKey.shortcut)
@@ -50,6 +55,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let settings = SettingsController(hotKey: hotKey)
         settings.daemon = daemon
+        settings.onWindowChanged = { [weak self] in
+            guard let self, self.usesNewWindow != NewWindowSetting.isOn else { return }
+            self.panel.hide(restoreFocus: false)
+            self.buildPanel(daemon)
+            self.monitor?.refresh()
+        }
         self.settings = settings
 
         let menuBar = MenuBarController()
@@ -69,9 +80,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let notifier = Notifier()
         notifier.onOpen = { [weak self] task, notificationId in self?.open(task, notificationId: notificationId) }
         self.notifier = notifier
-        panel.onBackgroundFailure = { [weak notifier] message, taskId in
-            notifier?.deliverFailure(message: message, taskId: taskId)
-        }
 
         settings.repairCompanionIfMoved()
         if !UserDefaults.standard.bool(forKey: "didShowSetup") {
@@ -88,6 +96,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// The conversation window or the terminal overlay, as Settings says.
+    private func buildPanel(_ daemon: DaemonClient) {
+        usesNewWindow = NewWindowSetting.isOn
+        monitor = nil
+        menuBar?.update([])
+        if usesNewWindow {
+            let window = ConversationController(daemon: daemon)
+            panel = window
+            watchConversations(for: window, daemon)
+        } else {
+            panel = PanelController(daemon: daemon)
+        }
+        panel.onBackgroundFailure = { [weak self] message, taskId in
+            self?.notifier?.deliverFailure(message: message, taskId: taskId)
+        }
+    }
+
+    private func watchConversations(for window: ConversationController, _ daemon: DaemonClient) {
+        let monitor = ConversationMonitor()
+        monitor.daemon = daemon
+        monitor.isViewing = { [weak window] id in window?.isViewing(conversationId: id) ?? false }
+        monitor.onNotify = { [weak self] id, taskId, title, body in
+            self?.notifier?.deliverConversation(conversationId: id, taskId: taskId, title: title, body: body)
+        }
+        monitor.onWithdraw = { [weak self] ids in self?.notifier?.withdrawConversations(ids) }
+        monitor.onChange = { [weak self] conversations in self?.menuBar?.update(conversations) }
+        window.onStop = { [weak monitor] id in monitor?.userStopped(id) }
+        self.monitor = monitor
+    }
+
     /// Re-opening the app from Finder shows the panel.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if benchmarkIterations == nil { panel.present() }
@@ -100,7 +138,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func open(_ task: TaskReference, notificationId: String?) {
         if let notificationId { daemon?.send(.notificationOpen(notificationId: notificationId)) }
-        panel.open(taskId: task.taskId, runId: task.runId, returnUrl: task.returnUrl)
+        if let conversationId = task.conversationId, let window = panel as? ConversationController {
+            window.open(conversationId: conversationId, taskId: task.taskId)
+        } else {
+            panel.open(taskId: task.taskId, runId: task.runId, returnUrl: task.returnUrl)
+        }
         refreshMenu()
     }
 
@@ -120,8 +162,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case let .modelState(state):
             modelState = state
             settings?.updateModelState(state)
-        case let .error(error) where error.key == nil && error.taskId == nil && error.invocationId == nil && error.submissionId == nil:
+        case let .error(error) where error.key == nil && error.taskId == nil && error.invocationId == nil
+            && error.submissionId == nil && error.conversationId == nil:
             settings?.choiceRejected(error.message)
+        case let .error(error) where error.message == ConversationMessage.removed:
+            if let id = error.conversationId { monitor?.removed(id) }
         case let .ptySessions(sessions):
             // Initial state lists only seed caches; never notify from a reconnect snapshot.
             for session in sessions {
@@ -164,9 +209,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     exitCode: exitCode
                 )
             }
-        case .ptyOutput, .briefPreview, .error, .other:
+        case .ptyOutput, .briefPreview, .error, .conversationOpened, .conversationItems, .conversationState,
+             .conversationList, .other:
             break
         }
+        // A list without a task is the monitor's; one with a task is the window's.
+        monitor?.handle(message)
         panel.handle(message)
     }
 }
