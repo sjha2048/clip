@@ -4,10 +4,13 @@
  * a prompt: APPROVE, TWO (two requests at once), WITHDRAW, STREAM (until cancelled), DIE (exits
  * when cancelled), STUBBORN (ignores cancel and SIGTERM), TARDY (answers only once told to exit,
  * then takes a while to), STAY (asks, and stays even without a client), CRASH, HUGE (a message
- * past the client's limit), FAIL, or LINGER (answers, then takes a while to exit). Anything else
- * is answered.
- * $FAKE_ACP_MODE is "hang" (never creates a session), "hang-load" (never loads one), "no-load" or
- * "future" (a later protocol).
+ * past the client's limit), FAIL, ASKFAIL (asks, then fails), LINGER (answers, then takes a while
+ * to exit), ASK (a form), DECLINED (requests no window can draw), COMPACT, or MODEL <id> (changes
+ * the model). Anything else is answered. A second word "question" makes CRASH and WITHDRAW ask a
+ * form.
+ * $FAKE_ACP_MODE is "hang" (never creates a session), "hang-load" (never loads one), either with
+ * "-once" (only the first time), "no-load", "no-context" (no embedded resources), "models" (offers
+ * a model setting, kept in the file `model`) or "future" (a later protocol).
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -17,12 +20,22 @@ import {
   ndJsonStream,
   PROTOCOL_VERSION,
   RequestError,
+  type ElicitationSchema,
   type PermissionOption,
+  type SessionConfigOption,
   type SessionUpdate,
 } from "@agentclientprotocol/sdk";
 
 const dir = process.env.FAKE_ACP_DIR!;
 const mode = process.env.FAKE_ACP_MODE;
+
+/** Whether to hang now: every time in mode `name`, the first time in "name-once". */
+function hangs(name: string): boolean {
+  if (mode === name) return true;
+  if (mode !== `${name}-once` || fs.existsSync(path.join(dir, "hung"))) return false;
+  fs.writeFileSync(path.join(dir, "hung"), "");
+  return true;
+}
 
 const log = (record: object) =>
   fs.appendFileSync(path.join(dir, "log.jsonl"), `${JSON.stringify({ pid: process.pid, ...record })}\n`);
@@ -41,6 +54,44 @@ const OPTIONS: PermissionOption[] = [
   { optionId: "reject_once", name: "Reject", kind: "reject_once" },
 ];
 
+const FORM: ElicitationSchema = {
+  type: "object",
+  required: ["pick", "count"],
+  properties: {
+    name: { type: "string", title: "Name", description: "Who you are", default: "Ann" },
+    pick: { type: "string", title: "Which?", oneOf: [{ const: "a", title: "A" }, { const: "b", title: "B" }] },
+    plain: { type: "string", enum: ["x", "y"] },
+    many: { type: "array", title: "Many", items: { anyOf: [{ const: "a", title: "A" }, { const: "b", title: "B" }] } },
+    tags: { type: "array", items: { type: "string", enum: ["x", "y"] } },
+    count: { type: "integer", title: "Count", default: 2 },
+    ratio: { type: "number" },
+    sure: { type: "boolean", default: false },
+    odd: { type: "date-range", title: "Odd", default: 7 },
+  },
+};
+
+const MODELS = [
+  { value: "small", name: "Small" },
+  { value: "large", name: "Large" },
+];
+const modelFile = path.join(dir, "model");
+
+/** The settings of an agent that has a model, after one the client should not take for it. */
+function configOptions(grouped: boolean): SessionConfigOption[] {
+  const currentValue = fs.existsSync(modelFile) ? fs.readFileSync(modelFile, "utf8") : "small";
+  return [
+    { type: "select", id: "mode", name: "Mode", category: "mode", currentValue: "a", options: [{ value: "a", name: "A" }] },
+    {
+      type: "select",
+      id: "model",
+      name: "Model",
+      category: "model",
+      currentValue,
+      options: grouped ? [{ group: "all", name: "All", options: MODELS }] : MODELS,
+    },
+  ];
+}
+
 const cancels = new Map<string, () => void>();
 const forever = () => new Promise<never>(() => {});
 /** Like a real agent mid-turn, which carries on after its stdin closes. */
@@ -55,16 +106,22 @@ const output = new WritableStream<Uint8Array>({
 });
 
 agent()
-  .onRequest(methods.agent.initialize, () => ({
-    protocolVersion: mode === "future" ? PROTOCOL_VERSION + 1 : PROTOCOL_VERSION,
-    agentCapabilities: { loadSession: mode !== "no-load", promptCapabilities: { embeddedContext: true } },
-  }))
+  .onRequest(methods.agent.initialize, ({ params }) => {
+    log({ type: "initialize", capabilities: params.clientCapabilities });
+    return {
+      protocolVersion: mode === "future" ? PROTOCOL_VERSION + 1 : PROTOCOL_VERSION,
+      agentCapabilities: {
+        loadSession: mode !== "no-load",
+        promptCapabilities: { embeddedContext: mode !== "no-context" },
+      },
+    };
+  })
   .onRequest(methods.agent.session.new, ({ params }) => {
     log({ type: "new", cwd: params.cwd, taskId: process.env.CLIP_TASK_ID });
-    if (mode === "hang") return forever();
+    if (hangs("hang")) return forever();
     const sessionId = crypto.randomUUID();
     fs.writeFileSync(historyFile(sessionId), "[]");
-    return { sessionId };
+    return { sessionId, ...(mode === "models" ? { configOptions: configOptions(false) } : {}) };
   })
   .onRequest(methods.agent.session.load, async ({ params, client }) => {
     const { sessionId } = params;
@@ -73,11 +130,11 @@ agent()
       // The shape omp uses: the reason is only in `data`.
       throw RequestError.internalError({ details: `ACP session not found: ${sessionId}` });
     }
-    if (mode === "hang-load") return forever();
+    if (hangs("hang-load")) return forever();
     for (const update of history(sessionId)) {
       await client.notify(methods.client.session.update, { sessionId, update });
     }
-    return {};
+    return mode === "models" ? { configOptions: configOptions(true) } : {};
   })
   .onNotification(methods.agent.session.cancel, ({ params }) => {
     log({ type: "cancel" });
@@ -104,9 +161,54 @@ agent()
       log({ type: "outcome", toolCallId, outcome });
       return outcome.outcome === "selected" ? outcome.optionId : "cancelled";
     };
-    remember(sessionId, chunk("user_message_chunk", text));
+    const form = async (cancellationSignal?: AbortSignal) => {
+      const response = await client.request(
+        methods.client.elicitation.create,
+        { sessionId, mode: "form", message: "Fill in the form", requestedSchema: FORM },
+        { cancellationSignal },
+      );
+      log({ type: "response", response });
+      return response;
+    };
+    // As omp replays it: the embedded page and the message come back as one chunk.
+    const embedded = params.prompt.flatMap((b) => (b.type === "resource" && "text" in b.resource ? [b.resource.text] : []));
+    remember(sessionId, chunk("user_message_chunk", [...embedded, text].join("\n\n")));
 
-    switch (text.split(" ")[0]) {
+    const [keyword, detail] = text.split(" ");
+    switch (keyword) {
+      case "ASK": {
+        const { action } = await form();
+        if (action === "cancel") return { stopReason: "cancelled" };
+        await say(action);
+        break;
+      }
+      case "DECLINED": {
+        const url = await client.request(methods.client.elicitation.create, {
+          sessionId,
+          mode: "url",
+          message: "Sign in",
+          elicitationId: "e1",
+          url: "https://example.com",
+        });
+        const elsewhere = await client.request(methods.client.elicitation.create, {
+          sessionId: "another",
+          mode: "form",
+          message: "Not yours",
+          requestedSchema: FORM,
+        });
+        await say(`${url.action} ${elsewhere.action}`);
+        break;
+      }
+      case "COMPACT":
+        await send({ sessionUpdate: "compaction_update", compactionId: "c1", status: "completed" });
+        break;
+      case "MODEL":
+        fs.writeFileSync(modelFile, detail!);
+        await send({ sessionUpdate: "config_option_update", configOptions: configOptions(true) });
+        break;
+      case "ASKFAIL":
+        await ask("rm");
+        throw RequestError.internalError({ details: "model unavailable" });
       case "APPROVE": {
         const choice = await ask("rm");
         if (choice === "cancelled") return { stopReason: "cancelled" };
@@ -120,7 +222,8 @@ agent()
       }
       case "WITHDRAW": {
         const withdraw = new AbortController();
-        const answer = ask("rm", withdraw.signal).catch(() => {});
+        const pending = detail === "question" ? form(withdraw.signal) : ask("rm", withdraw.signal);
+        const answer = pending.catch(() => {});
         await say("asked");
         withdraw.abort();
         await answer;
@@ -160,7 +263,7 @@ agent()
         await ask("rm");
         return forever();
       case "CRASH":
-        void ask("rm").catch(() => {});
+        void (detail === "question" ? form() : ask("rm")).catch(() => {});
         await say("working");
         fs.writeSync(2, "boom: the model exploded\n");
         process.exit(3);

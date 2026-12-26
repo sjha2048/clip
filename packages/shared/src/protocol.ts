@@ -9,6 +9,13 @@
 
 import type { Artifact, ArtifactFocus, ArtifactKind, IdentityScope, PageContext } from "./artifact.ts";
 import type {
+  ConversationItem,
+  ConversationItemChange,
+  ConversationState,
+  ConversationSummary,
+  QuestionValue,
+} from "./conversation.ts";
+import type {
   ClipNotification,
   DurableTask,
   InvocationResult,
@@ -510,6 +517,52 @@ export type ClientMessage =
       parentId?: string;
     }
   | {
+      type: "conversation_start";
+      /** UUID made by the client. Repeating it never starts a second conversation. */
+      conversationId: string;
+      taskId: string;
+      prompt: string;
+      snapshot?: SourceSnapshot;
+    }
+  | {
+      /** During a turn the message is held, appended to an already held one with a blank line. */
+      type: "conversation_prompt";
+      conversationId: string;
+      prompt: string;
+    }
+  | {
+      /** Snapshot plus live changes for this client; loads from the agent if needed. */
+      type: "conversation_open";
+      conversationId: string;
+    }
+  | {
+      /** Stop sending items to this client. The work goes on. */
+      type: "conversation_leave";
+      conversationId: string;
+    }
+  | {
+      type: "conversation_answer";
+      conversationId: string;
+      requestId: string;
+      optionId?: string;
+      values?: Record<string, QuestionValue>;
+      decline?: true;
+    }
+  | {
+      /** Also drops the held message. */
+      type: "conversation_stop";
+      conversationId: string;
+    }
+  | {
+      type: "conversation_list";
+      taskId?: string;
+    }
+  | {
+      /** Closes Clip's own process for it, then opens the session in the user's terminal app. */
+      type: "conversation_terminal";
+      conversationId: string;
+    }
+  | {
       type: "ping";
     };
 
@@ -598,6 +651,7 @@ export type ServerMessage =
       type: "error";
       message: string;
       key?: string;
+      conversationId?: string;
       /** Identify the request that failed, so a client never blames another one. */
       invocationId?: string;
       submissionId?: string;
@@ -673,6 +727,27 @@ export type ServerMessage =
       sessions: PtySessionInfo[];
     }
   | {
+      type: "conversation_opened";
+      state: ConversationState;
+      items: ConversationItem[];
+    }
+  | {
+      /** A new ID adds an item at the end, a known one replaces it, `append` adds reply text. */
+      type: "conversation_items";
+      conversationId: string;
+      changes: ConversationItemChange[];
+    }
+  | {
+      type: "conversation_state";
+      state: ConversationState;
+    }
+  | {
+      type: "conversation_list";
+      taskId?: string;
+      page: ConversationSummary[];
+      elsewhere: ConversationSummary[];
+    }
+  | {
       type: "pong";
     };
 
@@ -695,6 +770,27 @@ export function keyToSessionId(key: string): string {
     return "clip-default";
   }
   return `clip-${cleaned}`.slice(0, 96).replace(/[^A-Za-z0-9]+$/, "") || "clip-default";
+}
+
+function isId(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
+}
+
+/** Conversation IDs become file names, so nothing but a UUID is taken for one. */
+export function isUuid(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
+}
+
+/** The values of an answered question, by field name. */
+function isAnswerValues(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  return Object.values(value).every(
+    (entry) =>
+      typeof entry === "string" ||
+      typeof entry === "number" ||
+      typeof entry === "boolean" ||
+      (Array.isArray(entry) && entry.every((item) => typeof item === "string")),
+  );
 }
 
 export function isClientMessage(value: unknown): value is ClientMessage {
@@ -917,6 +1013,32 @@ export function isClientMessage(value: unknown): value is ClientMessage {
           return false;
       }
     }
+    case "conversation_start":
+      return (
+        isUuid(v.conversationId) &&
+        isId(v.taskId) &&
+        typeof v.prompt === "string" &&
+        v.prompt.trim().length > 0 &&
+        (v.snapshot === undefined || (typeof v.snapshot === "object" && v.snapshot !== null))
+      );
+    case "conversation_prompt":
+      return isUuid(v.conversationId) && typeof v.prompt === "string" && v.prompt.trim().length > 0;
+    case "conversation_open":
+    case "conversation_leave":
+    case "conversation_stop":
+    case "conversation_terminal":
+      return isUuid(v.conversationId);
+    case "conversation_answer":
+      return (
+        isUuid(v.conversationId) &&
+        isId(v.requestId) &&
+        (v.optionId === undefined || isId(v.optionId)) &&
+        (v.values === undefined || isAnswerValues(v.values)) &&
+        (v.decline === undefined || v.decline === true) &&
+        (v.optionId !== undefined || v.values !== undefined || v.decline === true)
+      );
+    case "conversation_list":
+      return v.taskId === undefined || isId(v.taskId);
     case "menu_status":
     case "pty_list":
     case "list":
@@ -988,6 +1110,14 @@ export function isServerMessage(value: unknown): value is ServerMessage {
       );
     case "pty_sessions":
       return Array.isArray(v.sessions);
+    case "conversation_opened":
+      return typeof v.state === "object" && v.state !== null && Array.isArray(v.items);
+    case "conversation_items":
+      return typeof v.conversationId === "string" && Array.isArray(v.changes);
+    case "conversation_state":
+      return typeof v.state === "object" && v.state !== null;
+    case "conversation_list":
+      return Array.isArray(v.page) && Array.isArray(v.elsewhere);
     case "error":
       return typeof v.message === "string";
     case "pong":

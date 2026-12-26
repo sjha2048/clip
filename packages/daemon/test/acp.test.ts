@@ -6,6 +6,7 @@ import type { ContentBlock } from "@agentclientprotocol/sdk";
 import { AcpClient, type AcpAgent, type AcpEvent, type AcpSession } from "../src/acp.ts";
 import { ConfigFileError, loadAcpAgent, readConfigFile } from "../src/config.ts";
 import { startDaemon, type StartDaemonResult } from "../src/daemon.ts";
+import { OMP_BIN, ompEnv } from "./fixtures/omp.ts";
 
 const FAKE: AcpAgent = {
   id: "fake",
@@ -125,6 +126,14 @@ describe("ACP client with a scripted agent", () => {
     const { client, events, options, log, cwd } = setup();
     const session = await client.start(options);
     expect(log("new")).toMatchObject([{ cwd, taskId: "task-1" }]);
+    // Forms and compaction only: no file system, no terminal, no URL elicitation.
+    expect(log("initialize")[0]!.capabilities).toMatchObject({
+      elicitation: { form: {} },
+      session: { compaction: {} },
+    });
+    expect(log("initialize")[0]!.capabilities.elicitation.url).toBeUndefined();
+    expect(log("initialize")[0]!.capabilities.terminal).toBeFalsy();
+    expect(session.takesContext).toBe(true);
 
     const page: ContentBlock = { type: "resource", resource: { uri: "https://example.com/pr/1", text: "PAGE" } };
     expect(await session.prompt([page, ...text("hello")])).toBe("end_turn");
@@ -157,7 +166,7 @@ describe("ACP client with a scripted agent", () => {
     session.approve(approval.requestId, "allow_always");
     expect(() => session.approve(approval.requestId, "allow_always")).toThrow("No open approval");
     expect(await turn).toBe("end_turn");
-    expect(events.of("approval_closed")).toEqual([{ type: "approval_closed", requestId: approval.requestId }]);
+    expect(events.of("request_closed")).toEqual([{ type: "request_closed", requestId: approval.requestId }]);
     expect(events.messages()).toEqual(["Chose allow_always"]);
 
     const from = events.all.length;
@@ -175,9 +184,136 @@ describe("ACP client with a scripted agent", () => {
     const session = await client.start(options);
     const turn = session.prompt(text("WITHDRAW"));
     const approval = await events.next("approval");
-    expect(await events.next("approval_closed")).toEqual({ type: "approval_closed", requestId: approval.requestId });
+    expect(await events.next("request_closed")).toEqual({ type: "request_closed", requestId: approval.requestId });
     expect(await turn).toBe("end_turn");
     expect(() => session.approve(approval.requestId, "allow_once")).toThrow("No open approval");
+  });
+
+  test("turns a form into a question and checks the answer before sending it", async () => {
+    const { client, events, options, log } = setup();
+    const session = await client.start(options);
+    const turn = session.prompt(text("ASK"));
+    const question = await events.next("question");
+    const letters = [{ value: "a", label: "A" }, { value: "b", label: "B" }];
+    const plain = [{ value: "x", label: "x" }, { value: "y", label: "y" }];
+    expect(question.message).toBe("Fill in the form");
+    expect(question.fields).toEqual([
+      { name: "name", label: "Name", hint: "Who you are", required: false, type: "text", initial: "Ann" },
+      { name: "pick", label: "Which?", required: true, type: "choice", options: letters },
+      { name: "plain", label: "plain", required: false, type: "choice", options: plain },
+      { name: "many", label: "Many", required: false, type: "choices", options: letters },
+      { name: "tags", label: "tags", required: false, type: "choices", options: plain },
+      { name: "count", label: "Count", required: true, type: "number", initial: 2 },
+      { name: "ratio", label: "ratio", required: false, type: "number" },
+      { name: "sure", label: "sure", required: false, type: "boolean", initial: false },
+      { name: "odd", label: "Odd", required: false, type: "text" },
+    ]);
+
+    const { requestId } = question;
+    const good = { pick: "a", count: 3 };
+    expect(() => session.answer(requestId, { count: 3 })).toThrow('"Which?" needs an answer');
+    expect(() => session.answer(requestId, { ...good, pick: "" })).toThrow('"Which?" needs an answer');
+    expect(() => session.answer(requestId, { ...good, pick: "c" })).toThrow('"Which?" must be one of the choices');
+    expect(() => session.answer(requestId, { ...good, many: ["a", "z"] })).toThrow('"Many" must be a list');
+    expect(() => session.answer(requestId, { ...good, count: 1.5 })).toThrow('"Count" must be a whole number');
+    expect(() => session.answer(requestId, { ...good, count: "3" })).toThrow('"Count" must be a number');
+    expect(() => session.answer(requestId, { ...good, sure: "yes" })).toThrow('"sure" must be true or false');
+    expect(() => session.answer(requestId, { ...good, name: 1 })).toThrow('"Name" must be text');
+    expect(() => session.approve(requestId, "allow_once")).toThrow("No open approval");
+    expect(events.of("request_closed")).toEqual([]);
+
+    session.answer(requestId, { ...good, name: "", many: [], tags: ["y"], ratio: 1.5, sure: false });
+    expect(await turn).toBe("end_turn");
+    expect(events.of("request_closed")).toEqual([{ type: "request_closed", requestId }]);
+    expect(log("response")[0]!.response).toEqual({
+      action: "accept",
+      content: { pick: "a", count: 3, tags: ["y"], ratio: 1.5, sure: false },
+    });
+    expect(() => session.answer(requestId, good)).toThrow("No open question");
+
+    const from = events.all.length;
+    const declined = session.prompt(text("ASK"));
+    session.answer((await events.next("question", from)).requestId, null);
+    expect(await declined).toBe("end_turn");
+    expect(events.messages(from)).toEqual(["decline"]);
+  });
+
+  test("declines URL requests and forms of another session without asking", async () => {
+    const { client, events, options } = setup();
+    const session = await client.start(options);
+    expect(await session.prompt(text("DECLINED"))).toBe("end_turn");
+    expect(events.messages()).toEqual(["decline decline"]);
+    expect(events.of("question")).toEqual([]);
+  });
+
+  test("cancels an open question on stop and close, and when it is withdrawn", async () => {
+    const { client, events, options, log } = setup();
+    const session = await client.start(options);
+    for (const [index, end] of [() => session.stop(), () => session.close()].entries()) {
+      const from = events.all.length;
+      const turn = session.prompt(text("ASK"));
+      const { requestId } = await events.next("question", from);
+      await end();
+      expect(await turn).toBe("cancelled");
+      expect(events.of("request_closed", from)).toEqual([{ type: "request_closed", requestId }]);
+      // The second agent may be gone before it can note the answer.
+      if (index === 0) {
+        await until(() => log("response").length === 1);
+        expect(log("response")[0]!.response).toEqual({ action: "cancel" });
+      }
+    }
+
+    const other = new Events();
+    const second = await client.start({ ...options, onEvent: other.push });
+    const turn = second.prompt(text("WITHDRAW question"));
+    const { requestId } = await other.next("question");
+    expect(await other.next("request_closed")).toEqual({ type: "request_closed", requestId });
+    expect(await turn).toBe("end_turn");
+    expect(() => second.answer(requestId, null)).toThrow("No open question");
+  });
+
+  test("closes an open question when the agent crashes", async () => {
+    const { client, events, options } = setup();
+    const session = await client.start(options);
+    await expect(session.prompt(text("CRASH question"))).rejects.toThrow("exited with code 3");
+    const { requestId } = await events.next("question");
+    expect(events.of("request_closed")).toEqual([{ type: "request_closed", requestId }]);
+  });
+
+  test("passes compaction updates through", async () => {
+    const { client, events, options } = setup();
+    const session = await client.start(options);
+    await session.prompt(text("COMPACT"));
+    expect(events.of("update").map((event) => event.update)).toEqual([
+      { sessionUpdate: "compaction_update", compactionId: "c1", status: "completed" },
+    ]);
+  });
+
+  test("says which model the agent uses, and when that changes", async () => {
+    const { client, events, options, log, root } = setup({ idleMs: 30, mode: "models" });
+    const session = await client.start(options);
+    const names = () => events.of("model").map((event) => event.name);
+    expect(names()).toEqual(["Small"]);
+
+    await session.prompt(text("MODEL large"));
+    await session.prompt(text("MODEL large"));
+    expect(names()).toEqual(["Small", "Large"]);
+
+    // A silent reload that finds the same model says nothing.
+    await until(() => !alive(log("initialize")[0]!.pid));
+    await session.prompt(text("hello"));
+    expect(names()).toEqual(["Small", "Large"]);
+
+    // One that finds another, changed outside Clip, does.
+    await until(() => !alive(log("load")[0]!.pid));
+    fs.writeFileSync(path.join(root, "model"), "small");
+    await session.prompt(text("hello"));
+    expect(names()).toEqual(["Small", "Large", "Small"]);
+  });
+
+  test("knows when the agent takes no embedded context", async () => {
+    const { client, options } = setup({ mode: "no-context" });
+    expect((await client.start(options)).takesContext).toBe(false);
   });
 
   test("stops a running turn, with or without an open approval, and keeps the process", async () => {
@@ -194,7 +330,7 @@ describe("ACP client with a scripted agent", () => {
     const approval = await events.next("approval");
     await session.stop();
     expect(await asking).toBe("cancelled");
-    expect(events.of("approval_closed")).toEqual([{ type: "approval_closed", requestId: approval.requestId }]);
+    expect(events.of("request_closed")).toEqual([{ type: "request_closed", requestId: approval.requestId }]);
     await until(() => log("outcome").length === 1);
     expect(log("outcome")[0]!.outcome).toEqual({ outcome: "cancelled" });
     expect(log("cancel")).toHaveLength(2);
@@ -238,12 +374,12 @@ describe("ACP client with a scripted agent", () => {
     await expect(turn).rejects.toThrow("Agent fake exited with code 3: boom: the model exploded");
 
     const approval = await events.next("approval");
-    expect(events.of("approval_closed")).toEqual([{ type: "approval_closed", requestId: approval.requestId }]);
+    expect(events.of("request_closed")).toEqual([{ type: "request_closed", requestId: approval.requestId }]);
     expect(events.of("exited")).toEqual([
       { type: "exited", error: "Agent fake exited with code 3: boom: the model exploded" },
     ]);
     // Closed before the session is reported gone.
-    expect(events.all.findIndex((e) => e.type === "approval_closed")).toBeLessThan(
+    expect(events.all.findIndex((e) => e.type === "request_closed")).toBeLessThan(
       events.all.findIndex((e) => e.type === "exited"),
     );
 
@@ -359,14 +495,15 @@ describe("ACP client with a scripted agent", () => {
     expect(log("load")).toHaveLength(1);
   });
 
-  test("does not stop a process that is waiting for an approval", async () => {
+  test.each(["approval", "question"] as const)("does not stop a process that is waiting on a %s", async (kind) => {
     const { client, events, options, log } = setup({ idleMs: 30 });
     const session = await client.start(options);
-    const turn = session.prompt(text("APPROVE"));
-    const approval = await events.next("approval");
+    const turn = session.prompt(text(kind === "approval" ? "APPROVE" : "ASK"));
+    const { requestId } = await events.next(kind);
     // Real time: nothing happens when an idle timer rightly stays unarmed, and the agent is a process.
     await Bun.sleep(100);
-    session.approve(approval.requestId, "allow_once");
+    if (kind === "approval") session.approve(requestId, "allow_once");
+    else session.answer(requestId, null);
     expect(await turn).toBe("end_turn");
     expect(log("load")).toEqual([]);
   });
@@ -378,7 +515,25 @@ describe("ACP client with a scripted agent", () => {
     await until(() => log("sigterm").length === 1);
 
     expect(await session.prompt(text("again"))).toBe("end_turn");
-    expect(log().map((record) => record.type).slice(2, 5)).toEqual(["sigterm", "exit", "load"]);
+    const order = log().map((record) => record.type);
+    expect(order.filter((type) => ["sigterm", "exit", "load"].includes(type))).toEqual(["sigterm", "exit", "load"]);
+  });
+
+  test("gives up on an opening session when told to, leaving no process and nothing registered", async () => {
+    const { client, options, log } = setup({ mode: "hang-load-once" });
+    const session = await client.start(options);
+    await session.prompt(text("hello"));
+    await session.close();
+    const abort = new AbortController();
+    const loading = client.load(session.id, { ...options, signal: abort.signal });
+    await until(() => log("load").length === 1);
+
+    abort.abort();
+
+    await expect(loading).rejects.toThrow("aborted");
+    expect(alive(log("load")[0]!.pid)).toBe(false);
+    const again = await client.load(session.id, options);
+    expect(await again.prompt(text("back"))).toBe("end_turn");
   });
 
   test("shutdown ends sessions that are still starting and refuses new ones", async () => {
@@ -404,7 +559,8 @@ describe("ACP client with a scripted agent", () => {
     expect(await turn).toBe("cancelled");
     expect(alive(pid)).toBe(true);
     expect(await session.prompt(text("again"))).toBe("end_turn");
-    expect(log().map((record) => record.type).slice(3, 6)).toEqual(["sigterm", "exit", "load"]);
+    const order = log().map((record) => record.type);
+    expect(order.filter((type) => ["sigterm", "exit", "load"].includes(type))).toEqual(["sigterm", "exit", "load"]);
     expect(events.of("exited")).toEqual([]);
   });
 
@@ -525,7 +681,7 @@ await session.prompt([{ type: "text", text: ${JSON.stringify(word)} }]);
       });
       expect(await session.prompt(text("APPROVE"))).toBe("end_turn");
       await session.close();
-      expect(seen).toEqual(["approval", "approval_closed", "update", "exited"]);
+      expect(seen).toEqual(["approval", "request_closed", "update", "exited"]);
     } finally {
       errors.mockRestore();
     }
@@ -564,8 +720,6 @@ describe("loadAcpAgent", () => {
   });
 });
 
-const OMP_BIN = Bun.which("omp");
-
 /** An OpenAI-style model that asks to delete a file once, and records what it was sent. */
 function fakeModel() {
   const requests: string[] = [];
@@ -581,13 +735,21 @@ function fakeModel() {
       let finish = "stop";
       if (body.tools?.length) {
         requests.push(all);
-        if (all.includes("AGAIN")) delta = { content: "Second reply." };
-        else if (body.messages.some((m) => m.role === "tool")) delta = { content: "Removed it." };
-        else {
-          const args = JSON.stringify({ command: "rm gone.txt", i: "Removing file" });
-          delta = { tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: "bash", arguments: args } }] };
+        const call = (id: string, name: string, args: object) => {
+          delta = { tool_calls: [{ index: 0, id, type: "function", function: { name, arguments: JSON.stringify(args) } }] };
           finish = "tool_calls";
-        }
+        };
+        const asked = body.messages.findLastIndex((m) => JSON.stringify(m).includes("QUESTION please"));
+        if (asked !== -1) {
+          if (body.messages.slice(asked).some((m) => m.role === "tool")) delta = { content: "Noted." };
+          else {
+            const html =
+              "<form><p>Which?</p><label><input type=radio name=q value=a>A</label><label><input type=radio name=q value=b>B</label></form>";
+            call("call_2", "ask", { html, i: "Asking" });
+          }
+        } else if (all.includes("AGAIN")) delta = { content: "Second reply." };
+        else if (body.messages.some((m) => m.role === "tool")) delta = { content: "Removed it." };
+        else call("call_1", "bash", { command: "rm gone.txt", i: "Removing file" });
       }
       const chunk = (d: object, reason: string | null) =>
         `data: ${JSON.stringify({ id: "c", object: "chat.completion.chunk", created: 0, model: "probe", choices: [{ index: 0, delta: d, finish_reason: reason }] })}\n\n`;
@@ -597,56 +759,6 @@ function fakeModel() {
     },
   });
   return { requests, stop: () => server.stop(true), baseUrl: `http://127.0.0.1:${server.port}/v1` };
-}
-
-/** An environment that shares nothing with the user's: omp only finds what is under `root`. */
-function ompEnv(root: string, baseUrl: string): Record<string, string> {
-  const agentDir = path.join(root, "agent");
-  fs.mkdirSync(agentDir);
-  fs.writeFileSync(
-    path.join(agentDir, "models.json"),
-    JSON.stringify({
-      providers: {
-        fake: {
-          baseUrl,
-          api: "openai-completions",
-          apiKey: "sk-fake",
-          models: [
-            {
-              id: "probe",
-              name: "Probe",
-              reasoning: false,
-              input: ["text"],
-              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-              contextWindow: 128000,
-              maxTokens: 4096,
-            },
-          ],
-        },
-      },
-    }),
-  );
-  fs.writeFileSync(
-    path.join(agentDir, "config.yml"),
-    "setupVersion: 1\nstartup:\n  setupWizard: false\n  quiet: true\n  checkUpdate: false\n",
-  );
-  const dir = (name: string) => {
-    const full = path.join(root, name);
-    fs.mkdirSync(full);
-    return full;
-  };
-  return {
-    HOME: dir("home"),
-    PI_CODING_AGENT_DIR: agentDir,
-    XDG_CONFIG_HOME: dir("config"),
-    XDG_DATA_HOME: dir("data"),
-    XDG_STATE_HOME: dir("xdg-state"),
-    XDG_CACHE_HOME: dir("cache"),
-    PATH: `${path.dirname(OMP_BIN!)}:/usr/bin:/bin`,
-    PI_OFFLINE: "1",
-    LANG: "en_US.UTF-8",
-    USER: "tester",
-  };
 }
 
 (OMP_BIN ? test : test.skip)(
@@ -707,6 +819,21 @@ function ompEnv(root: string, baseUrl: string): Record<string, string> {
       for (const earlier of ["PAGE-MARKER", "REMOVE the file", "rm gone.txt", "Removed it.", "AGAIN please"]) {
         expect(sent).toContain(earlier);
       }
+      expect(loaded.takesContext).toBe(true);
+      expect(replay.of("model").map((event) => event.name)).toEqual(["Probe"]);
+
+      const asking = loaded.prompt(text("QUESTION please"));
+      const question = await replay.next("question");
+      expect(question.fields[0]).toMatchObject({
+        name: "q",
+        type: "choice",
+        options: [{ value: "a", label: "A" }, { value: "b", label: "B" }],
+      });
+      loaded.answer(question.requestId, { q: "b" });
+      expect(await asking).toBe("end_turn");
+      expect(replay.messages(from).join("")).toContain("Noted.");
+      const messages = JSON.parse(model.requests.at(-1)!) as Array<{ role: string; content: unknown }>;
+      expect(JSON.stringify(messages.findLast((m) => m.role === "tool")!.content)).toContain('\\"q\\": \\"b\\"');
       // The provider lock plays no part: nothing approves this provider.
       expect(readConfigFile(stateDir)?.approvedProviders).toBeUndefined();
     } finally {

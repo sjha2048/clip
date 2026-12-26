@@ -20,10 +20,12 @@ export interface BriefInput {
   task: DurableTask;
   snapshot?: SourceSnapshot;
   checkout?: WorktreeInfo;
+  /** The agent already runs in the PR's worktree, so it is not told to make one. */
+  inWorktree?: boolean;
 }
 
 /** Context sent ahead of the user's prompt. Content from revoked sources is left out. */
-export function buildBrief({ store, stateDir, task, snapshot, checkout }: BriefInput): TaskBrief {
+export function buildBrief({ store, stateDir, task, snapshot, checkout, inWorktree }: BriefInput): TaskBrief {
   const revoked = store.revocations();
   const sources = new Set<string>();
   /** Accept content drawn from these sources, or refuse it if access to any was removed. */
@@ -57,7 +59,7 @@ export function buildBrief({ store, stateDir, task, snapshot, checkout }: BriefI
     if (head && !head.startsWith(checkout.headSha)) {
       lines.push("- The checkout is not at this PR's current head. Do not assume local files match the PR.");
     }
-    if (task.kind === "github-pr") {
+    if (task.kind === "github-pr" && !inWorktree) {
       lines.push("- Before editing files, work in the worktree from `clip pr worktree create`.");
     }
   } else if (task.kind.startsWith("github-")) {

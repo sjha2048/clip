@@ -1,0 +1,105 @@
+/**
+ * What the desktop window draws (ADR 0005). The daemon turns agent updates into items; the window
+ * only draws them, so a snapshot plus later changes is all it ever needs.
+ */
+
+/**
+ * "waiting": an approval or question is open. "stopped": the user stopped the last turn.
+ * "failed": see `error`; a new prompt tries again.
+ */
+export type ConversationStatus = "starting" | "working" | "waiting" | "idle" | "stopped" | "failed";
+
+export type ConversationItem =
+  | { id: string; kind: "message"; text: string }
+  /** Markdown. */
+  | { id: string; kind: "reply"; text: string }
+  | { id: string; kind: "tool"; tool: ToolItem }
+  /** A line from Clip itself, e.g. "Stopped". */
+  | { id: string; kind: "note"; text: string };
+
+/** An item to add (new id) or replace (known id), or more text for a reply. */
+export type ConversationItemChange = ConversationItem | { id: string; append: string };
+
+export interface ToolItem {
+  /** One line, always present. */
+  title: string;
+  action: "read" | "edit" | "delete" | "move" | "search" | "execute" | "think" | "fetch" | "other";
+  status: "pending" | "running" | "done" | "failed";
+  command?: string;
+  /** The end of the output, bounded. `outputCut` says that earlier output is missing. */
+  output?: string;
+  outputCut?: boolean;
+  diffs?: FileDiff[];
+}
+
+export interface FileDiff {
+  path: string;
+  added: number;
+  removed: number;
+  /** Hunks with context, bounded. `cut` says that later lines are missing. */
+  lines: DiffLine[];
+  cut?: boolean;
+}
+
+export interface DiffLine {
+  kind: "context" | "add" | "remove" | "gap";
+  /** The new line number, or the old one for "remove". Absent when it is not known. */
+  line?: number;
+  text: string;
+}
+
+export type ConversationRequest =
+  | {
+      id: string;
+      kind: "approval";
+      title: string;
+      command?: string;
+      options: Array<{ id: string; name: string; kind: string }>;
+    }
+  | { id: string; kind: "question"; message: string; fields: QuestionField[] };
+
+export interface QuestionField {
+  name: string;
+  label: string;
+  hint?: string;
+  required: boolean;
+  type: "text" | "number" | "boolean" | "choice" | "choices";
+  options?: Array<{ value: string; label: string }>;
+  initial?: QuestionValue;
+}
+
+export type QuestionValue = string | number | boolean | string[];
+
+export interface ConversationState {
+  /** Clip's own ID. The agent's session ID only exists once its process is ready. */
+  conversationId: string;
+  taskId: string;
+  /** First line of the first message. */
+  title: string;
+  agent: string;
+  model?: string;
+  status: ConversationStatus;
+  error?: string;
+  /** A message typed during a turn, sent when the turn ends. */
+  held?: string;
+  requests: ConversationRequest[];
+}
+
+/** One row in the list of sessions. */
+export interface ConversationSummary {
+  conversationId: string;
+  taskId: string;
+  title: string;
+  status: ConversationStatus;
+  /** Heading of the passage the session is about. */
+  passage?: string;
+  /** Names the page when the session is listed on another one, e.g. "clip #14". */
+  pageLabel: string;
+  lastActiveAt: number;
+  /** Start of the running turn. */
+  startedAt?: number;
+  /** Absent for sessions from before Clip counted turns. */
+  turns?: number;
+  /** Why the session can be read but not continued. */
+  readOnly?: string;
+}

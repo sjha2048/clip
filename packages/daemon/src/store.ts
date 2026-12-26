@@ -5,6 +5,7 @@ import path from "node:path";
 import {
   keyToSessionId,
   type ClipNotification,
+  type ConversationStatus,
   type DecisionRecord,
   type DurableTask,
   type RecallResultItem,
@@ -13,6 +14,65 @@ import {
 import { bareKey, withoutProfile } from "./identity.ts";
 import { ensureDir } from "./paths.ts";
 import type { Access } from "./recall.ts";
+
+export interface ConversationRow {
+  id: string;
+  taskId: string;
+  scopedKey: string;
+  agent: string;
+  sessionId?: string;
+  cwd?: string;
+  title: string;
+  status: ConversationStatus;
+  error?: string;
+  createdAt: number;
+  lastActiveAt: number;
+  turnStartedAt?: number;
+  turns: number;
+  sources: string[];
+  contextHash?: string;
+}
+
+const CONVERSATION_COLUMNS =
+  "id, task_id, scoped_key, agent, session_id, cwd, title, status, error, created_at, last_active_at, turn_started_at, turns, sources, context_hash";
+
+interface ConversationDbRow {
+  id: string;
+  task_id: string;
+  scoped_key: string;
+  agent: string;
+  session_id: string | null;
+  cwd: string | null;
+  title: string;
+  status: ConversationStatus;
+  error: string | null;
+  created_at: number;
+  last_active_at: number;
+  turn_started_at: number | null;
+  turns: number;
+  sources: string;
+  context_hash: string | null;
+}
+
+function toConversationRow(row: ConversationDbRow): ConversationRow {
+  return {
+    id: row.id,
+    taskId: row.task_id,
+    scopedKey: row.scoped_key,
+    agent: row.agent,
+    sessionId: row.session_id ?? undefined,
+    cwd: row.cwd ?? undefined,
+    title: row.title,
+    status: row.status,
+    error: row.error ?? undefined,
+    createdAt: row.created_at,
+    lastActiveAt: row.last_active_at,
+    turnStartedAt: row.turn_started_at ?? undefined,
+    turns: row.turns,
+    sources: JSON.parse(row.sources) as string[],
+    contextHash: row.context_hash ?? undefined,
+  };
+}
 
 export interface FactualEventRecord {
   id: number;
@@ -124,6 +184,26 @@ export class ClipStore {
         created_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_events_task_id ON factual_events(task_id);
+
+      CREATE TABLE IF NOT EXISTS conversations (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL,
+        scoped_key TEXT NOT NULL,
+        agent TEXT NOT NULL,
+        session_id TEXT,
+        cwd TEXT,
+        title TEXT NOT NULL,
+        status TEXT NOT NULL,
+        error TEXT,
+        created_at INTEGER NOT NULL,
+        last_active_at INTEGER NOT NULL,
+        turn_started_at INTEGER,
+        turns INTEGER NOT NULL,
+        sources TEXT NOT NULL,
+        context_hash TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_conversations_scoped_key_status ON conversations(scoped_key, status);
+      CREATE INDEX IF NOT EXISTS idx_conversations_status ON conversations(status);
 
       CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
         task_id UNINDEXED,
@@ -350,6 +430,151 @@ export class ClipStore {
     return reconciled;
   }
 
+  // ---- Conversations ----
+
+  getConversation(id: string): ConversationRow | null {
+    const row = this.db
+      .prepare(`SELECT ${CONVERSATION_COLUMNS} FROM conversations WHERE id = ?`)
+      .get(id) as ConversationDbRow | null;
+    return row ? toConversationRow(row) : null;
+  }
+
+  upsertConversation(row: ConversationRow): void {
+    this.db
+      .prepare(`
+        INSERT INTO conversations (
+          id, task_id, scoped_key, agent, session_id, cwd, title, status, error,
+          created_at, last_active_at, turn_started_at, turns, sources, context_hash
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          task_id = excluded.task_id,
+          scoped_key = excluded.scoped_key,
+          agent = excluded.agent,
+          session_id = excluded.session_id,
+          cwd = excluded.cwd,
+          title = excluded.title,
+          status = excluded.status,
+          error = excluded.error,
+          created_at = excluded.created_at,
+          last_active_at = excluded.last_active_at,
+          turn_started_at = excluded.turn_started_at,
+          turns = excluded.turns,
+          sources = excluded.sources,
+          context_hash = excluded.context_hash
+      `)
+      .run(
+        row.id,
+        row.taskId,
+        row.scopedKey,
+        row.agent,
+        row.sessionId ?? null,
+        row.cwd ?? null,
+        row.title,
+        row.status,
+        row.error ?? null,
+        row.createdAt,
+        row.lastActiveAt,
+        row.turnStartedAt ?? null,
+        row.turns,
+        JSON.stringify(row.sources),
+        row.contextHash ?? null,
+      );
+  }
+
+  /** Running or waiting conversations first, then latest activity. */
+  listConversations(scopedKey: string): ConversationRow[] {
+    const rows = this.db
+      .prepare(
+        `SELECT ${CONVERSATION_COLUMNS} FROM conversations
+         WHERE scoped_key = ?
+         ORDER BY CASE WHEN status IN ('starting', 'working', 'waiting') THEN 0 ELSE 1 END, last_active_at DESC`,
+      )
+      .all(scopedKey) as ConversationDbRow[];
+    return rows.map(toConversationRow);
+  }
+
+  listActiveConversations(): ConversationRow[] {
+    const rows = this.db
+      .prepare(
+        `SELECT ${CONVERSATION_COLUMNS} FROM conversations
+         WHERE status IN ('starting', 'working', 'waiting')
+         ORDER BY last_active_at DESC`,
+      )
+      .all() as ConversationDbRow[];
+    return rows.map(toConversationRow);
+  }
+
+  findRunningConversation(scopedKey: string, exceptId?: string): ConversationRow | null {
+    const row = this.db
+      .prepare(
+        `SELECT ${CONVERSATION_COLUMNS} FROM conversations
+         WHERE scoped_key = ? AND status IN ('starting', 'working', 'waiting') AND (? IS NULL OR id != ?)
+         ORDER BY last_active_at DESC
+         LIMIT 1`,
+      )
+      .get(scopedKey, exceptId ?? null, exceptId ?? null) as ConversationDbRow | null;
+    return row ? toConversationRow(row) : null;
+  }
+
+  reconcileInterruptedConversations(): ConversationRow[] {
+    const rows = this.db
+      .prepare(
+        `SELECT ${CONVERSATION_COLUMNS} FROM conversations
+         WHERE status IN ('starting', 'working', 'waiting')
+         ORDER BY last_active_at DESC`,
+      )
+      .all() as ConversationDbRow[];
+    const reconciled: ConversationRow[] = [];
+    for (const row of rows) {
+      const conversation = toConversationRow(row);
+      conversation.status = "failed";
+      conversation.error = "Clip restarted while this was running.";
+      conversation.turnStartedAt = undefined;
+      this.upsertConversation(conversation);
+      reconciled.push(conversation);
+    }
+    return reconciled;
+  }
+
+  /** The latest conversations that are not running, on every page. */
+  listLatestConversations(limit: number): ConversationRow[] {
+    const rows = this.db
+      .prepare(
+        `SELECT ${CONVERSATION_COLUMNS} FROM conversations
+         WHERE status NOT IN ('starting', 'working', 'waiting')
+         ORDER BY last_active_at DESC
+         LIMIT ?`,
+      )
+      .all(limit) as ConversationDbRow[];
+    return rows.map(toConversationRow);
+  }
+
+  hasConversations(taskId: string): boolean {
+    return this.db.prepare("SELECT 1 FROM conversations WHERE task_id = ? LIMIT 1").get(taskId) !== null;
+  }
+
+  /** A task moved to another key (the browser profile became known) takes its conversations along. */
+  moveConversations(taskId: string, scopedKey: string): void {
+    this.db.prepare("UPDATE conversations SET scoped_key = ? WHERE task_id = ?").run(scopedKey, taskId);
+  }
+
+  /** Conversations on the page, or that saw the source; returns them so processes can be closed. */
+  deleteConversationsTouching(sourceKey: string): ConversationRow[] {
+    const matches = this.sourceMatcher(sourceKey);
+    return this.db.transaction(() => {
+      const rows = this.db
+        .prepare(`SELECT ${CONVERSATION_COLUMNS} FROM conversations`)
+        .all() as ConversationDbRow[];
+      const doomed = rows
+        .map(toConversationRow)
+        .filter((row) => matches(row.scopedKey) || row.sources.some(matches));
+      const remove = this.db.prepare("DELETE FROM conversations WHERE id = ?");
+      for (const row of doomed) remove.run(row.id);
+      return doomed;
+    })();
+  }
+
   // ---- Notifications ----
 
   upsertNotification(notification: ClipNotification): void {
@@ -421,10 +646,16 @@ export class ClipStore {
 
   private tasksTouching(key: string): DurableTask[] {
     const rows = this.db.prepare("SELECT data FROM tasks").all() as Array<{ data: string }>;
-    const matches = (candidate: string) => withoutProfile(candidate) === key || bareKey(candidate) === key;
+    const matches = this.sourceMatcher(key);
     return rows
       .map((r) => JSON.parse(r.data) as DurableTask)
       .filter((task) => [...this.knowledgeOf(task)].some(matches));
+  }
+
+  /** Whether a stored key refers to the same item as `sourceKey`, ignoring profile and account. */
+  private sourceMatcher(sourceKey: string): (candidate: string) => boolean {
+    const key = withoutProfile(sourceKey);
+    return (candidate) => withoutProfile(candidate) === key || bareKey(candidate) === key;
   }
 
   /** Every source whose content this task's saved data may contain, its own page included. */
