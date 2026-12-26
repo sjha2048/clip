@@ -313,11 +313,13 @@ async function stopOwnedDaemon(handle: DaemonHandle | null): Promise<void> {
 interface DaemonReply {
   ptySessions?: Array<{ state?: unknown }>;
   menuStatus?: { running: number; needsInput: number };
+  conversations?: Array<{ status?: unknown }>;
 }
 
 /**
- * Asks the daemon for its PTY sessions (`pty_list` -> `pty_sessions`) and open task runs
- * (`menu_status` -> running/needsInput). Rejects if the query does not complete.
+ * Asks the daemon for its PTY sessions (`pty_list` -> `pty_sessions`), open task runs
+ * (`menu_status` -> running/needsInput) and conversations (`conversation_list`). Rejects if the
+ * query does not complete.
  */
 function queryDevDaemon(timeoutMs = 2_000): Promise<boolean> {
   return new Promise((resolve, reject) => {
@@ -339,7 +341,7 @@ function queryDevDaemon(timeoutMs = 2_000): Promise<boolean> {
     socket.once("close", () => finish(new Error("connection closed")));
     socket.on("connect", () => {
       socket.write(
-        `${JSON.stringify({ type: "pty_list" })}\n${JSON.stringify({ type: "menu_status" })}\n`,
+        ["pty_list", "menu_status", "conversation_list"].map((type) => `${JSON.stringify({ type })}\n`).join(""),
       );
     });
     socket.on("data", (chunk: Buffer) => {
@@ -392,9 +394,16 @@ function queryDevDaemon(timeoutMs = 2_000): Promise<boolean> {
               : 0;
           reply.menuStatus = { running, needsInput };
         }
-        if (reply.ptySessions && reply.menuStatus) {
-          const livePty = reply.ptySessions.some((session) => session.state !== "exited");
-          finish(null, livePty || reply.menuStatus.running > 0 || reply.menuStatus.needsInput > 0);
+        if (message.type === "conversation_list" && "elsewhere" in message && Array.isArray(message.elsewhere)) {
+          reply.conversations = message.elsewhere;
+        }
+        if (reply.ptySessions && reply.menuStatus && reply.conversations) {
+          const live =
+            reply.ptySessions.some((session) => session.state !== "exited") ||
+            reply.conversations.some(({ status }) =>
+              ["starting", "working", "waiting"].includes(String(status)),
+            );
+          finish(null, live || reply.menuStatus.running > 0 || reply.menuStatus.needsInput > 0);
           return;
         }
       }
