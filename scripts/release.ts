@@ -79,6 +79,7 @@ if (dryRun) {
   console.log(`[dry-run] Would run: bun run typecheck && bun run test && bun run package:mac`);
   console.log(`[dry-run] Would commit "release: ${tag}", tag ${tag}, and push origin main ${tag}`);
   console.log(`[dry-run] Would upload the disk image, extension zip and checksums to GitHub release ${tag}`);
+  console.log(`[dry-run] Would run: bun run deploy:site`);
   process.exit(0);
 }
 
@@ -113,6 +114,14 @@ try {
 } catch (error) {
   console.error(error instanceof Error ? error.message : String(error));
   console.error(`Tag ${tag} is already pushed. Run \`bun run release:mac\` to finish the release.`);
+  process.exit(1);
+}
+
+try {
+  run(["bun", "run", "deploy:site"]);
+} catch (error) {
+  console.error(error instanceof Error ? error.message : String(error));
+  console.error(`${tag} is released, but the site was not deployed. Run \`bun run deploy:site\` to finish.`);
   process.exit(1);
 }
 

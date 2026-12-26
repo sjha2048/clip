@@ -16,7 +16,8 @@
     "dev": "bun run scripts/dev.ts",
     "package:mac": "bun run scripts/package-mac.ts",
     "release": "bun run scripts/release.ts",
-    "release:mac": "bun run scripts/publish-mac.ts"
+    "release:mac": "bun run scripts/publish-mac.ts",
+    "deploy:site": "bunx wrangler deploy"
   },
   "devDependencies": {
     "@xterm/addon-fit": "^0.11.0",

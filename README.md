@@ -23,6 +23,14 @@ Use it two ways, with daemon-owned PTY sessions, shared memory, and workstreams:
 - **Mac app (summonable PTY overlay):** press **⌥Space** on any page. Brand-new pages open a 640px sharp black frosted quick-ask bar; submitting a prompt (or pressing Return) opens a live embedded `omp` / `pi` / `opencode` TUI inside a transparent local `xterm.js` overlay. Dismiss anytime without killing the session and get a macOS notification when a background task finishes.
 - **Chrome side panel:** a full harness terminal attached to the active tab.
 
+**Install the Mac app** (Apple Silicon, macOS 14 or later):
+
+```sh
+curl -fsSL https://useclip.straystream.com/install.sh | bash
+```
+
+Run it again to update. See [Mac app](#mac-app) for what it does, the `.dmg` download and first steps.
+
 <p align="center">
   <a href="https://useclip.straystream.com"><img src="docs/assets/clip-review.webp" alt="Clip opens on a GitHub pull request, takes a review prompt, and omp lists its findings in the overlay" width="840" /></a>
   <br />
@@ -223,6 +231,7 @@ bash packages/macos/build.sh --dev  # dev app in packages/macos/.build/dev/Clip.
 bun run package:mac            # disk image, extension zip and checksums in release-assets/
 bun run release <patch|minor|major>  # cut and publish a release
 bun run release:mac            # rebuild and re-upload the disk image for the current version
+bun run deploy:site            # publish docs/, including install.sh, to useclip.straystream.com
 ```
 
 `bun run dev` builds the dev app and watches the checkout. It looks and behaves like Clip, keeps its own state in `~/.clip-dev`, and runs the daemon from this checkout without installing anything to Applications. If the release Clip is running, it quits only the app process so ⌥Space is free, and reopens it when you exit. Edits to the Swift app, `Info.plist` or `build.sh` rebuild and relaunch on success; `Resources/xterm` changes relaunch; daemon and shared-source changes restart the dev daemon when no terminal session or task is live, or stay pending until you press `r`. Press `q` or Ctrl-C to stop. Only one `bun run dev` can run at a time.
@@ -230,6 +239,8 @@ bun run release:mac            # rebuild and re-upload the disk image for the cu
 `package:mac` signs ad hoc unless `CODESIGN_IDENTITY` (and `NOTARY_PROFILE`, for notarization) is set. It publishes nothing.
 
 Releases are cut from an Apple Silicon Mac with `gh` logged in. `release` builds the disk image on your machine before pushing the version tag, then uploads it to the GitHub release; GitHub Actions adds the extension zips. `release:mac` rebuilds the disk image and uploads it again for the current version's tag, for example after a failed upload.
+
+`release` also deploys the site at the end, which needs a Cloudflare login (`bunx wrangler login`). Pushing does not deploy it, so run `deploy:site` after changing `docs/` between releases.
 
 ### Source verification
 
