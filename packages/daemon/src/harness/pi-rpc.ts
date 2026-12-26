@@ -16,7 +16,6 @@ import {
 import { DeliveryUncertainError, MAX_OUTPUT_CHARS } from "./types.ts";
 import type {
   HarnessAdapter,
-  HarnessCapabilities,
   HarnessDiscoverOptions,
   HarnessDiscoveryResult,
   HarnessDispatchAck,
@@ -26,22 +25,15 @@ import type {
   HarnessStreamEvent,
 } from "./types.ts";
 
-export const PI_CAPABILITIES: HarnessCapabilities = {
+export const PI_CAPABILITIES = {
   id: "pi",
   label: "pi",
-  supportsRpc: true,
-  supportsPty: true,
-  supportsSessionResume: true,
-  supportsInteractiveRequests: true,
-  supportsCancel: true,
-  verified: true,
 };
 
 const DEFAULT_IDLE_TIMEOUT_MS = 120_000;
 /** Generous: pi may auto-compact before it accepts a prompt. */
 const DEFAULT_ACK_TIMEOUT_MS = 120_000;
 const DEFAULT_KILL_GRACE_MS = 5_000;
-const VERSION_TIMEOUT_MS = 10_000;
 const STDERR_TAIL_CHARS = 4_000;
 /** pi's `--session-id` rule. */
 const SESSION_ID_RE = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/;
@@ -202,7 +194,6 @@ async function readLines(
 export class PiRpcAdapter implements HarnessAdapter {
   readonly id = PI_CAPABILITIES.id;
   readonly label = PI_CAPABILITIES.label;
-  readonly capabilities = PI_CAPABILITIES;
 
   private readonly options: PiRpcAdapterOptions;
   private readonly runs = new Map<string, PiRun>();
@@ -214,7 +205,7 @@ export class PiRpcAdapter implements HarnessAdapter {
   }
 
   locate(opts: HarnessDiscoverOptions = {}): HarnessDiscoveryResult {
-    const base = { id: this.id, label: this.label, verified: true };
+    const base = { id: this.id, label: this.label };
     const env = { ...(this.options.env ?? process.env), ...opts.env };
     const override = opts.overridePath ?? this.options.executablePath;
     const argv = this.resolveArgv(env, override);
@@ -226,47 +217,6 @@ export class PiRpcAdapter implements HarnessAdapter {
         ? `Configured pi path is not an executable file: ${override}`
         : "pi was not found. Install it (npm install -g @earendil-works/pi-coding-agent) or set its path in Clip's config.",
     };
-  }
-
-  async discover(opts: HarnessDiscoverOptions = {}): Promise<HarnessDiscoveryResult> {
-    const located = this.locate(opts);
-    if (!located.available) return located;
-    const base = { id: this.id, label: this.label, verified: true };
-    const env: Record<string, string | undefined> = { ...(this.options.env ?? process.env), ...opts.env };
-    const argv = this.resolveArgv(env, opts.overridePath ?? this.options.executablePath)!;
-    const executablePath = argv[0]!;
-    try {
-      const child = Bun.spawn([...argv, "--version"], {
-        env,
-        stdin: "ignore",
-        stdout: "pipe",
-        stderr: "pipe",
-        timeout: VERSION_TIMEOUT_MS,
-        killSignal: "SIGKILL",
-      });
-      const [stdout, stderr, code] = await Promise.all([
-        new Response(child.stdout).text(),
-        new Response(child.stderr).text(),
-        child.exited,
-      ]);
-      if (code !== 0) {
-        return {
-          ...base,
-          available: false,
-          executablePath,
-          reason: `pi --version failed (exit ${code}): ${stderr.trim().slice(-500)}`,
-        };
-      }
-      const version = (stdout.trim() || stderr.trim()).split("\n")[0];
-      return { ...base, available: true, executablePath, version };
-    } catch (error) {
-      return {
-        ...base,
-        available: false,
-        executablePath,
-        reason: `pi could not be launched: ${(error as Error).message}`,
-      };
-    }
   }
 
   async startOrResume(opts: HarnessStartOptions): Promise<HarnessDispatchAck> {

@@ -42,7 +42,6 @@ export interface TerminalHost {
 export class PiTerminalAdapter implements HarnessAdapter {
   readonly id = PI_CAPABILITIES.id;
   readonly label = PI_CAPABILITIES.label;
-  readonly capabilities = { ...PI_CAPABILITIES, supportsRpc: false, supportsInteractiveRequests: false };
 
   private readonly listeners = new Set<HarnessEventListener>();
   private readonly cancelled = new Set<string>();
@@ -59,14 +58,10 @@ export class PiTerminalAdapter implements HarnessAdapter {
     const executablePath =
       this.options.command?.[0] ??
       discoverPiExecutable({ overridePath: this.options.executablePath, env: this.options.env });
-    const base = { id: this.id, label: this.label, verified: true };
+    const base = { id: this.id, label: this.label };
     return executablePath
       ? { ...base, available: true, executablePath }
       : { ...base, available: false, reason: "pi was not found. Install it or set its path in Clip's config." };
-  }
-
-  async discover(): Promise<HarnessDiscoveryResult> {
-    return this.locate();
   }
 
   async startOrResume(opts: HarnessStartOptions): Promise<HarnessDispatchAck> {

@@ -4,18 +4,6 @@
 
 import type { InteractiveRequest } from "@clip/shared";
 
-export interface HarnessCapabilities {
-  id: string;
-  label: string;
-  supportsRpc: boolean;
-  supportsPty: boolean;
-  supportsSessionResume: boolean;
-  supportsInteractiveRequests: boolean;
-  supportsCancel: boolean;
-  /** Only verified integrations may be offered as selectable. */
-  verified: boolean;
-}
-
 export interface HarnessDiscoverOptions {
   overridePath?: string;
   env?: Record<string, string>;
@@ -26,8 +14,6 @@ export interface HarnessDiscoveryResult {
   label: string;
   available: boolean;
   executablePath?: string;
-  version?: string;
-  verified: boolean;
   /** Why the harness is unavailable, phrased as a setup hint. */
   reason?: string;
 }
@@ -97,11 +83,8 @@ export type HarnessEventListener = (event: HarnessStreamEvent) => void;
 export interface HarnessAdapter {
   readonly id: string;
   readonly label: string;
-  readonly capabilities: HarnessCapabilities;
   /** Filesystem check only. Safe on the panel's open path because it starts no process. */
   locate(opts?: HarnessDiscoverOptions): HarnessDiscoveryResult;
-  /** `locate` plus running the executable to read its version. */
-  discover(opts?: HarnessDiscoverOptions): Promise<HarnessDiscoveryResult>;
   /** Resolves once the harness acknowledges the prompt, not when the run completes. */
   startOrResume(opts: HarnessStartOptions): Promise<HarnessDispatchAck>;
   /** Send to a live run. Defaults to `steer` while the run is busy, else `prompt`. */
