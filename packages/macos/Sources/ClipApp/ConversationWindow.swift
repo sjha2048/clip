@@ -103,8 +103,10 @@ final class ConversationController: NSObject, PromptSurface, NSTextViewDelegate,
     /// In the order sent: a refusal is of the oldest one for its conversation.
     private var unconfirmed: [Sent] = []
     private var returnedHeld: String?
+    /// The held text of each conversation's last state, whose messages are already accounted for.
+    private var heldSeen: [String: String] = [:]
     /// ⌘T was pressed for it and may still be refused.
-    private var terminalAsked: String?
+    private var terminalAsked: Set<String> = []
     /// A send was refused because a terminal has it; no list has said so yet.
     private var heldByTerminal = false
     private var requestCards: [String: (card: CardView, numbered: Bool)] = [:]
@@ -264,8 +266,13 @@ final class ConversationController: NSObject, PromptSurface, NSTextViewDelegate,
     /// Opens one conversation, from a notification or the menu bar.
     func open(conversationId id: String, taskId: String) {
         rememberPreviousApp()
-        if panel.isVisible, loaded, conversationId == id {
-            panel.makeKeyAndOrderFront(nil)
+        if isShown, loaded, conversationId == id {
+            if menuOpen || shrunk {
+                (menuOpen, shrunk) = (false, false)
+                render()
+                focusInput()
+            }
+            if !offscreen { panel.makeKeyAndOrderFront(nil) }
             return
         }
         let invocation = Invocation(app: previousApp, requestedTaskId: taskId)
@@ -289,7 +296,6 @@ final class ConversationController: NSObject, PromptSurface, NSTextViewDelegate,
         shrunk = false
         returnedHeld = nil
         heldByTerminal = false
-        terminalAsked = nil
         requestCards = [:]
     }
 
@@ -327,8 +333,10 @@ final class ConversationController: NSObject, PromptSurface, NSTextViewDelegate,
 
     private func stashDraft() {
         guard let taskId = state?.taskId ?? current.task?.taskId, !textView.string.isBlank else { return }
+        // Once the list is up the prompt names its target, also one the user did not choose.
         drafts[taskId] = Draft(
-            text: textView.string, session: conversationId ?? selection, chosen: conversationId != nil || userChose)
+            text: textView.string, session: conversationId ?? selection,
+            chosen: conversationId != nil || userChose || listShown)
     }
 
     // MARK: - Window size
@@ -651,9 +659,16 @@ final class ConversationController: NSObject, PromptSurface, NSTextViewDelegate,
         focusInput()
     }
 
-    /// The prompt, or the transcript when there is nothing to type into.
+    /// The menu while it is open, else the prompt, or the transcript when there is nothing to type into.
     private func focusInput() {
-        panel.makeFirstResponder(readOnly == nil ? textView : view.transcript.textView)
+        let input: NSView = if menuOpen {
+            view.sessions.keyView
+        } else if readOnly == nil {
+            textView
+        } else {
+            view.transcript.textView
+        }
+        panel.makeFirstResponder(input)
     }
 
     private var readOnly: String? {
@@ -671,8 +686,17 @@ final class ConversationController: NSObject, PromptSurface, NSTextViewDelegate,
         } else {
             nil
         }
-        guard let id = target else { return }
-        terminalAsked = id
+        // Asked already: the daemon answers once.
+        guard let id = target, !terminalAsked.contains(id) else { return }
+        // A refusal names only the conversation, so a ⌘T must not be in flight beside a message.
+        let row = (pageSessions + elsewhere).first { $0.conversationId == id }
+        let running = id == conversationId && state != nil ? isRunning : row?.status.isRunning == true
+        if running || unconfirmed.contains(where: { $0.conversationId == id }) {
+            notice = ("Wait for this turn to finish, or stop it, before opening the terminal.", false)
+            render()
+            return
+        }
+        terminalAsked.insert(id)
         notice = nil
         send(.conversationTerminal(conversationId: id), for: id)
         render()
@@ -687,7 +711,6 @@ final class ConversationController: NSObject, PromptSurface, NSTextViewDelegate,
         summary = (pageSessions + elsewhere).first { $0.conversationId == id }
         listedReadOnly = summary?.readOnly
         heldByTerminal = false
-        terminalAsked = nil
         send(.conversationOpen(conversationId: id), for: id)
     }
 
@@ -709,6 +732,11 @@ final class ConversationController: NSObject, PromptSurface, NSTextViewDelegate,
         }
         if let id = conversationId {
             guard !text.isEmpty, readOnly == nil else { return }
+            if terminalAsked.contains(id) {
+                notice = ("Opening the terminal…", false)
+                render()
+                return
+            }
             // Until it is open, or its start is answered, the text waits: a refusal now can only mean
             // that it cannot be opened or was never started.
             guard loaded, !isStarting(id), let taskId = state?.taskId ?? current.task?.taskId ?? current.requestedTaskId
@@ -765,8 +793,7 @@ final class ConversationController: NSObject, PromptSurface, NSTextViewDelegate,
     /// The daemon (or the socket) turned down something sent for this conversation.
     private func refused(_ id: String, _ message: String) {
         // A refused ⌘T says nothing about whether the conversation can be shown.
-        let terminal = terminalAsked == id
-        if terminal { terminalAsked = nil }
+        let terminal = terminalAsked.remove(id) != nil
         let wasShown = conversationId == id
         var concernsThisWindow = wasShown || terminal
         if wasShown {
@@ -775,6 +802,12 @@ final class ConversationController: NSObject, PromptSurface, NSTextViewDelegate,
                 heldByTerminal = true
                 // So that the daemon's last list says it too, and the one after it lets go differs.
                 if let listTask { daemon.send(.conversationList(taskId: listTask)) }
+            }
+            // Nothing read from a revoked page stays; what the user typed does.
+            if message == ConversationMessage.removed,
+               pageSessions.contains(where: { $0.conversationId == id })
+               || (state?.taskId ?? summary?.taskId) == current.task?.taskId {
+                (changes, pageTitle, snapshot) = ([], nil, nil)
             }
             // It could not be opened, or may no longer be shown.
             if (!loaded && !terminal) || message == ConversationMessage.removed {
@@ -822,11 +855,41 @@ final class ConversationController: NSObject, PromptSurface, NSTextViewDelegate,
         unconfirmed.contains { $0.conversationId == id && $0.start != nil }
     }
 
+    /// The unconfirmed prompts, among those `considered`, that `text` holds as whole messages. The daemon
+    /// joins held ones with blank lines in the order sent, and a message may hold blank lines itself.
+    private func matched(in text: Substring, where considered: (Sent) -> Bool) -> [Int] {
+        var found: [Int] = []
+        var rest = text
+        for (index, sent) in unconfirmed.enumerated() where sent.start == nil && considered(sent) {
+            var search = rest.startIndex..<rest.endIndex
+            while let range = rest.range(of: sent.text, options: .literal, range: search) {
+                if range.lowerBound == text.startIndex || text[..<range.lowerBound].hasSuffix("\n\n"),
+                   range.upperBound == text.endIndex || text[range.upperBound...].hasPrefix("\n\n") {
+                    found.append(index)
+                    rest = rest[range.upperBound...]
+                    break
+                }
+                search = rest.index(after: range.lowerBound)..<rest.endIndex
+            }
+        }
+        return found
+    }
+
+    /// The part of `held` that is not in `seen`: the daemon only ever appends to it.
+    private static func added(to seen: String?, in held: String) -> Substring {
+        guard let seen, held == seen || held.hasPrefix(seen + "\n\n") else { return held[...] }
+        return held.dropFirst(seen.count)
+    }
+
     /// Drops what a state shows the daemon has taken, and gives back what a stop dropped.
     private func confirm(_ new: ConversationState) {
         let id = new.conversationId
+        let taken = new.held.map { held in
+            matched(in: Self.added(to: heldSeen[id], in: held)) { $0.conversationId == id }
+        } ?? []
+        heldSeen[id] = new.held
         var dropped: [Sent] = []
-        unconfirmed = unconfirmed.compactMap { sent in
+        unconfirmed = unconfirmed.enumerated().compactMap { index, sent in
             var sent = sent
             guard sent.conversationId == id else { return sent }
             // A refused start has no state at all.
@@ -836,7 +899,7 @@ final class ConversationController: NSObject, PromptSurface, NSTextViewDelegate,
                 dropped.append(sent)
                 return nil
             }
-            if new.held?.contains(sent.text) == true { return nil }
+            if taken.contains(index) { return nil }
             if new.status.isRunning { return sent.duringTurn ? sent : nil }
             // The turn it was sent into is over, so it starts one of its own.
             sent.duringTurn = false
@@ -866,18 +929,29 @@ final class ConversationController: NSObject, PromptSurface, NSTextViewDelegate,
         guard let id = conversationId, isRunning else { return }
         onStop(id)
         send(.conversationStop(conversationId: id), for: id)
-        // A second press has nothing more to give back.
-        if unconfirmed.contains(where: { $0.conversationId == id && $0.stopped }) { return }
+        // Stopping drops the held message, so it goes back into the prompt, each part of it once.
         let held = state?.held
+        let added = held.map { Self.added(to: returnedHeld, in: $0) }
+        // A message an earlier ⌘. still waits on comes back with the held text if it is in it now.
+        if let added {
+            for index in matched(in: added, where: { $0.conversationId == id && $0.stopped }).reversed() {
+                unconfirmed.remove(at: index)
+            }
+        }
         // A message not yet reported as held is dropped too, unless it turns out to have started a turn.
         for index in unconfirmed.indices where unconfirmed[index].conversationId == id && unconfirmed[index].duringTurn {
-            if held?.contains(unconfirmed[index].text) != true { unconfirmed[index].stopped = true }
+            unconfirmed[index].stopped = true
         }
-        // Stopping drops the held message, so it goes back into the prompt.
-        if let held, held != returnedHeld {
-            unconfirmed.removeAll { $0.conversationId == id && $0.start == nil && held.contains($0.text) }
+        if let held, let added, held != returnedHeld {
             returnedHeld = held
-            setText(textView.string.isBlank ? held : "\(held)\n\n\(textView.string)")
+            let text = String(added.drop(while: \.isNewline))
+            if textView.string.isBlank {
+                setText(text)
+            } else if added.count < held.count {
+                setText("\(textView.string)\n\n\(text)")
+            } else {
+                setText("\(text)\n\n\(textView.string)")
+            }
             render()
         }
     }
@@ -940,7 +1014,7 @@ final class ConversationController: NSObject, PromptSurface, NSTextViewDelegate,
 
         case let .conversationOpened(new, items):
             agentLine = Self.agentLine(new)
-            unconfirmed.removeAll { $0.conversationId == new.conversationId && $0.start != nil }
+            confirm(new)
             guard new.conversationId == conversationId else { return }
             let arriving = !loaded
             state = new
@@ -958,10 +1032,11 @@ final class ConversationController: NSObject, PromptSurface, NSTextViewDelegate,
 
         case let .conversationItems(id, changes):
             for case .put(let item) in changes {
-                // A message held with others arrives joined to them.
-                if case .message(let text) = item.content {
-                    unconfirmed.removeAll { $0.conversationId == id && $0.start == nil && text.contains($0.text) }
-                }
+                guard case .message(let text) = item.content else { continue }
+                // Held messages starting their turn were counted when held; only a stop still waits on them.
+                let wasHeld = heldSeen[id] == text
+                let taken = matched(in: text[...]) { $0.conversationId == id && (!wasHeld || $0.stopped) }
+                for index in taken.reversed() { unconfirmed.remove(at: index) }
             }
             guard id == conversationId, loaded else { return }
             view.transcript.apply(changes)
@@ -976,6 +1051,10 @@ final class ConversationController: NSObject, PromptSurface, NSTextViewDelegate,
             render()
 
         case let .conversationList(taskId, page, others):
+            // Any list will do: it says the terminal has the session, so ⌘T is answered.
+            for row in [page, others].joined() where row.readOnly == ConversationMessage.inTerminal {
+                terminalAsked.remove(row.conversationId)
+            }
             guard let taskId, taskId == listTask else { return }
             listed(page: page, others: others)
 
@@ -1007,6 +1086,9 @@ final class ConversationController: NSObject, PromptSurface, NSTextViewDelegate,
             return
         }
         listPending = false
+        // No answer is coming for a ⌘T, and states may be missed.
+        terminalAsked = []
+        heldSeen = [:]
         guard isShown else { return }
         if current.result == nil, current.task == nil {
             bindingFailed(current, "Clip stopped responding. Try again.")
