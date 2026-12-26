@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 import fs from "node:fs";
 import path from "node:path";
+import { checkCanPublish, uploadMacAssets } from "./publish-mac.ts";
 
 const PACKAGE_JSON_PATHS = [
   "packages/extension/package.json",
@@ -73,9 +74,11 @@ if (existingTag === tag) {
 
 if (dryRun) {
   console.log(`[dry-run] ${extPkg.version} -> ${nextVersion} (tag ${tag})`);
+  console.log(`[dry-run] Would check for an Apple Silicon Mac with gh logged in`);
   console.log(`[dry-run] Would update: ${PACKAGE_JSON_PATHS.join(", ")}`);
-  console.log(`[dry-run] Would run: bun run typecheck && bun run test`);
+  console.log(`[dry-run] Would run: bun run typecheck && bun run test && bun run package:mac`);
   console.log(`[dry-run] Would commit "release: ${tag}", tag ${tag}, and push origin main ${tag}`);
+  console.log(`[dry-run] Would upload the disk image, extension zip and checksums to GitHub release ${tag}`);
   process.exit(0);
 }
 
@@ -84,6 +87,8 @@ if (dirty.length > 0) {
   console.error("Working tree is not clean. Commit or stash changes before releasing.");
   process.exit(1);
 }
+
+await checkCanPublish();
 
 for (const relPath of PACKAGE_JSON_PATHS) {
   const fullPath = path.join(root, relPath);
@@ -97,9 +102,18 @@ for (const relPath of PACKAGE_JSON_PATHS) {
 
 run(["bun", "run", "typecheck"]);
 run(["bun", "run", "test"]);
+run(["bun", "run", "package:mac"]);
 run(["git", "add", ...PACKAGE_JSON_PATHS]);
 run(["git", "commit", "-m", `release: ${tag}`]);
 run(["git", "tag", "-a", tag, "-m", `clip ${tag}`]);
 run(["git", "push", "origin", "main", tag]);
+
+try {
+  await uploadMacAssets(nextVersion);
+} catch (error) {
+  console.error(error instanceof Error ? error.message : String(error));
+  console.error(`Tag ${tag} is already pushed. Run \`bun run release:mac\` to finish the release.`);
+  process.exit(1);
+}
 
 console.log(`Released ${tag}`);

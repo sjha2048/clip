@@ -15,7 +15,8 @@
     "install:host": "bun run packages/daemon/src/install-host.ts",
     "dev": "bun run scripts/dev.ts",
     "package:mac": "bun run scripts/package-mac.ts",
-    "release": "bun run scripts/release.ts"
+    "release": "bun run scripts/release.ts",
+    "release:mac": "bun run scripts/publish-mac.ts"
   },
   "devDependencies": {
     "@xterm/addon-fit": "^0.11.0",

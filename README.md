@@ -215,11 +215,15 @@ bun run dev                    # dev app + dev daemon, watching for rebuilds/res
 bash packages/macos/build.sh   # development app in packages/macos/.build/Clip.app
 bash packages/macos/build.sh --dev  # dev app in packages/macos/.build/dev/Clip.app
 bun run package:mac            # disk image, extension zip and checksums in release-assets/
+bun run release <patch|minor|major>  # cut and publish a release
+bun run release:mac            # rebuild and re-upload the disk image for the current version
 ```
 
 `bun run dev` builds the dev app and watches the checkout. It looks and behaves like Clip, keeps its own state in `~/.clip-dev`, and runs the daemon from this checkout without installing anything to Applications. If the release Clip is running, it quits only the app process so ⌥Space is free, and reopens it when you exit. Edits to the Swift app, `Info.plist` or `build.sh` rebuild and relaunch on success; `Resources/xterm` changes relaunch; daemon and shared-source changes restart the dev daemon when no terminal session or task is live, or stay pending until you press `r`. Press `q` or Ctrl-C to stop. Only one `bun run dev` can run at a time.
 
 `package:mac` signs ad hoc unless `CODESIGN_IDENTITY` (and `NOTARY_PROFILE`, for notarization) is set. It publishes nothing.
+
+Releases are cut from an Apple Silicon Mac with `gh` logged in. `release` builds the disk image on your machine before pushing the version tag, then uploads it to the GitHub release; GitHub Actions adds the extension zips. `release:mac` rebuilds the disk image and uploads it again for the current version's tag, for example after a failed upload.
 
 ### Source verification
 
