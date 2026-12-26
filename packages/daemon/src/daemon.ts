@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import type { Socket } from "bun";
 import { isClientMessage, type ClientMessage, type ServerMessage } from "@clip/shared";
+import { AcpClient } from "./acp.ts";
 import { loadHarnessCatalog, loadRunMode, resolveShellEnv } from "./config.ts";
 import { PiTerminalAdapter, type HarnessAdapter } from "./harness/index.ts";
 import { refreshHostLauncher } from "./install-host.ts";
@@ -102,6 +103,7 @@ export type StartDaemonResult =
       manager: SessionManager;
       ptyManager: PtyManager;
       runtime: TaskRuntime;
+      acp: AcpClient;
       stop: () => Promise<void>;
     };
 
@@ -157,6 +159,7 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<StartD
     shellEnv: env,
     ...(opts.modelLaunch ? { modelLaunch: opts.modelLaunch } : {}),
   });
+  const acp = new AcpClient({ shellEnv: env, stateDir });
   const subscriptions = new Map<ClientSink, () => void>();
   const ptySubscriptions = new Map<ClientSink, () => void>();
   const clients = new Set<ClientSink>();
@@ -569,7 +572,7 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<StartD
       // Ignore stop errors.
     }
     ptyManager.closeAll();
-    await Promise.all([manager.shutdownAll(), runtime.shutdown()]);
+    await Promise.all([manager.shutdownAll(), runtime.shutdown(), acp.shutdown()]);
     try {
       fs.unlinkSync(sock);
     } catch {
@@ -597,6 +600,7 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<StartD
     manager,
     ptyManager,
     runtime,
+    acp,
     stop,
   };
 }

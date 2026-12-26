@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DEFAULT_HARNESS, DEFAULT_REPO_ROOTS, HARNESS_PRESETS } from "@clip/shared";
+import type { AcpAgent } from "./acp.ts";
 import { configPath, ensureDir } from "./paths.ts";
 
 export { DEFAULT_REPO_ROOTS };
@@ -23,6 +24,11 @@ export interface HarnessConfig {
 export interface HarnessCatalog {
   defaultHarness: string;
   harnesses: HarnessConfig[];
+}
+
+export interface ConfiguredAgent extends AcpAgent {
+  /** Arguments that open one session in a terminal; `{sessionId}` is replaced with the session ID. */
+  resume?: string[];
 }
 
 export interface CustomHarnessEntry {
@@ -55,6 +61,8 @@ export interface ClipConfigFile {
   allowedExtensions?: string[];
   /** "terminal" runs background tasks in a terminal that `clip attach` can join. */
   runMode?: "background" | "terminal";
+  /** Commands that speak the Agent Client Protocol, by agent id. */
+  agents?: unknown;
   [key: string]: unknown;
 }
 
@@ -392,18 +400,41 @@ export function loadHarnessCatalog(
   return { defaultHarness: defaultId, harnesses: available };
 }
 
-export function loadHarnessConfig(stateDir: string): HarnessConfig {
-  const catalog = loadHarnessCatalog(stateDir);
-  return (
-    catalog.harnesses.find((h) => h.id === catalog.defaultHarness) ??
-    catalog.harnesses[0] ?? {
-      id: DEFAULT_HARNESS.name,
-      label: DEFAULT_HARNESS.name,
-      name: DEFAULT_HARNESS.name,
-      command: DEFAULT_HARNESS.command,
-      args: [...DEFAULT_HARNESS.args],
-    }
-  );
+/** Agents Clip knows without any config. An entry in config.json replaces the one for its id. */
+const DEFAULT_ACP_AGENTS: Record<string, unknown> = {
+  omp: { command: "omp", args: ["acp"], resume: ["--resume", "{sessionId}"] },
+};
+
+export function loadAcpAgent(stateDir: string, id: string): ConfiguredAgent {
+  const state = readConfigFileState(stateDir);
+  if (state.error) throw new ConfigFileError(state.error);
+  const agents = state.config?.agents ?? {};
+  if (typeof agents !== "object" || Array.isArray(agents)) {
+    throw new ConfigFileError('config.json "agents" must be an object.');
+  }
+  const table = Object.hasOwn(agents, id) ? (agents as Record<string, unknown>) : DEFAULT_ACP_AGENTS;
+  if (!Object.hasOwn(table, id)) {
+    throw new Error(`Unknown agent "${id}". Add it under "agents" in config.json.`);
+  }
+  const { command, args = [], resume } = (table[id] ?? {}) as {
+    command?: unknown;
+    args?: unknown;
+    resume?: unknown;
+  };
+  if (
+    typeof command !== "string" ||
+    !command.trim() ||
+    !Array.isArray(args) ||
+    !args.every((a): a is string => typeof a === "string")
+  ) {
+    throw new ConfigFileError(`config.json agents.${id} needs a "command" string and an optional "args" list of strings.`);
+  }
+  if (resume !== undefined && (!Array.isArray(resume) || !resume.every((a): a is string => typeof a === "string"))) {
+    throw new ConfigFileError(`config.json agents.${id} "resume" must be a list of strings.`);
+  }
+  return resume === undefined
+    ? { id, command, args: [...args] }
+    : { id, command, args: [...args], resume: [...resume] };
 }
 
 let cachedShellEnv: Record<string, string> | null = null;
