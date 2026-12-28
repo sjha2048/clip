@@ -54,7 +54,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         monitor.onWithdraw = { [weak self] ids in self?.notifier?.withdrawConversations(ids) }
         monitor.onChange = { [weak self] conversations in self?.menuBar?.update(conversations) }
 
-        let hotKey = HotKeyController { [weak self] _ in self?.window.toggle() }
+        let hotKey = HotKeyController { [weak self] in self?.window.toggle() }
         hotKey.register(hotKey.shortcut)
         self.hotKey = hotKey
 

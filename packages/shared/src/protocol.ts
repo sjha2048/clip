@@ -7,7 +7,7 @@
  * prefixed with a 4-byte little-endian uint32 byte length.
  */
 
-import type { Artifact, ArtifactFocus, ArtifactKind, IdentityScope, PageContext } from "./artifact.ts";
+import type { Artifact, ArtifactKind, IdentityScope, PageContext } from "./artifact.ts";
 import type {
   ConversationItem,
   ConversationItemChange,
@@ -93,7 +93,7 @@ export interface ModelState {
   loading?: boolean;
   /** Global extensions explicitly loaded or dropped for each harness. */
   droppedExtensions?: Record<string, DroppedExtension[]>;
-  /** Loaded global extension paths, for transparency in Settings and tests. */
+  /** Loaded global extension paths. */
   loadedExtensions?: Record<string, string[]>;
   updatedAt: number;
 }
@@ -356,23 +356,13 @@ export type ClientMessage =
       type: "notify_approvals";
       key: string;
     }
-  | {
+  | ({
       type: "invoke";
       invocationId: string;
-      url?: string;
-      title?: string;
-      selection?: string;
-      text?: string;
-      focus?: ArtifactFocus;
       scope?: IdentityScope;
-      structured?: Record<string, unknown>;
-      coverage?: SourceSnapshot["coverage"];
-      accessState?: SourceSnapshot["accessState"];
-      revision?: string;
-      sourceLinks?: SourceSnapshot["sourceLinks"];
       /** Optional existing taskId to inspect directly (e.g. from notification or menu bar). */
       taskId?: string;
-    }
+    } & Partial<PageCapture>)
   | {
       type: "refresh_source";
       taskId: string;

@@ -19,6 +19,12 @@ import { COMPANION_ENABLED_KEY, companionProfile } from "../../lib/access";
 import { bindArtifact } from "../../lib/identity";
 import { NativeClient } from "../../lib/native-client";
 import { capturePageContext, getActiveTab } from "../../lib/page-context";
+import {
+  isSelectionPayload,
+  PENDING_SELECTION_KEY,
+  SEND_SELECTION_MESSAGE,
+  type SelectionPayload,
+} from "../../lib/selection";
 import { initAccessBar } from "./access-bar";
 
 type PanelState =
@@ -222,20 +228,7 @@ darkQuery.addEventListener("change", (event) => {
   term.options.theme = event.matches ? DARK_THEME : LIGHT_THEME;
 });
 
-const PENDING_SELECTION_KEY = "clip.pendingSelection";
 const SELECTION_MAX_AGE_MS = 30_000;
-
-interface SelectionPayload {
-  id: string;
-  artifactKey: string;
-  text: string;
-  url: string;
-  title: string;
-  filePath?: string;
-  startLine?: number;
-  endLine?: number;
-  createdAt: number;
-}
 
 let panelWindowId: number | undefined;
 let pendingSelection: SelectionPayload | undefined;
@@ -344,7 +337,7 @@ function renderThreadsList(): void {
 
   const rows: HTMLDivElement[] = [];
   for (const thread of unresolved) {
-    const latest = thread.comments[thread.comments.length - 1] ?? thread.comments[0];
+    const latest = thread.comments[thread.comments.length - 1];
     const loc = thread.line !== null ? `${thread.path}:${thread.line}` : thread.path;
 
     const row = document.createElement("div");
@@ -381,9 +374,7 @@ function renderThreadsList(): void {
     actionBtn.textContent = "Address";
     actionBtn.addEventListener("click", () => {
       if (!client.connected) return;
-      const { cols, rows: termRows } = fitTerminal();
-      lastSentCols = cols;
-      lastSentRows = termRows;
+      const { cols, rows: termRows } = fitForSend();
       client.send({
         type: "address_thread",
         key: currentArtifact.key,
@@ -709,6 +700,42 @@ function fitTerminal(): { cols: number; rows: number } {
   };
 }
 
+/** Fit before a message that carries the size, so no `resize` repeats it. */
+function fitForSend(): { cols: number; rows: number } {
+  const size = fitTerminal();
+  lastSentCols = size.cols;
+  lastSentRows = size.rows;
+  return size;
+}
+
+function attachCurrent({ cols, rows }: { cols: number; rows: number }): void {
+  client.send({
+    type: "attach",
+    key: currentArtifact.key,
+    cols,
+    rows,
+    artifact: currentArtifact,
+    context: currentContext,
+  });
+  client.send({ type: "approvals", key: currentArtifact.key });
+}
+
+function restartSession(): void {
+  const { cols, rows } = fitForSend();
+  term.reset();
+  setState("connecting");
+  client.send({
+    type: "restart",
+    key: currentArtifact.key,
+    cols,
+    rows,
+    harness: activeHarness,
+    artifact: currentArtifact,
+    context: currentContext,
+  });
+  term.focus();
+}
+
 function setState(state: PanelState, exitCode?: number): void {
   appEl.dataset.state = state;
 
@@ -893,7 +920,6 @@ function handleServerMessage(msg: ServerMessage): void {
 
     case "model_state": {
       const state = msg.state;
-      modelState = state;
       const installed = state.harnesses;
       const attachedHarness = activeHarness;
       const valid = installed.some((h) => h.id === attachedHarness);
@@ -1042,9 +1068,7 @@ async function connect(): Promise<void> {
 
   resetAuthorLoopState();
 
-  const { cols, rows } = fitTerminal();
-  lastSentCols = cols;
-  lastSentRows = rows;
+  const size = fitForSend();
 
   client.connect();
   if (client.connected) {
@@ -1052,15 +1076,7 @@ async function connect(): Promise<void> {
     client.send({ type: "model_state" });
     client.send({ type: "repos" });
     client.send({ type: "workstreams" });
-    client.send({
-      type: "attach",
-      key: currentArtifact.key,
-      cols,
-      rows,
-      artifact: currentArtifact,
-      context: currentContext,
-    });
-    client.send({ type: "approvals", key: currentArtifact.key });
+    attachCurrent(size);
   }
 }
 
@@ -1087,18 +1103,7 @@ async function syncActiveTab(forceContextOnly = false): Promise<void> {
       client.send({ type: "detach", key: prevKey });
       term.reset();
       setState("connecting");
-      const { cols, rows } = fitTerminal();
-      lastSentCols = cols;
-      lastSentRows = rows;
-      client.send({
-        type: "attach",
-        key: currentArtifact.key,
-        cols,
-        rows,
-        artifact: currentArtifact,
-        context: currentContext,
-      });
-      client.send({ type: "approvals", key: currentArtifact.key });
+      attachCurrent(fitForSend());
     }
     return;
   }
@@ -1178,31 +1183,12 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
 
 initAccessBar();
 
-function isSelectionPayload(val: unknown): val is SelectionPayload {
-  return (
-    val !== null &&
-    typeof val === "object" &&
-    "id" in val &&
-    typeof val.id === "string" &&
-    "artifactKey" in val &&
-    typeof val.artifactKey === "string" &&
-    "text" in val &&
-    typeof val.text === "string" &&
-    "url" in val &&
-    typeof val.url === "string" &&
-    "title" in val &&
-    typeof val.title === "string" &&
-    "createdAt" in val &&
-    typeof val.createdAt === "number"
-  );
-}
-
 chrome.runtime.onMessage.addListener((msg: unknown) => {
   if (
     msg &&
     typeof msg === "object" &&
     "type" in msg &&
-    msg.type === "clip:send-selection" &&
+    msg.type === SEND_SELECTION_MESSAGE &&
     "payload" in msg &&
     isSelectionPayload(msg.payload)
   ) {
@@ -1278,9 +1264,7 @@ repoSelectEl.addEventListener("change", () => {
   if (nextRepo === (activeRepoRoot ?? null)) return;
   repoSelectEl.blur();
   if (!client.connected) return;
-  const { cols, rows } = fitTerminal();
-  lastSentCols = cols;
-  lastSentRows = rows;
+  const { cols, rows } = fitForSend();
   term.reset();
   setState("connecting");
   client.send({
@@ -1303,21 +1287,7 @@ harnessSelectEl.addEventListener("change", () => {
   activeHarness = nextHarness;
   if (!client.connected) return;
   client.send({ type: "set_model_choice", harness: nextHarness });
-  const { cols, rows } = fitTerminal();
-  lastSentCols = cols;
-  lastSentRows = rows;
-  term.reset();
-  setState("connecting");
-  client.send({
-    type: "restart",
-    key: currentArtifact.key,
-    cols,
-    rows,
-    harness: nextHarness,
-    artifact: currentArtifact,
-    context: currentContext,
-  });
-  term.focus();
+  restartSession();
 });
 
 modelSelectEl.addEventListener("change", () => {
@@ -1331,21 +1301,7 @@ modelSelectEl.addEventListener("change", () => {
 
 restartBtn.addEventListener("click", () => {
   if (!client.connected) return;
-  const { cols, rows } = fitTerminal();
-  lastSentCols = cols;
-  lastSentRows = rows;
-  term.reset();
-  setState("connecting");
-  client.send({
-    type: "restart",
-    key: currentArtifact.key,
-    cols,
-    rows,
-    harness: activeHarness,
-    artifact: currentArtifact,
-    context: currentContext,
-  });
-  term.focus();
+  restartSession();
 });
 
 reconnectBtn.addEventListener("click", () => {
@@ -1378,9 +1334,7 @@ wtRemoveBtn.addEventListener("click", () => {
   if (!client.connected || wtRemoving) return;
   wtRemoving = true;
   wtRemoveBtn.disabled = true;
-  const { cols, rows } = fitTerminal();
-  lastSentCols = cols;
-  lastSentRows = rows;
+  const { cols, rows } = fitForSend();
   client.send({
     type: "pr_worktree_remove",
     key: currentArtifact.key,

@@ -97,7 +97,6 @@ enum ItemChange: Decodable, Sendable {
 struct ApprovalOption: Decodable, Sendable {
     let id: String
     let name: String
-    let kind: String
 }
 
 struct QuestionField: Decodable, Sendable {

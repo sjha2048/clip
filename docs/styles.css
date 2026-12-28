@@ -396,7 +396,7 @@ thead th {
   font-size: 15px;
 }
 
-/* Clip's compact bar, metrics from PanelController.swift */
+/* Clip's compact bar */
 
 .bar {
   position: fixed;

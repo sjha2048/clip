@@ -108,11 +108,6 @@ final class ActionButton: NSButton {
         self.handler = handler
         isBordered = false
         wantsLayer = true
-        layer?.cornerRadius = 0
-        layer?.masksToBounds = false
-        surfaceGradient.cornerRadius = 0
-        surfaceGradient.startPoint = CGPoint(x: 0.5, y: 0.0)
-        surfaceGradient.endPoint = CGPoint(x: 0.5, y: 1.0)
         surfaceGradient.locations = [0.0, 0.55, 1.0]
         layer?.insertSublayer(surfaceGradient, at: 0)
         layer?.insertSublayer(bottomEdge, at: 1)
@@ -169,7 +164,6 @@ final class ActionButton: NSButton {
 
     private func updateStyle() {
         alphaValue = isEnabled ? 1.0 : 0.45
-        surfaceGradient.isHidden = false
         bottomEdge.isHidden = isHighlighted
         layer?.backgroundColor = NSColor.clear.cgColor
         CATransaction.begin()

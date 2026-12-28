@@ -134,7 +134,6 @@ function cleanConfluenceTitle(title?: string): string | null {
   if (!title) return null;
   const trimmed = title
     .replace(/\s*-\s*Confluence\s*$/i, "")
-    .replace(/\s*-\s*[^-]+-\s*Confluence\s*$/i, "")
     .trim();
   if (!trimmed) return null;
   return truncateLabel(trimmed);
@@ -186,7 +185,7 @@ function normalizeSlackTs(raw?: string | null): string | undefined {
 
 function extractSlackArtifact(url: URL): { workspace?: string; channel: string; ts?: string; replyTs?: string } | null {
   const host = url.hostname.toLowerCase();
-  if (!host.endsWith(".slack.com") && host !== "app.slack.com") return null;
+  if (!host.endsWith(".slack.com")) return null;
 
   const threadParam = normalizeSlackTs(url.searchParams.get("thread_ts"));
 
@@ -263,7 +262,7 @@ const SECRET_PARAM_EXACT = new Set([
   "x-amz-credential",
 ]);
 
-export function canonicalizeGenericUrl(url: URL): { canonicalUrl: string; keyPart: string } {
+function canonicalizeGenericUrl(url: URL): { canonicalUrl: string; keyPart: string } {
   const cleanPath = url.pathname.replace(/\/+$/, "");
   const kept: Array<[string, string]> = [];
   for (const [rawKey, val] of url.searchParams.entries()) {

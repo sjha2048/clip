@@ -5,6 +5,7 @@ import { WindowFocus } from "../lib/focus";
 import { bindArtifact, samePage } from "../lib/identity";
 import { NativeClient } from "../lib/native-client";
 import { capturePageContext } from "../lib/page-context";
+import { PENDING_SELECTION_KEY, SEND_SELECTION_MESSAGE, type SelectionPayload } from "../lib/selection";
 
 /** Capped below the 30 s service worker idle limit so a pending retry still fires. */
 const MAX_RECONNECT_DELAY_MS = 25_000;
@@ -13,19 +14,6 @@ const STABLE_CONNECTION_MS = 60_000;
 const EXTRACT_TIMEOUT_MS = 200;
 const CONTEXT_MENU_ID = "clip-send-selection";
 const COMMAND_SEND_SELECTION = "send-selection-to-clip";
-const PENDING_SELECTION_KEY = "clip.pendingSelection";
-
-export interface SelectionPayload {
-  id: string;
-  artifactKey: string;
-  text: string;
-  url: string;
-  title: string;
-  filePath?: string;
-  startLine?: number;
-  endLine?: number;
-  createdAt: number;
-}
 
 function enableOpenOnActionClick(): void {
   chrome.sidePanel
@@ -89,7 +77,7 @@ async function captureAndDispatchSelection(
   }
 
   chrome.runtime
-    .sendMessage({ type: "clip:send-selection", payload })
+    .sendMessage({ type: SEND_SELECTION_MESSAGE, payload })
     .catch(() => {
       // Side panel is still booting; it will pick up PENDING_SELECTION_KEY on attach.
     });
@@ -201,12 +189,10 @@ export default defineBackground(() => {
   });
 
   chrome.runtime.onInstalled.addListener(() => {
-    enableOpenOnActionClick();
     registerContextMenu();
   });
 
   chrome.runtime.onStartup.addListener(() => {
-    enableOpenOnActionClick();
     registerContextMenu();
   });
 

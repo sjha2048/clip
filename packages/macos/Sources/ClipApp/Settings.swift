@@ -22,8 +22,6 @@ final class SettingsController: NSObject, NSWindowDelegate {
     private let modelPopup = NSPopUpButton()
     private let modelReasonLabel = Views.wrapping(11.5, color: .secondaryLabelColor, lines: 4)
     private let repoRootsField = NSTextField()
-    private var saveRootsButton: ActionButton!
-    private var saveHarnessButton: ActionButton!
     private let rootsSavedLabel = Views.label(12, weight: .medium, color: .secondaryLabelColor)
     private let harnessSavedLabel = Views.label(12, weight: .medium, color: .secondaryLabelColor)
 
@@ -119,7 +117,7 @@ final class SettingsController: NSObject, NSWindowDelegate {
         repoRootsField.font = .systemFont(ofSize: 12)
         repoRootsField.setAccessibilityLabel("Local repo roots")
         Views.add(repoRootsField, to: section, width: width)
-        saveRootsButton = ActionButton("Save") { [weak self] in self?.saveRepoRoots() }
+        let saveRootsButton = ActionButton("Save") { [weak self] in self?.saveRepoRoots() }
         saveRootsButton.setAccessibilityLabel("Save local repositories")
         section.addArrangedSubview(Views.row([saveRootsButton, rootsSavedLabel]))
 
@@ -138,7 +136,7 @@ final class SettingsController: NSObject, NSWindowDelegate {
         modelPopup.target = self
         modelPopup.action = #selector(modelChanged)
 
-        saveHarnessButton = ActionButton("Save") { [weak self] in self?.saveChoice() }
+        let saveHarnessButton = ActionButton("Save") { [weak self] in self?.saveChoice() }
         saveHarnessButton.setAccessibilityLabel("Save harness and model")
 
         let harnessLabel = Views.label(12, weight: .medium, color: .labelColor)
@@ -227,7 +225,7 @@ final class SettingsController: NSObject, NSWindowDelegate {
             harness: selectedHarnessId,
             preferred: state.saved.model
                 ?? (state.effective?.harness == selectedHarnessId ? state.effective?.selector : nil))
-        let reason = state.reason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let reason = state.reason?.trimmed ?? ""
         modelReasonLabel.stringValue = reason
         modelReasonLabel.isHidden = reason.isEmpty
         harnessSavedLabel.stringValue = ""

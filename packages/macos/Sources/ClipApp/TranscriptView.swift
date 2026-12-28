@@ -265,7 +265,6 @@ final class TranscriptView: NSScrollView, NSTextViewDelegate {
             onScroll()
         }
         let height = fittingHeight(width: max(contentSize.width, 1))
-        adjusting = true
         textView.setFrameSize(NSSize(width: max(contentSize.width, 1), height: max(height, contentSize.height)))
         guard contentSize.height > 0 else { return }
         var y = contentView.bounds.minY

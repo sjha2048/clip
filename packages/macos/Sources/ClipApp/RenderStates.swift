@@ -61,7 +61,7 @@ struct RenderStates {
         // The conversation window is dark in both appearances; Settings follows the system.
         for appearance in [("light", NSAppearance.Name.aqua), ("dark", NSAppearance.Name.darkAqua)] {
             NSApp.appearance = NSAppearance(named: appearance.1)
-            let hotKey = HotKeyController { _ in }
+            let hotKey = HotKeyController {}
             let settings = SettingsController(hotKey: hotKey)
             settings.updateModelState(Self.modelStateFixture())
             write(settings.snapshotView(), background: .windowBackgroundColor, margin: 0, "settings-\(appearance.0)")

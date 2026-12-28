@@ -423,7 +423,7 @@ final class QuestionCard: CardView, NSTextFieldDelegate {
                     value = picked.first.map(JSONValue.string)
                 }
             default:
-                let text = row.input?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let text = row.input?.stringValue.trimmed ?? ""
                 if field.type == "number", !text.isEmpty {
                     if let number = Double(text), number.isFinite {
                         value = .number(number)

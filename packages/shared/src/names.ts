@@ -1,7 +1,6 @@
 /**
  * Central place for product naming and identifiers.
  */
-export const APP_NAME = "clip";
 export const APP_DISPLAY_NAME = "clip";
 export const NATIVE_HOST_NAME = "dev.clip.host";
 export const STATE_DIR_NAME = ".clip";
@@ -25,9 +24,7 @@ export const ALLOWED_EXTENSION_IDS: readonly string[] = [
   ...(CWS_EXTENSION_ID ? [CWS_EXTENSION_ID] : []),
 ];
 
-/**
- * Default session key for Step 1 before URL/artifact binding lands in Step 2.
- */
+/** Session key when no page is bound. */
 export const DEFAULT_SESSION_KEY = "scratch";
 
 /**
