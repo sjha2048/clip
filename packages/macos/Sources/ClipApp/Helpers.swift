@@ -121,7 +121,7 @@ enum Helpers {
         }
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
-        let output = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        let output = String(decoding: data, as: UTF8.self).trimmed
         return (process.terminationStatus == 0, output)
     }
 }

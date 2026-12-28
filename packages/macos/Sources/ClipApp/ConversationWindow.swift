@@ -114,7 +114,6 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         self.daemon = daemon
         super.init()
         panel.contentView = view
-        panel.minSize = NSSize(width: 520, height: 136)
         panel.delegate = self
         panel.onEscape = { [weak self] in
             guard let self else { return }

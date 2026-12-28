@@ -68,19 +68,18 @@ final class HotKeyController {
     private(set) var status = Status.conflict("No shortcut is set.")
     private var hotKey: EventHotKeyRef?
     private var handler: EventHandlerRef?
-    private let onPress: (DispatchTime) -> Void
+    private let onPress: () -> Void
 
-    init(onPress: @escaping (DispatchTime) -> Void) {
+    init(onPress: @escaping () -> Void) {
         self.onPress = onPress
         var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
         InstallEventHandler(
             GetApplicationEventTarget(),
             { _, _, userData in
-                let received = DispatchTime.now()
                 guard let userData else { return OSStatus(eventNotHandledErr) }
                 let controller = Unmanaged<HotKeyController>.fromOpaque(userData).takeUnretainedValue()
                 // Carbon delivers application-target events on the main thread.
-                MainActor.assumeIsolated { controller.onPress(received) }
+                MainActor.assumeIsolated { controller.onPress() }
                 return noErr
             },
             1, &spec, Unmanaged.passUnretained(self).toOpaque(), &handler)
