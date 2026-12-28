@@ -15,7 +15,7 @@ import { userMessage } from "../src/conversations.ts";
 import { startDaemon, type StartDaemonResult } from "../src/daemon.ts";
 import { taskIdToUuid } from "../src/identity.ts";
 import { appendMemoryEntry, ensureArtifactMemory } from "../src/memory.ts";
-import { configPath, workspaceDir, memoryViewPath } from "../src/paths.ts";
+import { configPath, workspaceDir, memoryMarkdownPath, memoryViewPath } from "../src/paths.ts";
 import { setPinnedRepo } from "../src/pins.ts";
 import { OMP_BIN, ompEnv, serveModel, type ModelRequest } from "./fixtures/omp.ts";
 
@@ -323,6 +323,20 @@ function answer(window: Window, id: string, optionId: string): Promise<Conversat
   return window.reaches(id, from, "idle");
 }
 
+/** What `clip memory add decisions` sends from inside a session; settles once its card is shown. */
+async function propose(window: Window, id: string, text: string, rationale?: string): Promise<string> {
+  const { taskId } = window.states.get(id)!;
+  window.send({ type: "record_memory", taskId, entry: { kind: "decision", text, rationale } });
+  const card = () =>
+    window.states.get(id)!.requests.find((request) => request.kind === "decision" && request.text === text);
+  await window.until(() => card() !== undefined);
+  return card()!.id;
+}
+
+function open(window: Window, id: string, requestId: string): boolean {
+  return window.states.get(id)!.requests.some((request) => request.id === requestId);
+}
+
 describe("conversations", () => {
   test("a start is shown at once, then the approval is answered and the turn finishes", async () => {
     const { stateDir, start, log, received } = await setup();
@@ -363,6 +377,102 @@ describe("conversations", () => {
     expect(message).toStartWith("<clip-context>\n");
     expect(message).toContain("Ship on Friday");
     expect(message).toEndWith("</clip-context>\n\nAPPROVE rm\nplease");
+  });
+
+  test("a proposal waits beside an idle session, and saving it puts it in memory.md", async () => {
+    const { stateDir, start } = await setup();
+    const window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    const id = await window.start(task.taskId, "hello");
+    const file = memoryMarkdownPath(task.memoryId!, stateDir);
+
+    const decision = await propose(window, id, "Cap the cache", "Phones fill up");
+    expect(window.states.get(id)).toMatchObject({
+      status: "idle",
+      requests: [{ id: decision, kind: "decision", text: "Cap the cache", rationale: "Phones fill up" }],
+    });
+    const answered = { type: "conversation_answer", conversationId: id, requestId: decision } as const;
+    expect(await window.refused({ ...answered, optionId: "allow_once" })).toBe("Choose one of the options.");
+    window.send({ ...answered, optionId: "accept" });
+    await window.until(() => !open(window, id, decision));
+
+    expect(window.states.get(id)!.status).toBe("idle");
+    expect(fs.readFileSync(file, "utf8")).toContain("Cap the cache (Phones fill up)");
+    expect(await window.refused({ ...answered, decline: true })).toBe("That request is no longer open.");
+
+    // Decided by another client.
+    const next = await propose(window, id, "Sync on Wi-Fi only");
+    window.send({ type: "decide_decision", taskId: task.taskId, decisionId: next, decision: "reject" });
+    await window.until(() => !open(window, id, next));
+  });
+
+  test("a proposal holds up no turn and outlasts it, and discarding one writes nothing", async () => {
+    const { stateDir, start } = await setup();
+    const window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    const id = await window.start(task.taskId, "STREAM", "working");
+    const file = memoryMarkdownPath(task.memoryId!, stateDir);
+    const before = fs.readFileSync(file, "utf8");
+
+    const dropped = await propose(window, id, "Drop the old endpoint");
+    const kept = await propose(window, id, "Keep the old endpoint");
+    expect(window.states.get(id)!.status).toBe("working");
+    window.send({ type: "conversation_answer", conversationId: id, requestId: dropped, decline: true });
+    await window.until(() => !open(window, id, dropped));
+    expect(window.states.get(id)!.status).toBe("working");
+    expect(fs.readFileSync(file, "utf8")).toBe(before);
+
+    let from = window.messages.length;
+    window.send({ type: "conversation_stop", conversationId: id });
+    expect((await window.reaches(id, from, "stopped")).requests).toMatchObject([{ id: kept }]);
+
+    // What the agent asks comes first.
+    const waiting = await window.prompt(id, "APPROVE", "waiting");
+    expect(waiting.requests).toMatchObject([{ kind: "approval" }, { id: kept }]);
+    from = window.messages.length;
+    await answer(window, id, "allow_once");
+    expect((await window.reaches(id, from, "idle")).requests).toMatchObject([{ id: kept }]);
+  });
+
+  test("a proposal survives restarts and can be saved with no agent running", async () => {
+    const { stateDir, start, restart, log } = await setup();
+    let window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    const id = await window.start(task.taskId, "hello");
+    const decision = await propose(window, id, "Ship in May");
+
+    window = await restart();
+    window.send({ type: "conversation_open", conversationId: id });
+    expect((await window.next("conversation_opened")).state.requests).toMatchObject([{ id: decision }]);
+
+    window = await restart();
+    const processes = log("new").length + log("load").length;
+    window.send({ type: "conversation_answer", conversationId: id, requestId: decision, optionId: "accept" });
+    window.send({ type: "conversation_open", conversationId: id });
+    expect((await window.next("conversation_opened")).state.requests).toEqual([]);
+    expect(fs.readFileSync(memoryMarkdownPath(task.memoryId!, stateDir), "utf8")).toContain("Ship in May");
+    // Only opening it loaded the agent's session.
+    expect(log("new").length + log("load").length).toBe(processes + 1);
+  });
+
+  test("a proposal that draws on a removed source is hidden and cannot be saved", async () => {
+    const { start } = await setup();
+    const window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    const id = await window.start(task.taskId, "hello");
+    window.send({
+      type: "record_memory",
+      taskId: task.taskId,
+      entry: { kind: "decision", text: "From the ticket", evidenceUrl: "https://acme.atlassian.net/browse/APP-7" },
+    });
+    await window.until(() => window.states.get(id)!.requests.length === 1);
+    const decision = firstRequest(window, id).id;
+
+    window.send({ type: "revoke_source", sourceKey: "jira:APP-7" });
+    await window.until(() => !open(window, id, decision));
+    expect(
+      await window.refused({ type: "conversation_answer", conversationId: id, requestId: decision, optionId: "accept" }),
+    ).toBe("That request is no longer open.");
   });
 
   test("a question is filled in or declined", async () => {

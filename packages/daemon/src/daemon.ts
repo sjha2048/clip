@@ -212,12 +212,14 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<StartD
       case "decide_decision":
         void respond(sink, { taskId: msg.taskId }, () => {
           runtime.decideDecision(msg.taskId, msg.decisionId, msg.decision, msg.text);
+          conversations.publishTask(msg.taskId);
           return { type: "task_detail", ...runtime.getTaskDetail(msg.taskId) };
         });
         break;
       case "record_memory":
         void respond(sink, { taskId: msg.taskId }, () => {
           runtime.recordMemory(msg.taskId, msg.entry);
+          if (msg.entry.kind === "decision") conversations.publishTask(msg.taskId);
           return { type: "task_detail", ...runtime.getTaskDetail(msg.taskId) };
         });
         break;

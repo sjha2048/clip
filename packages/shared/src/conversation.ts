@@ -56,7 +56,12 @@ export type ConversationRequest =
       command?: string;
       options: Array<{ id: string; name: string; kind: string }>;
     }
-  | { id: string; kind: "question"; message: string; fields: QuestionField[] };
+  | { id: string; kind: "question"; message: string; fields: QuestionField[] }
+  /**
+   * A decision an agent proposed for the task, waiting for the user to save or discard it; `id` is
+   * the decision's. No turn waits for it, so it does not change the status.
+   */
+  | { id: string; kind: "decision"; text: string; rationale?: string };
 
 export interface QuestionField {
   name: string;

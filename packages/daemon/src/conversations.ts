@@ -45,6 +45,7 @@ const ACTIVE: Partial<Record<ConversationStatus, true>> = { starting: true, work
 const RUNNING_ELSEWHERE = "Another session on this page is still running";
 const IN_TERMINAL = "This session is open in your terminal.";
 const REMOVED = "Clip's access to this page was removed.";
+const NOT_OPEN = "That request is no longer open.";
 
 export type ConversationMessage = Extract<ClientMessage, { type: `conversation_${string}` }>;
 
@@ -63,6 +64,7 @@ interface Conversation {
   handingOver?: boolean;
   held?: string;
   model?: string;
+  /** What the agent asks. Proposed decisions stay on the task and are added to each state. */
   requests: ConversationRequest[];
   /** Clients that get the items. */
   viewers: Set<ClientSink>;
@@ -185,7 +187,16 @@ export class Conversations {
       }
       this.closeSession(conversation);
     }
+    // A proposal that drew on the source goes from the sessions that stay.
+    for (const conversation of this.live.values()) this.publish(conversation);
     this.refreshLists();
+  }
+
+  /** A decision was proposed or decided: the task's sessions show or drop its card. */
+  publishTask(taskId: string): void {
+    for (const conversation of this.live.values()) {
+      if (conversation.row.taskId === taskId) this.publish(conversation);
+    }
   }
 
   /** An agent of this task was shown more, through `clip recall`. */
@@ -326,8 +337,9 @@ export class Conversations {
   private answer(msg: Extract<ConversationMessage, { type: "conversation_answer" }>): void {
     const conversation = this.live.get(msg.conversationId);
     const request = conversation?.requests.find((open) => open.id === msg.requestId);
-    const session = conversation?.session;
-    if (!request || !session) throw new Error("That request is no longer open.");
+    if (!request) return this.decide(msg);
+    const session = conversation!.session;
+    if (!session) throw new Error(NOT_OPEN);
     if (request.kind === "approval") {
       if (msg.optionId === undefined) throw new Error("Choose one of the options.");
       session.approve(request.id, msg.optionId);
@@ -337,6 +349,19 @@ export class Conversations {
       if (!msg.values) throw new Error("Fill in the form, or decline it.");
       session.answer(request.id, msg.values);
     }
+  }
+
+  /** The user's verdict on a proposal. It is the task's, so no agent process is needed. */
+  private decide(msg: Extract<ConversationMessage, { type: "conversation_answer" }>): void {
+    const { conversationId, requestId, optionId, decline } = msg;
+    const row = this.live.get(conversationId)?.row ?? this.store.getConversation(conversationId);
+    const { runtime } = this.opts;
+    if (!row || !runtime.proposedDecisions(row.taskId).some((decision) => decision.id === requestId)) {
+      throw new Error(NOT_OPEN);
+    }
+    if (!decline && optionId !== "accept") throw new Error("Choose one of the options.");
+    runtime.decideDecision(row.taskId, requestId, decline ? "reject" : "accept");
+    this.publishTask(row.taskId);
   }
 
   private async stop(id: string): Promise<void> {
@@ -776,7 +801,10 @@ export class Conversations {
 
   private state({ row, model, held, requests }: Conversation): ConversationState {
     const { id: conversationId, taskId, title, agent, status, error } = row;
-    return { conversationId, taskId, title, agent, model, status, error, held, requests };
+    const proposals = this.opts.runtime
+      .proposedDecisions(taskId)
+      .map(({ id, text, rationale }): ConversationRequest => ({ id, kind: "decision", text, rationale }));
+    return { conversationId, taskId, title, agent, model, status, error, held, requests: [...requests, ...proposals] };
   }
 
   private push(conversation: Conversation, changes: ConversationItemChange[]): void {

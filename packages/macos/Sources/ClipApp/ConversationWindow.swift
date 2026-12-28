@@ -1242,6 +1242,8 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
                 let card = QuestionCard(request) { [weak self] answer in self?.answer(request.id, answer) }
                 newQuestion = card
                 entry = (card, false)
+            } else if request.kind == "decision" {
+                entry = (decisionCard(request), false)
             } else {
                 continue
             }
@@ -1267,6 +1269,15 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
             heading: command == nil ? "Allow this?" : "Run this command?", detail: command ?? title, note: note,
             options: options.map(\.name), numbered: numbered, stacked: false
         ) { [weak self] index in self?.answer(request.id, .option(options[index].id)) }
+    }
+
+    /// Never numbered: ⌘1…⌘9 answer what the agent waits for, and a proposal holds nothing up.
+    private func decisionCard(_ request: ConversationRequest) -> OptionsCard {
+        OptionsCard(
+            heading: "Save this decision?", detail: request.text,
+            note: request.rationale.flatMap { $0.isEmpty ? nil : $0 },
+            options: ["Save", "Discard"], numbered: false, stacked: false, prose: true
+        ) { [weak self] index in self?.answer(request.id, index == 0 ? .option("accept") : .decline) }
     }
 
     private func renderNotice() {
