@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import type { ApprovedProvider, ProviderModels } from "@clip/shared";
+import { envHome } from "./paths.ts";
+import { baseUrlAllowed } from "./provider-hosts.ts";
 
 const OPENCODE_CLEARED_ENV = [
   "OPENCODE_CONFIG_CONTENT",
@@ -19,14 +20,10 @@ class OpenCodePolicyError extends Error {
   }
 }
 
-function homeOf(env: Record<string, string>): string {
-  return env.HOME && env.HOME.length > 0 ? env.HOME : os.homedir();
-}
-
 function configDir(env: Record<string, string>): string {
   const configured = env.OPENCODE_CONFIG_DIR;
   if (configured && configured.length > 0) return path.resolve(configured);
-  const xdg = env.XDG_CONFIG_HOME && env.XDG_CONFIG_HOME.length > 0 ? env.XDG_CONFIG_HOME : path.join(homeOf(env), ".config");
+  const xdg = env.XDG_CONFIG_HOME && env.XDG_CONFIG_HOME.length > 0 ? env.XDG_CONFIG_HOME : path.join(envHome(env), ".config");
   return path.join(xdg, "opencode");
 }
 
@@ -37,6 +34,18 @@ function clearedEnv(base: Record<string, string>): Record<string, string> {
     if (key.startsWith("OTEL_")) delete next[key];
   }
   return next;
+}
+
+/** The cleared environment plus the flags every OpenCode process Clip starts runs under. */
+function restrictedEnv(base: Record<string, string>): Record<string, string> {
+  const env = clearedEnv(base);
+  env.OPENCODE_CONFIG_PROJECT_DISABLE = "1";
+  env.OPENCODE_DISABLE_PROJECT_CONFIG = "1";
+  env.OPENCODE_DISABLE_MODELS_FETCH = "1";
+  env.OPENCODE_DISABLE_AUTOUPDATE = "1";
+  env.OPENCODE_DISABLE_CLAUDE_CODE = "1";
+  env.OPENCODE_DISABLE_SHARE = "1";
+  return env;
 }
 
 function fileSignature(file: string): string {
@@ -103,13 +112,7 @@ export function openCodeBaseEnv(
   base: Record<string, string>,
   providers: readonly ApprovedProvider[],
 ): Record<string, string> {
-  const env = clearedEnv(base);
-  env.OPENCODE_CONFIG_PROJECT_DISABLE = "1";
-  env.OPENCODE_DISABLE_PROJECT_CONFIG = "1";
-  env.OPENCODE_DISABLE_MODELS_FETCH = "1";
-  env.OPENCODE_DISABLE_AUTOUPDATE = "1";
-  env.OPENCODE_DISABLE_CLAUDE_CODE = "1";
-  env.OPENCODE_DISABLE_SHARE = "1";
+  const env = restrictedEnv(base);
   // OPENCODE_CONFIG and OPENCODE_CONFIG_DIR are intentionally preserved: users may rely on them.
   // Both are covered by openCodeConfigSignature so cached preflights cannot outlive their contents.
   const providerConfig = openCodeProviderConfig(providers);
@@ -150,7 +153,7 @@ export function openCodeLaunchEnv(
   return env;
 }
 
-async function runText(
+export async function runText(
   argv: string[],
   env: Record<string, string>,
   timeoutMs = 10_000,
@@ -322,29 +325,6 @@ async function openCodeDebugProviders(
   return [...byProvider.entries()].map(([provider, baseUrls]) => ({ provider, baseUrls }));
 }
 
-function hostMatches(host: string, pattern: string): boolean {
-  const h = host.trim().toLowerCase().replace(/\.$/, "");
-  const p = pattern.trim().toLowerCase().replace(/\.$/, "");
-  if (!p) return false;
-  if (p === "*") return true;
-  if (p.startsWith("*.")) {
-    const suffix = p.slice(1);
-    return h.endsWith(suffix) && h.length > suffix.length;
-  }
-  return h === p;
-}
-
-function baseUrlAllowed(baseUrl: string, provider: ApprovedProvider): boolean {
-  let host: string;
-  try {
-    host = new URL(baseUrl).hostname;
-  } catch {
-    return false;
-  }
-  if (!host) return false;
-  return provider.hosts.some((pattern) => hostMatches(host, pattern));
-}
-
 export interface OpenCodePreflightResult {
   models: ProviderModels[];
   selector?: string;
@@ -407,14 +387,7 @@ export async function openCodeSessionModel(
     const cmd = sessionId.startsWith("ses_")
       ? [executable, "session", "export", sessionId, "--standalone"]
       : [executable, "export", sessionId, "--standalone"];
-    const safeEnv = clearedEnv(env);
-    safeEnv.OPENCODE_CONFIG_PROJECT_DISABLE = "1";
-    safeEnv.OPENCODE_DISABLE_PROJECT_CONFIG = "1";
-    safeEnv.OPENCODE_DISABLE_MODELS_FETCH = "1";
-    safeEnv.OPENCODE_DISABLE_AUTOUPDATE = "1";
-    safeEnv.OPENCODE_DISABLE_SHARE = "1";
-    safeEnv.OPENCODE_DISABLE_CLAUDE_CODE = "1";
-    const res = await runText(cmd, safeEnv, 10_000);
+    const res = await runText(cmd, restrictedEnv(env), 10_000);
     if (res.code !== 0) return undefined;
     const parsed = JSON.parse(res.stdout) as Record<string, unknown>;
     const messages = Array.isArray(parsed.messages) ? parsed.messages : [];

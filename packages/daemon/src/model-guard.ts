@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { ApprovedProvider } from "@clip/shared";
 import { ModelPolicyError } from "./model-policy.ts";
+import { statSignature } from "./paths.ts";
 
 const GUARD_VERSION = 1;
 
@@ -569,27 +570,7 @@ function harnessConfigSignature(harness: GuardHarness, env: Record<string, strin
     harness === "pi"
       ? [".pi/agent/models.json", ".pi/agent/settings.json", ".pi/agent/auth.json"]
       : [".omp/agent/models.yml", ".omp/agent/config.yml"];
-  return files
-    .map((rel) => {
-      const file = home ? `${home}/${rel}` : rel;
-      try {
-        const st = fs.statSync(file);
-        return `${file}:${st.size}:${st.mtimeMs}`;
-      } catch {
-        return `${file}:missing`;
-      }
-    })
-    .join("|");
-}
-
-function statSignature(file: string | undefined): string {
-  if (!file) return "";
-  try {
-    const st = fs.statSync(file);
-    return `${file}:${st.size}:${st.mtimeMs}`;
-  } catch {
-    return `${file}:missing`;
-  }
+  return files.map((rel) => statSignature(home ? `${home}/${rel}` : rel)).join("|");
 }
 
 /**
@@ -607,7 +588,7 @@ export function verifyGuard(opts: GuardProbeOptions): Promise<GuardProbeResult> 
     hash,
     opts.globalExtensions.join("|"),
     opts.expectSelector ?? "",
-    opts.ompConfigPath ? statSignature(opts.ompConfigPath) : "",
+    statSignature(opts.ompConfigPath),
     harnessConfigSignature(opts.harness, opts.env),
     opts.env.HOME ?? "",
     opts.env.XDG_CONFIG_HOME ?? "",

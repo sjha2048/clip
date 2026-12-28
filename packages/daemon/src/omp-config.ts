@@ -1,9 +1,9 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import type { ApprovedProvider } from "@clip/shared";
+import { envHome } from "./paths.ts";
 
-export const OMP_KNOWN_UNMANAGED_PROVIDERS = [
+const OMP_KNOWN_UNMANAGED_PROVIDERS = [
   "amazon-bedrock",
   "anthropic",
   "apple",
@@ -38,9 +38,8 @@ export const OMP_KNOWN_UNMANAGED_PROVIDERS = [
   "zai",
 ];
 
-export function ompConfiguredProviderIds(env: Record<string, string>): string[] {
-  const home = env.HOME && env.HOME.length > 0 ? env.HOME : os.homedir();
-  const file = path.join(home, ".omp", "agent", "models.yml");
+function ompConfiguredProviderIds(env: Record<string, string>): string[] {
+  const file = path.join(envHome(env), ".omp", "agent", "models.yml");
   let raw = "";
   try {
     raw = fs.readFileSync(file, "utf8");
@@ -72,7 +71,7 @@ function ompDisabledProviders(
   );
 }
 
-function yamlString(value: string): string {
+export function yamlString(value: string): string {
   return JSON.stringify(value);
 }
 

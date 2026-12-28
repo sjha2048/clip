@@ -1,5 +1,4 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import type { ApprovedProvider, DroppedExtension } from "@clip/shared";
 import { loadAllowedExtensions } from "./config.ts";
@@ -14,7 +13,8 @@ import {
   type ModelSelection,
 } from "./model-policy.ts";
 import { requireVerifiedGuard, writeGuard, type GuardHarness } from "./model-guard.ts";
-import { OMP_KNOWN_UNMANAGED_PROVIDERS, ompConfiguredProviderIds } from "./omp-config.ts";
+import { buildOmpListingConfig, yamlString } from "./omp-config.ts";
+import { envHome, isFile } from "./paths.ts";
 import {
   openCodeConfigSignature,
   openCodeLaunchEnv,
@@ -64,18 +64,6 @@ export interface PrepareModelLaunchOptions extends ModelPolicyOptions {
   testOnlyUnrestricted?: boolean;
 }
 
-function homeOf(env: Record<string, string>): string {
-  return env.HOME && env.HOME.length > 0 ? env.HOME : os.homedir();
-}
-
-function fileExists(file: string): boolean {
-  try {
-    return fs.statSync(file).isFile();
-  } catch {
-    return false;
-  }
-}
-
 function readJsonFile(file: string): Record<string, unknown> | undefined {
   try {
     return JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
@@ -104,14 +92,14 @@ function extensionEntriesFromPath(target: string): { entries: string[]; name: st
       if (typeof item === "string" && item.length > 0) declared.push(path.resolve(target, item));
     }
   }
-  if (declared.length > 0) return { entries: declared.filter(fileExists), name: pkgName };
+  if (declared.length > 0) return { entries: declared.filter(isFile), name: pkgName };
   for (const candidate of ["index.ts", "index.js", "index.mjs", "index.cjs"]) {
     const full = path.join(target, candidate);
-    if (fileExists(full)) return { entries: [full], name: pkgName };
+    if (isFile(full)) return { entries: [full], name: pkgName };
   }
   if (typeof pkg?.main === "string") {
     const main = path.resolve(target, pkg.main);
-    if (fileExists(main)) return { entries: [main], name: pkgName };
+    if (isFile(main)) return { entries: [main], name: pkgName };
   }
   return { entries: [], name: pkgName };
 }
@@ -226,30 +214,39 @@ function pushCandidate(
   }
 }
 
+/** Every non-hidden entry of an extensions directory, in name order. */
+function scanExtensionDir(
+  dir: string,
+  allowed: ExtensionAllowlist,
+  out: { loaded: string[]; dropped: DroppedExtension[] },
+  seen: Set<string>,
+): void {
+  let names: string[];
+  try {
+    names = fs.readdirSync(dir).sort();
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    if (name.startsWith(".")) continue;
+    pushCandidate(path.join(dir, name), allowed, out, seen, name);
+  }
+}
+
 /** Global extensions/packages only. Project-level directories are never scanned. */
 export function discoverGlobalExtensions(
   harness: string,
   env: Record<string, string>,
   allowedExtensions: readonly string[] = [],
 ): ExtensionDiscovery {
-  const home = homeOf(env);
+  const home = envHome(env);
   const allowed = normalizeExtensionAllowlist(allowedExtensions, home);
   const out: ExtensionDiscovery = { loaded: [], dropped: [] };
   const seen = new Set<string>();
 
   if (harness === "pi") {
     const agentDir = path.join(home, ".pi", "agent");
-    const extDir = path.join(agentDir, "extensions");
-    let names: string[] = [];
-    try {
-      names = fs.readdirSync(extDir).sort();
-    } catch {
-      names = [];
-    }
-    for (const name of names) {
-      if (name.startsWith(".")) continue;
-      pushCandidate(path.join(extDir, name), allowed, out, seen, name);
-    }
+    scanExtensionDir(path.join(agentDir, "extensions"), allowed, out, seen);
 
     const settings = readJsonFile(path.join(agentDir, "settings.json"));
     if (settings && Array.isArray(settings.extensions)) {
@@ -287,17 +284,7 @@ export function discoverGlobalExtensions(
     }
   } else if (harness === "omp") {
     const agentDir = path.join(home, ".omp", "agent");
-    const extDir = path.join(agentDir, "extensions");
-    let names: string[] = [];
-    try {
-      names = fs.readdirSync(extDir).sort();
-    } catch {
-      names = [];
-    }
-    for (const name of names) {
-      if (name.startsWith(".")) continue;
-      pushCandidate(path.join(extDir, name), allowed, out, seen, name);
-    }
+    scanExtensionDir(path.join(agentDir, "extensions"), allowed, out, seen);
     for (const raw of readYamlStringList(path.join(agentDir, "config.yml"), "extensions")) {
       if (!raw.trim()) continue;
       const target = raw.startsWith("~/") ? path.join(home, raw.slice(2)) : path.resolve(agentDir, raw);
@@ -307,20 +294,12 @@ export function discoverGlobalExtensions(
   return out;
 }
 
-function yamlString(value: string): string {
-  return JSON.stringify(value);
-}
-
 function writeOmpPolicy(
   stateDir: string,
   selection: ModelSelection,
   providers: ApprovedProvider[],
   env: Record<string, string>,
 ): string {
-  const approvedIds = new Set(providers.map((p) => p.id));
-  const configured = ompConfiguredProviderIds(env);
-  const disabled = [...new Set([...OMP_KNOWN_UNMANAGED_PROVIDERS, ...configured])].filter((id) => !approvedIds.has(id));
-  const enabled = providers.map((p) => yamlString(`${p.id}/*`));
   const roleNames = [
     "default",
     "smol",
@@ -335,11 +314,8 @@ function writeOmpPolicy(
     "advisor",
     "judge",
   ];
+  // The listing config supplies disabledProviders and enabledModels.
   const lines = [
-    "disabledProviders:",
-    ...(disabled.length > 0 ? disabled.map((id) => `  - ${yamlString(id)}`) : ["  []"]),
-    "enabledModels:",
-    ...(enabled.length > 0 ? enabled.map((id) => `  - ${id}`) : ["  []"]),
     "models:",
     "  offline: true",
     "  noJudge: true",
@@ -355,7 +331,7 @@ function writeOmpPolicy(
   const dir = path.join(stateDir, "guards");
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const file = path.join(dir, "omp-policy.yml");
-  const next = `${lines.join("\n")}\n`;
+  const next = `${buildOmpListingConfig(providers, env)}${lines.join("\n")}\n`;
   // Avoid changing mtime when the content is unchanged, so a running session's files are stable.
   try {
     if (fs.readFileSync(file, "utf8") === next) return file;
@@ -495,10 +471,9 @@ export async function prepareModelLaunch(opts: PrepareModelLaunchOptions): Promi
   // The guard is listed first, then allowlisted user extensions.
   const extensionFlags = [guardPath, ...extensions.loaded].flatMap((entry) => ["-e", entry]);
   if (harness === "omp") {
-    const overlay = ompOverlay ?? writeOmpPolicy(opts.stateDir, selection, selection.approvedProviders, launchBaseEnv);
     args = [
       "--config",
-      overlay,
+      ompOverlay!,
       "--no-extensions",
       ...extensionFlags,
       "--offline",

@@ -6,6 +6,30 @@ import { STATE_DIR_ENV, STATE_DIR_NAME } from "@clip/shared";
 /** Running from a `bun build --compile` binary, where source files and `bun` are unavailable. */
 export const IS_COMPILED = import.meta.dir.startsWith("/$bunfs");
 
+/** The home directory a harness sees: `HOME` from its environment, else the user's. */
+export function envHome(env?: Record<string, string>): string {
+  return env?.HOME && env.HOME.length > 0 ? env.HOME : os.homedir();
+}
+
+export function isFile(file: string): boolean {
+  try {
+    return fs.statSync(file).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/** Path, size and mtime of a file, for cache keys that must change when it does. */
+export function statSignature(file: string | undefined): string {
+  if (!file) return "";
+  try {
+    const st = fs.statSync(file);
+    return `${file}:${st.size}:${st.mtimeMs}`;
+  } catch {
+    return `${file}:missing`;
+  }
+}
+
 export function getStateDir(override?: string): string {
   const fromEnv = process.env[STATE_DIR_ENV];
   if (override && override.length > 0) return path.resolve(override);
