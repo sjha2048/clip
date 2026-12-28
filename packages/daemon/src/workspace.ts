@@ -6,7 +6,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { keyToSessionId, type DurableTask, type RepoRef, type SourceSnapshot } from "@clip/shared";
+import { keyToSessionId, type DurableTask, type SourceSnapshot } from "@clip/shared";
 import { buildBrief } from "./brief.ts";
 import { writeArtifactContext } from "./context.ts";
 import { artifactDirId, privateDirId } from "./identity.ts";
@@ -52,7 +52,7 @@ interface PrWorktreeInput {
   signal?: AbortSignal;
 }
 
-/** The worktree ID the terminal and conversations share, so a PR has one worktree. */
+/** The worktree ID the terminal overlay used too, so the worktrees it made are still the ones found. */
 function prWorktreeId({ stateDir, scopedKey, repoRoot, env, signal }: PrWorktreeInput): Promise<string> {
   return resolveWorktreeSessionId({
     stateDir,
@@ -62,22 +62,6 @@ function prWorktreeId({ stateDir, scopedKey, repoRoot, env, signal }: PrWorktree
     env,
     signal,
   });
-}
-
-export async function ensureScopedPrWorktree(
-  input: PrWorktreeInput & { repo: RepoRef; prNumber: number },
-): Promise<{ worktree: EnsurePrWorktreeResult; worktreeId: string }> {
-  const worktreeId = await prWorktreeId(input);
-  const worktree = await ensurePrWorktree({
-    stateDir: input.stateDir,
-    sessionId: worktreeId,
-    repoRoot: input.repoRoot,
-    prNumber: input.prNumber,
-    repo: input.repo,
-    env: input.env,
-    signal: input.signal,
-  });
-  return { worktree, worktreeId };
 }
 
 /** The item's memory without revoked entries, including what only the side panel saved. */
@@ -149,15 +133,16 @@ export async function prepareWorkspace(input: {
   let worktree: EnsurePrWorktreeResult | undefined;
   let worktreeId: string | undefined;
   if (!cwd && pr && repoRoot) {
-    ({ worktree, worktreeId } = await ensureScopedPrWorktree({
+    worktreeId = await prWorktreeId({ stateDir, scopedKey: task.scopedKey, repoRoot, env: shellEnv, signal });
+    worktree = await ensurePrWorktree({
       stateDir,
-      scopedKey: task.scopedKey,
+      sessionId: worktreeId,
       repoRoot,
-      repo: pr.repo,
       prNumber: pr.number,
+      repo: pr.repo,
       env: shellEnv,
       signal,
-    }));
+    });
     cwd = worktree.path;
   }
   cwd ??= repoRoot;
@@ -176,6 +161,9 @@ export async function prepareWorkspace(input: {
 
   // Asked again: access may have been removed while git was working.
   const revoked = store.revocations()([task.scopedKey]);
+  // The terminal overlay of earlier versions wrote the page into this folder, and a page removed
+  // back then may still have it.
+  if (revoked && cwd === ownFolder) fs.rmSync(path.join(cwd, "context.md"), { force: true });
   // Nothing that names a revoked page: titles and addresses can hold its content.
   const snapshot: SourceSnapshot = revoked
     ? {
@@ -185,8 +173,6 @@ export async function prepareWorkspace(input: {
         capturedAt: input.snapshot.capturedAt,
       }
     : input.snapshot;
-  // The terminal writes a context.md into this folder.
-  if (revoked && cwd === ownFolder) fs.rmSync(path.join(cwd, "context.md"), { force: true });
   const url = revoked ? undefined : (snapshot.url ?? task.returnUrl);
   const title = revoked ? undefined : (snapshot.title ?? task.label);
 
@@ -277,7 +263,10 @@ export async function prepareWorkspace(input: {
   // Saved on the task so revoking any of these reaches it, and what the agent records keeps them.
   const stored = store.getTask(task.taskId);
   if (stored) {
-    stored.exposedSources = [...new Set([...(stored.exposedSources ?? []), ...sources])];
+    // Removed sources leave the set, so what a session saves from now on is not hidden along with
+    // them. The sessions that had seen one are closed by the removal.
+    const removed = store.revocations();
+    stored.exposedSources = [...new Set([...(stored.exposedSources ?? []), ...sources])].filter((key) => !removed([key]));
     stored.repoRoot = repoRoot ?? stored.repoRoot;
     store.upsertTask(stored);
   }

@@ -30,9 +30,7 @@ import {
 import { installedHarnesses } from "./model-policy.ts";
 import { writeArtifactContext } from "./context.ts";
 import { fetchPrThreads } from "./github.ts";
-import { RUN_KEY_PREFIX, type TerminalHost, type TerminalSpec } from "./harness/index.ts";
-import { taskIdToOpenCodeSessionId, taskIdToUuid } from "./harness/pty-adapters.ts";
-import { artifactDirId, siblingKey } from "./identity.ts";
+import { artifactDirId, siblingKey, taskIdToOpenCodeSessionId, taskIdToUuid } from "./identity.ts";
 import { ensureCliLauncher } from "./install-host.ts";
 import { recordVisitAndComputeDelta, terminalId, writeMemoryView } from "./memory.ts";
 import { binDir, ensureDir, prWorktreePath, workspaceDir } from "./paths.ts";
@@ -91,20 +89,26 @@ interface ManagedSession {
   disposed: boolean;
 }
 
-type SpawnSpec = TerminalSpec &
-  Pick<
-    ManagedSession,
-    | "cols"
-    | "rows"
-    | "repoRoot"
-    | "worktreePath"
-    | "contextFile"
-    | "memoryFile"
-    | "deltaFile"
-    | "workstream"
-    | "artifact"
-    | "context"
-  >;
+type SpawnSpec = Pick<
+  ManagedSession,
+  | "key"
+  | "sessionId"
+  | "harness"
+  | "provider"
+  | "model"
+  | "modelSelector"
+  | "cwd"
+  | "cols"
+  | "rows"
+  | "repoRoot"
+  | "worktreePath"
+  | "contextFile"
+  | "memoryFile"
+  | "deltaFile"
+  | "workstream"
+  | "artifact"
+  | "context"
+> & { command: string[]; env: Record<string, string> };
 
 const REPLAYED_DEC_MODES = [1000, 1002, 1003, 1004, 1006, 1007, 2004] as const;
 
@@ -189,7 +193,7 @@ export function chunkUtf8(str: string, maxBytes: number): string[] {
   return chunks;
 }
 
-export class SessionManager implements TerminalHost {
+export class SessionManager {
   private readonly stateDir: string;
   private readonly injectedHarness?: HarnessConfig;
   private readonly modelLaunch?: HarnessLaunchOverrides;
@@ -704,9 +708,6 @@ export class SessionManager implements TerminalHost {
       }
     }
 
-    // Task runs are started by the runtime; attaching must never start another one.
-    if (key.startsWith(RUN_KEY_PREFIX)) throw new Error("That run is no longer in a terminal.");
-
     if (existing) {
       this.disposeSession(existing);
       if (this.sessions.get(key) === existing) {
@@ -873,7 +874,7 @@ export class SessionManager implements TerminalHost {
         command: built.command,
         env,
       },
-      { sink: this.launchSinks.get(key) === sink ? sink : undefined },
+      this.launchSinks.get(key) === sink ? sink : undefined,
     );
     return true;
     } finally {
@@ -881,16 +882,9 @@ export class SessionManager implements TerminalHost {
     }
   }
 
-  startTerminal(spec: TerminalSpec, onExit: (code: number) => void): void {
-    this.spawnSession(
-      { ...spec, cols: 120, rows: 36, env: { ...spec.env, TERM: "xterm-256color", COLORTERM: "truecolor" } },
-      { onExit },
-    );
-  }
-
   private spawnSession(
     { command, env, ...info }: SpawnSpec,
-    { sink, onExit }: { sink?: ClientSink; onExit?: (code: number) => void },
+    sink?: ClientSink,
   ): void {
     const { key, cols, rows, cwd } = info;
     const headless = new Terminal({
@@ -978,9 +972,6 @@ export class SessionManager implements TerminalHost {
             safeSend(subscriber, exitMsg);
           }
         }
-        // A finished run's terminal is never joined again, so release its scrollback.
-        if (key.startsWith(RUN_KEY_PREFIX) && this.sessions.get(key) === session) this.kill(key);
-        onExit?.(code);
       })
       .catch(() => {
         session.alive = false;
@@ -1054,10 +1045,6 @@ export class SessionManager implements TerminalHost {
     const session = this.sessions.get(key);
     if (!session) return;
     this.sessions.delete(key);
-    if (session.alive && key.startsWith(RUN_KEY_PREFIX)) {
-      // Disposal silences the terminal, and `clip attach` waits for this message to return.
-      for (const subscriber of session.sinks) safeSend(subscriber, { type: "exit", key, code: 130 });
-    }
     this.disposeSession(session);
   }
 

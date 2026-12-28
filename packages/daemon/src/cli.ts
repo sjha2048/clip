@@ -10,7 +10,6 @@ import {
 import { enqueueApproval, loadApprovals, taskApprovalKey } from "./approvals.ts";
 import { installHost, parseInstallHostArgs, uninstallHost } from "./install-host.ts";
 import { fetchPrThreads } from "./github.ts";
-import { RUN_KEY_PREFIX } from "./harness/index.ts";
 import { artifactDirId, keyProfile, linkedKey, siblingKey } from "./identity.ts";
 import { recallView } from "./recall.ts";
 import { ClipStore } from "./store.ts";
@@ -80,7 +79,6 @@ Usage:
                                                    Queue a PR comment for user approval
   clip draft push [--branch <name>]                Queue a git push from this worktree for approval
   clip approvals                                   List pending/decided outbound approvals
-  clip attach <run-id>                             Join a task running in terminal mode (Ctrl+] leaves it running)
   clip revoke <page-url>                           Stop using a page's saved content in any task
   clip restore <page-url>                          Allow a revoked page again`);
 }
@@ -129,53 +127,6 @@ async function askDaemon(stateDir: string, message: ClientMessage): Promise<Serv
   try {
     return await promise;
   } finally {
-    socket.end();
-  }
-}
-
-/** Join a run's terminal. Ctrl+] leaves it running. */
-async function attachToRun(stateDir: string, runId: string): Promise<void> {
-  const key = `${RUN_KEY_PREFIX}${runId}`;
-  const { promise, resolve, reject } = Promise.withResolvers<void>();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  const socket = await Bun.connect({
-    unix: socketPath(stateDir),
-    socket: {
-      data(_s, chunk) {
-        buffer += decoder.decode(chunk, { stream: true });
-        for (let end = buffer.indexOf("\n"); end !== -1; end = buffer.indexOf("\n")) {
-          const message: unknown = JSON.parse(buffer.slice(0, end));
-          buffer = buffer.slice(end + 1);
-          if (!isServerMessage(message)) continue;
-          if (message.type === "out") process.stdout.write(message.data);
-          else if (message.type === "exit") resolve();
-          else if (message.type === "error") reject(new Error(message.message));
-        }
-      },
-      close: () => resolve(),
-      error: (_s, error) => reject(error),
-    },
-  });
-  const send = (message: ClientMessage) => socket.write(`${JSON.stringify(message)}\n`);
-  const size = () => ({ cols: process.stdout.columns ?? 120, rows: process.stdout.rows ?? 36 });
-  const onInput = (data: Buffer) => {
-    if (data.length === 1 && data[0] === 0x1d) resolve();
-    else send({ type: "input", key, data: data.toString("utf8") });
-  };
-  const onResize = () => send({ type: "resize", key, ...size() });
-
-  if (process.stdin.isTTY) process.stdin.setRawMode(true);
-  process.stdin.on("data", onInput);
-  process.stdout.on("resize", onResize);
-  try {
-    send({ type: "attach", key, ...size() });
-    await promise;
-  } finally {
-    process.stdin.off("data", onInput);
-    process.stdout.off("resize", onResize);
-    if (process.stdin.isTTY) process.stdin.setRawMode(false);
-    process.stdin.pause();
     socket.end();
   }
 }
@@ -271,9 +222,8 @@ function resolveCurrentArtifact(stateDir: string): {
 export async function main(args: string[]): Promise<void> {
   const cmd = args[0];
   const stateDir = getStateDir();
-  // Set only inside a background run started by the daemon.
+  // Set when the session belongs to a task.
   const taskId = process.env.CLIP_TASK_ID;
-  const runId = process.env.CLIP_RUN_ID;
   const approvalKey = taskId ? taskApprovalKey(taskId) : process.env.CLIP_ARTIFACT_KEY || "scratch";
 
   if (!cmd || cmd === "-h" || cmd === "--help" || cmd === "help") {
@@ -322,15 +272,6 @@ export async function main(args: string[]): Promise<void> {
         ? `Clip will leave ${sourceKey} out of everything it sends from now on.`
         : `Clip can use ${sourceKey} again.`,
     );
-    return;
-  }
-
-  if (cmd === "attach") {
-    if (!args[1]) {
-      console.error("Usage: clip attach <run-id>");
-      process.exit(2);
-    }
-    await attachToRun(stateDir, args[1]);
     return;
   }
 
@@ -415,7 +356,7 @@ export async function main(args: string[]): Promise<void> {
               evidenceExcerpt: getFlag(args, "--evidence-excerpt"),
             };
           }
-          await askDaemon(stateDir, { type: "record_memory", taskId, runId, entry });
+          await askDaemon(stateDir, { type: "record_memory", taskId, entry });
           console.log(entry.kind === "decision" ? "Saved as a proposal for the user to confirm." : "Saved.");
           return;
         }
@@ -439,7 +380,7 @@ export async function main(args: string[]): Promise<void> {
           reason,
           retryCondition: getFlag(args, "--retry-when"),
         };
-        await askDaemon(stateDir, { type: "record_memory", taskId, runId, entry });
+        await askDaemon(stateDir, { type: "record_memory", taskId, entry });
         console.log("Failed attempt saved.");
         return;
       }
@@ -463,7 +404,7 @@ export async function main(args: string[]): Promise<void> {
         denyRevoked();
         if (taskId) {
           const note: MemoryEntryInput = { kind: "note", section: "dismissed", text: entry };
-          await askDaemon(stateDir, { type: "record_memory", taskId, runId, entry: note });
+          await askDaemon(stateDir, { type: "record_memory", taskId, entry: note });
           console.log("Dismissed finding saved.");
           return;
         }
@@ -689,7 +630,6 @@ export async function main(args: string[]): Promise<void> {
         const item = enqueueApproval(stateDir, {
           key: approvalKey,
           taskId,
-          runId,
           kind: "pr-reply",
           summary: `Reply on ${pr.repo}#${pr.number} (comment ${commentId})${suffix}`,
           payload: {
@@ -725,7 +665,6 @@ export async function main(args: string[]): Promise<void> {
         const item = enqueueApproval(stateDir, {
           key: approvalKey,
           taskId,
-          runId,
           kind: "pr-comment",
           summary: `Comment on ${loc}`,
           payload: {
@@ -774,7 +713,6 @@ export async function main(args: string[]): Promise<void> {
         const item = enqueueApproval(stateDir, {
           key: approvalKey,
           taskId,
-          runId,
           kind: "git-push",
           summary: `Push ${st.headSha} to origin/${targetBranch}`,
           payload: {

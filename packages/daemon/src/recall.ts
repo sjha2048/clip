@@ -42,7 +42,7 @@ export function recallView(
   return (source, content) => {
     const [dir, file] = source.split("/") as [string, string];
     if (dir === "workstream") return only?.keys && file !== `${only.workstreamId}.md` ? null : content;
-    // Files written for one background run repeat page text that belongs to other items.
+    // Files written for one task's sessions repeat page text that belongs to other items.
     if (dir.startsWith("clip-task-")) return null;
     const owner = dirOwner(stateDir, dir);
     if (owner && access.revoked([owner])) return null;

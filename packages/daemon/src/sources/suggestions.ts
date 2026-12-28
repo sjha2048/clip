@@ -1,4 +1,4 @@
-import type { ActionSuggestion, ArtifactKind, ChangeEntry, DurableTask } from "@clip/shared";
+import type { ActionSuggestion, ArtifactKind, ChangeEntry } from "@clip/shared";
 import { hashText } from "./capture.ts";
 import type { StructuredFields, SuggestionContext } from "./types.ts";
 
@@ -55,7 +55,6 @@ export function suggestActions(ctx: SuggestionContext): ActionSuggestion[] {
     label: string,
     prompt: string,
     groundedIn: string[],
-    extra?: Pick<ActionSuggestion, "targetTaskId">,
   ) => {
     out.push({
       id: `sug-${hashText(`${artifact.key}\u0000${kind}\u0000${label}\u0000${prompt}`)}`,
@@ -64,7 +63,6 @@ export function suggestActions(ctx: SuggestionContext): ActionSuggestion[] {
       promptTemplate: `${prompt}${scopeNote}`,
       groundedIn,
       partial: partial || undefined,
-      ...extra,
     });
   };
 
@@ -142,18 +140,6 @@ export function suggestActions(ctx: SuggestionContext): ActionSuggestion[] {
   // Reserved slots: these stay visible even when stronger suggestions exist.
   const reserved: ActionSuggestion[] = [];
   const main = out.splice(0);
-
-  const sibling = runningSibling(ctx);
-  if (sibling) {
-    add(
-      "continue",
-      `Continue: ${short(sibling.objective ?? sibling.focus?.label ?? sibling.label)}`,
-      "Continue the earlier run.",
-      [`task:${sibling.taskId}`],
-      { targetTaskId: sibling.taskId },
-    );
-    reserved.push(out.pop()!);
-  }
 
   if (artifact.kind !== "scratch" && !snapshot.selection && partial) {
     const blind = !hasContent;
@@ -234,15 +220,4 @@ function addChangeSuggestions(
       ids(other),
     );
   }
-}
-
-/** A running task on the same page but a different focus. */
-function runningSibling(ctx: SuggestionContext): DurableTask | undefined {
-  const { artifact, task } = ctx;
-  return ctx.siblingTasks?.find(
-    (s) =>
-      !!s.activeRunId &&
-      s.taskId !== task?.taskId &&
-      (s.focus?.id !== artifact.focus?.id || s.artifactKey !== artifact.key),
-  );
 }

@@ -22,7 +22,6 @@ import type {
   MenuStatus,
   RecallResultItem,
   SourceSnapshot,
-  TaskRun,
 } from "./tasks.ts";
 
 /** What the browser companion read from one tab. */
@@ -177,9 +176,8 @@ export interface OutboundActionPayload {
 export interface PendingApproval {
   id: string;
   key: string;
-  /** Task and run that drafted the action, when it came from a background run. */
+  /** Task of the session that drafted the action, when it belongs to one. */
   taskId?: string;
-  runId?: string;
   kind: OutboundActionKind;
   summary: string;
   payload: OutboundActionPayload;
@@ -411,10 +409,9 @@ export type ClientMessage =
       text?: string;
     }
   | {
-      /** Sent by the `clip` CLI from inside an authorized run. */
+      /** Sent by the `clip` CLI from inside a task's session. */
       type: "record_memory";
       taskId: string;
-      runId?: string;
       entry: MemoryEntryInput;
     }
   | {
@@ -424,30 +421,6 @@ export type ClientMessage =
   | {
       type: "restore_source";
       sourceKey: string;
-    }
-  | {
-      type: "submit_prompt";
-      submissionId: string;
-      taskId: string;
-      prompt: string;
-      /** Optional override to continue an existing task or spawn a focus-scoped task. */
-      continueTaskId?: string;
-      harness?: string;
-      mode?: "rpc" | "pty";
-      /** Optional snapshot captured at invocation time so stale tab switches cannot leak. */
-      snapshot?: SourceSnapshot;
-    }
-  | {
-      type: "answer_request";
-      taskId: string;
-      runId: string;
-      requestId: string;
-      answer: string;
-    }
-  | {
-      type: "cancel_run";
-      taskId: string;
-      runId: string;
     }
   | {
       type: "menu_status";
@@ -471,50 +444,6 @@ export type ClientMessage =
       limit?: number;
       /** Restrict results to the task and its explicitly linked sources (used by agents). */
       linkedOnly?: boolean;
-    }
-  | {
-      type: "pty_attach";
-      taskId: string;
-      cols: number;
-      rows: number;
-      prompt?: string;
-      harness?: string;
-      cwd?: string;
-      url?: string;
-      title?: string;
-      clipboardText?: string;
-    }
-  | {
-      type: "pty_detach";
-      taskId: string;
-    }
-  | {
-      type: "pty_input";
-      taskId: string;
-      data: string;
-      encoding?: "utf8" | "base64";
-    }
-  | {
-      type: "pty_resize";
-      taskId: string;
-      cols: number;
-      rows: number;
-    }
-  | {
-      type: "pty_kill";
-      taskId: string;
-    }
-  | {
-      type: "pty_list";
-    }
-  | {
-      type: "pty_event";
-      taskId: string;
-      nonce: string;
-      event: PtyEventName;
-      requestId?: string;
-      sessionId?: string;
-      parentId?: string;
     }
   | {
       type: "conversation_start";
@@ -565,35 +494,6 @@ export type ClientMessage =
   | {
       type: "ping";
     };
-
-export type PtySessionState = "running" | "idle" | "exited";
-
-export type PtyActivity =
-  | "working"
-  | "permission"
-  | "question"
-  | "finished"
-  | "failed"
-  | "interrupted";
-
-export type PtyEventName = PtyActivity | "resolved" | "session_created";
-
-export interface PtySessionInfo {
-  taskId: string;
-  title: string;
-  url?: string;
-  harness: string;
-  provider?: string;
-  model?: string;
-  modelSelector?: string;
-  cwd: string;
-  repoRoot?: string;
-  state: PtySessionState;
-  activity?: PtyActivity;
-  exitCode: number | null;
-  createdAt: number;
-  lastActivityAt: number;
-}
 
 export type ServerMessage =
   | {
@@ -654,7 +554,6 @@ export type ServerMessage =
       conversationId?: string;
       /** Identify the request that failed, so a client never blames another one. */
       invocationId?: string;
-      submissionId?: string;
       taskId?: string;
     }
   | {
@@ -672,24 +571,12 @@ export type ServerMessage =
       result: InvocationResult;
     }
   | {
-      type: "run_accepted";
-      submissionId: string;
-      taskId: string;
-      run: TaskRun;
-    }
-  | {
-      type: "run_updated";
-      taskId: string;
-      run: TaskRun;
-    }
-  | {
       type: "menu_status";
       status: MenuStatus;
     }
   | {
       type: "task_detail";
       task: DurableTask;
-      runs: TaskRun[];
     }
   | {
       type: "notification";
@@ -699,32 +586,6 @@ export type ServerMessage =
       type: "recall_results";
       query: string;
       results: RecallResultItem[];
-    }
-  | {
-      type: "pty_output";
-      taskId: string;
-      data: string;
-      replay?: boolean;
-    }
-  | {
-      type: "pty_status";
-      taskId: string;
-      state: PtySessionState;
-      activity?: PtyActivity;
-      exitCode?: number | null;
-      harness?: string;
-      provider?: string;
-      model?: string;
-      modelSelector?: string;
-      cwd?: string;
-      repoRoot?: string;
-      title?: string;
-      url?: string;
-      lastActivityAt?: number;
-    }
-  | {
-      type: "pty_sessions";
-      sessions: PtySessionInfo[];
     }
   | {
       type: "conversation_opened";
@@ -888,23 +749,6 @@ export function isClientMessage(value: unknown): value is ClientMessage {
     case "acknowledge_changes":
     case "get_task":
       return typeof v.taskId === "string" && v.taskId.length > 0;
-    case "submit_prompt":
-      return (
-        typeof v.submissionId === "string" &&
-        v.submissionId.length > 0 &&
-        typeof v.taskId === "string" &&
-        v.taskId.length > 0 &&
-        typeof v.prompt === "string"
-      );
-    case "answer_request":
-      return (
-        typeof v.taskId === "string" &&
-        typeof v.runId === "string" &&
-        typeof v.requestId === "string" &&
-        typeof v.answer === "string"
-      );
-    case "cancel_run":
-      return typeof v.taskId === "string" && typeof v.runId === "string";
     case "companion_hello":
       return typeof v.profile === "string" && v.profile.length > 0;
     case "capture_result":
@@ -958,61 +802,6 @@ export function isClientMessage(value: unknown): value is ClientMessage {
           v.model === null ||
           (typeof v.model === "string" && v.model.length > 0))
       );
-    case "pty_attach":
-      return (
-        typeof v.taskId === "string" &&
-        v.taskId.length > 0 &&
-        typeof v.cols === "number" &&
-        typeof v.rows === "number"
-      );
-    case "pty_detach":
-    case "pty_kill":
-      return typeof v.taskId === "string" && v.taskId.length > 0;
-    case "pty_input":
-      return (
-        typeof v.taskId === "string" &&
-        v.taskId.length > 0 &&
-        typeof v.data === "string" &&
-        (v.encoding === undefined || v.encoding === "utf8" || v.encoding === "base64")
-      );
-    case "pty_resize":
-      return (
-        typeof v.taskId === "string" &&
-        v.taskId.length > 0 &&
-        typeof v.cols === "number" &&
-        typeof v.rows === "number"
-      );
-    case "pty_event": {
-      if (
-        typeof v.taskId !== "string" ||
-        v.taskId.length === 0 ||
-        typeof v.nonce !== "string" ||
-        v.nonce.length === 0 ||
-        typeof v.event !== "string" ||
-        (v.requestId !== undefined &&
-          (typeof v.requestId !== "string" || v.requestId.length === 0)) ||
-        (v.sessionId !== undefined &&
-          (typeof v.sessionId !== "string" || v.sessionId.length === 0)) ||
-        (v.parentId !== undefined && (typeof v.parentId !== "string" || v.parentId.length === 0))
-      ) {
-        return false;
-      }
-      switch (v.event) {
-        case "session_created":
-          return typeof v.sessionId === "string" && v.sessionId.length > 0;
-        case "permission":
-        case "question":
-        case "resolved":
-          return typeof v.requestId === "string" && v.requestId.length > 0;
-        case "working":
-        case "finished":
-        case "failed":
-        case "interrupted":
-          return true;
-        default:
-          return false;
-      }
-    }
     case "conversation_start":
       return (
         isUuid(v.conversationId) &&
@@ -1040,7 +829,6 @@ export function isClientMessage(value: unknown): value is ClientMessage {
     case "conversation_list":
       return v.taskId === undefined || isId(v.taskId);
     case "menu_status":
-    case "pty_list":
     case "list":
     case "harnesses":
     case "repos":
@@ -1074,14 +862,10 @@ export function isServerMessage(value: unknown): value is ServerMessage {
       return Array.isArray(v.workstreams);
     case "invoked":
       return typeof v.result === "object" && v.result !== null;
-    case "run_accepted":
-      return typeof v.submissionId === "string" && typeof v.taskId === "string" && typeof v.run === "object" && v.run !== null;
-    case "run_updated":
-      return typeof v.taskId === "string" && typeof v.run === "object" && v.run !== null;
     case "menu_status":
       return typeof v.status === "object" && v.status !== null;
     case "task_detail":
-      return typeof v.task === "object" && v.task !== null && Array.isArray(v.runs);
+      return typeof v.task === "object" && v.task !== null;
     case "notification":
       return typeof v.notification === "object" && v.notification !== null;
     case "recall_results":
@@ -1094,22 +878,6 @@ export function isServerMessage(value: unknown): value is ServerMessage {
       return typeof v.key === "string" && Array.isArray(v.threads);
     case "approvals":
       return typeof v.key === "string" && Array.isArray(v.approvals);
-    case "pty_output":
-      return typeof v.taskId === "string" && typeof v.data === "string";
-    case "pty_status":
-      return (
-        typeof v.taskId === "string" &&
-        (v.state === "running" || v.state === "idle" || v.state === "exited") &&
-        (v.activity === undefined ||
-          v.activity === "working" ||
-          v.activity === "permission" ||
-          v.activity === "question" ||
-          v.activity === "finished" ||
-          v.activity === "failed" ||
-          v.activity === "interrupted")
-      );
-    case "pty_sessions":
-      return Array.isArray(v.sessions);
     case "conversation_opened":
       return typeof v.state === "object" && v.state !== null && Array.isArray(v.items);
     case "conversation_items":

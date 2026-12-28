@@ -88,3 +88,25 @@ export function legacyKeys(key: string, url?: string): string[] {
   const base = bareKey(key);
   return url && base.startsWith("page:") ? [...new Set([base, legacyPageKey(url)])] : [base];
 }
+
+/**
+ * Derive a deterministic lowercase UUIDv4-shaped identifier (`xxxxxxxx-xxxx-4xxx-8xxx-xxxxxxxxxxxx`)
+ * from a Clip taskId via SHA-256 of `clip:${taskId}`.
+ */
+export function taskIdToUuid(taskId: string): string {
+  const digest = crypto.createHash("sha256").update(`clip:${taskId}`).digest();
+  const bytes = Uint8Array.from(digest.subarray(0, 16));
+  bytes[6] = (bytes[6]! & 0x0f) | 0x40;
+  bytes[8] = (bytes[8]! & 0x0f) | 0x80;
+  const hex = Buffer.from(bytes).toString("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
+/**
+ * Derive a deterministic OpenCode session ID (`ses_<24 hex chars>`)
+ * from a Clip taskId via SHA-256 of `clip:${taskId}`.
+ */
+export function taskIdToOpenCodeSessionId(taskId: string): string {
+  const hex = crypto.createHash("sha256").update(`clip:${taskId}`).digest("hex");
+  return `ses_${hex.slice(0, 24)}`;
+}

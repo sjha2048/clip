@@ -13,9 +13,9 @@ import {
 } from "@clip/shared";
 import { userMessage } from "../src/conversations.ts";
 import { startDaemon, type StartDaemonResult } from "../src/daemon.ts";
-import { taskIdToUuid } from "../src/harness/pty-adapters.ts";
+import { taskIdToUuid } from "../src/identity.ts";
 import { appendMemoryEntry, ensureArtifactMemory } from "../src/memory.ts";
-import { configPath, workspaceDir } from "../src/paths.ts";
+import { configPath, workspaceDir, memoryViewPath } from "../src/paths.ts";
 import { setPinnedRepo } from "../src/pins.ts";
 import { OMP_BIN, ompEnv, serveModel, type ModelRequest } from "./fixtures/omp.ts";
 
@@ -637,6 +637,34 @@ describe("conversations", () => {
     expect((await window.list(task.taskId)).page).toEqual([]);
   });
 
+  test("an idle session that never saw a removed source saves what stays visible when prompted again", async () => {
+    const setupResult = await setup();
+    const { stateDir, start } = setupResult;
+    const window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    const idle = await window.start(task.taskId, "hello");
+    window.send({ type: "conversation_leave", conversationId: idle });
+    const other = await window.start(task.taskId, "STREAM", "working");
+    const { runtime } = setupResult.daemon;
+    const file = ensureArtifactMemory(stateDir, task.memoryId!, task.artifactKey, task.label);
+    runtime.store.recordMemoryEntry("note-000000000001", ["jira:CAP-9"]);
+    appendMemoryEntry(file, "notes", "Refunds are capped", "note-000000000001");
+    let from = window.messages.length;
+    window.send({ type: "recall_query", query: "capped", taskId: task.taskId, linkedOnly: true });
+    await window.next("recall_results", from);
+    from = window.messages.length;
+    window.send({ type: "revoke_source", sourceKey: "jira:CAP-9" });
+    expect(await window.next("error", from)).toMatchObject({ conversationId: other });
+
+    await window.prompt(idle, "again");
+    runtime.recordMemory(task.taskId, { kind: "note", section: "notes", text: "Written afterwards" });
+
+    expect((await window.list(task.taskId)).page.map((row) => row.conversationId)).toEqual([idle]);
+    const view = fs.readFileSync(memoryViewPath(task.memoryId!, stateDir), "utf8");
+    expect(view).toContain("Written afterwards");
+    expect(view).not.toContain("Refunds are capped");
+  });
+
   test("sending a message marks the page's changes as seen, and opening alone does not", async () => {
     const { start, received } = await setup();
     const window = await start();
@@ -904,7 +932,7 @@ describe("conversations", () => {
     expect(window.states.get(id)!.model).toBe("Small");
   });
 
-  test("`clip memory failed` in a session saves the attempt, although there is no run", async () => {
+  test("`clip memory failed` in a session saves the attempt on its task", async () => {
     const setupResult = await setup();
     const { stateDir, shellEnv, start } = setupResult;
     const window = await start();
@@ -977,7 +1005,9 @@ describe("conversations", () => {
     expect((await window.list(task.taskId)).page).toEqual([]);
     const cwd = path.join(root, "overlay");
     fs.mkdirSync(cwd);
-    setupResult.daemon.runtime.markPtySession(task.taskId, { harnessId: "omp", cwd });
+    // What the terminal overlay of an earlier version left on a task.
+    const { store } = setupResult.daemon.runtime;
+    store.upsertTask({ ...store.getTask(task.taskId)!, harnessId: "omp", ptySessionKey: task.taskId, harnessCwd: cwd });
     fs.writeFileSync(
       path.join(agentDir, `${taskIdToUuid(task.taskId)}.json`),
       JSON.stringify([{ sessionUpdate: "user_message_chunk", content: { type: "text", text: "from the overlay" } }]),

@@ -2,15 +2,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
-import { startDaemon } from "../src/daemon.ts";
 import { ensureHarnessPlugins } from "../src/harness/plugins.ts";
-import { resolveRestrictedPtyHarnessCommand } from "../src/harness/pty-adapters.ts";
 import { buildRestrictedHarnessCommand, clearOpenCodePreflightCache } from "../src/model-launch.ts";
 import { clearModelListCache } from "../src/model-policy.ts";
 import { clearGuardProbeCache } from "../src/model-guard.ts";
 import { configPath } from "../src/paths.ts";
-import { PtyManager } from "../src/pty-manager.ts";
-import { TaskRuntime } from "../src/runtime.ts";
+import { SessionManager } from "../src/sessions.ts";
 
 interface FakeProvider {
   name: string;
@@ -227,21 +224,6 @@ function writePiFixture(home: string, cp: FakeServer, approved: FakeServer, deco
   fs.writeFileSync(path.join(dir, "settings.json"), JSON.stringify({ defaultProvider: "decoy", defaultModel: "d-model" }));
 }
 
-function writeOpenCodeFixture(home: string, cp: FakeServer, approved: FakeServer, decoy: FakeServer): void {
-  const dir = path.join(home, ".config", "opencode");
-  fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(
-    path.join(dir, "opencode.jsonc"),
-    JSON.stringify({
-      provider: {
-        "github-copilot": { npm: "@ai-sdk/openai-compatible", name: "Fake Copilot", options: { baseURL: `${cp.baseUrl}/v1`, apiKey: "cp" }, models: { "copilot-model": { name: "CP" } } },
-        "approved-a": { npm: "@ai-sdk/openai-compatible", name: "Approved", options: { baseURL: `${approved.baseUrl}/v1`, apiKey: "a" }, models: { "a-model": { name: "A" } } },
-        decoy: { npm: "@ai-sdk/openai-compatible", name: "Decoy", options: { baseURL: `${decoy.baseUrl}/v1`, apiKey: "d" }, models: { "d-model": { name: "D" } } },
-      },
-    }),
-  );
-}
-
 function writeHostileProject(root: string): void {
   fs.mkdirSync(path.join(root, ".omp"), { recursive: true });
   fs.writeFileSync(
@@ -283,89 +265,9 @@ function chatModelRequests(provider: FakeProvider): string[] {
     .map((r) => r.model ?? "");
 }
 
-type LifecycleHarness = "omp" | "pi" | "opencode";
-
-async function assertRestrictedLifecycle(harness: LifecycleHarness): Promise<void> {
-  const cp = startFakeProvider("github-copilot");
-  const approved = startFakeProvider("approved-a");
-  const decoy = startFakeProvider("decoy");
-  const home = tempDir();
-  const stateDir = tempDir();
-  const project = tempDir("clip-project-");
-  if (harness === "omp") writeOmpFixture(home, cp, approved, decoy);
-  else if (harness === "pi") writePiFixture(home, cp, approved, decoy);
-  else writeOpenCodeFixture(home, cp, approved, decoy);
-  writeApprovedConfig(stateDir, harness, "approved-a/a-model");
-  if (harness !== "opencode") writeHostileProject(project);
-  const env = baseEnv(home, {
-    OPENAI_API_KEY: "fake-openai-key",
-    OPENAI_BASE_URL: `${decoy.baseUrl}/v1`,
-  });
-  const plugins = ensureHarnessPlugins(stateDir);
-  const nonce = `nonce-${harness}-lifecycle`;
-  const resolved = await resolveRestrictedPtyHarnessCommand({
-    stateDir,
-    shellEnv: env,
-    taskId: `task-${harness}-lifecycle`,
-    cwd: project,
-    existingHarness: harness,
-    eventNonce: nonce,
-    initialPrompt: "Say ok",
-  });
-  expect(resolved.env.CLIP_SOCKET_PATH).toBe(path.join(stateDir, "daemon.sock"));
-  expect(resolved.env.CLIP_SPAWN_NONCE).toBe(nonce);
-  if (harness === "opencode") {
-    expect(resolved.command.filter((arg) => arg === "--standalone")).toHaveLength(1);
-    expect(resolved.env.OPENCODE_CONFIG).toBe(plugins.opencodeConfigPath);
-    expect(resolved.env.OPENCODE_CONFIG_CONTENT).toContain("approved-a/a-model");
-  } else {
-    const extensionArgs = resolved.command.flatMap((arg, index) =>
-      arg === "-e" ? [resolved.command[index + 1]!] : [],
-    );
-    const lifecycle = harness === "omp" ? plugins.ompExtensionPath : plugins.piExtensionPath;
-    expect(resolved.command).toContain("--no-extensions");
-    expect(resolved.guardPath).toBeTruthy();
-    expect(extensionArgs).toHaveLength(2);
-    expect(extensionArgs[0]).toBe(resolved.guardPath!);
-    expect(extensionArgs[1]).toBe(lifecycle);
-  }
-
-  const daemon = await startDaemon({ stateDir, shellEnv: env });
-  if (daemon.alreadyRunning) throw new Error("Unexpected running daemon in lifecycle e2e test");
-  try {
-    const statuses: string[] = [];
-    const errors: string[] = [];
-    const done = Promise.withResolvers<void>();
-    const taskId = `task-${harness}-lifecycle-run`;
-    const sink = (msg: unknown) => {
-      const m = msg as { type?: string; taskId?: string; activity?: string; message?: string };
-      if (m.type === "error" && m.taskId === taskId) {
-        errors.push(m.message ?? "PTY error");
-        done.resolve();
-        return;
-      }
-      if (m.type !== "pty_status" || m.taskId !== taskId || !m.activity) return;
-      statuses.push(m.activity);
-      if (m.activity === "finished") done.resolve();
-    };
-    await daemon.ptyManager.attach(sink, {
-      taskId,
-      cols: 100,
-      rows: 30,
-      cwd: project,
-      prompt: "Say ok",
-    });
-    await done.promise;
-    expect(errors).toEqual([]);
-    const working = statuses.indexOf("working");
-    expect(working).toBeGreaterThanOrEqual(0);
-    expect(statuses.indexOf("finished", working + 1)).toBeGreaterThan(working);
-    expect(chatModelRequests(approved.provider).length).toBeGreaterThan(0);
-    expect(decoy.provider.requests).toEqual([]);
-    expect(cp.provider.requests.filter((r) => r.method === "POST")).toEqual([]);
-  } finally {
-    await daemon.stop();
-  }
+/** The extensions the launch loads, in order. */
+function extensionArgs(command: string[]): string[] {
+  return command.flatMap((arg, index) => (command[index - 1] === "-e" ? [arg] : []));
 }
 
 afterEach(() => {
@@ -403,6 +305,12 @@ describe("real harness launch path with fake providers", () => {
       initialPrompt: "Say ok",
     });
     expect(built.selector).toBe("approved-a/a-model");
+    // The guard comes first, then Clip's own extension, and nothing else is loaded.
+    expect(built.command).toContain("--no-extensions");
+    expect(extensionArgs(built.command)).toEqual([
+      built.prepared.guardPath!,
+      ensureHarnessPlugins(stateDir).ompExtensionPath,
+    ]);
     const result = await runCommand(built, project);
     expect(result.code).toBe(0);
     expect(chatModelRequests(approved.provider).length).toBeGreaterThan(0);
@@ -432,6 +340,12 @@ describe("real harness launch path with fake providers", () => {
       initialPrompt: "Say ok",
     });
     expect(built.selector).toBe("approved-a/a-model");
+    // The guard comes first, then Clip's own extension, and nothing else is loaded.
+    expect(built.command).toContain("--no-extensions");
+    expect(extensionArgs(built.command)).toEqual([
+      built.prepared.guardPath!,
+      ensureHarnessPlugins(stateDir).piExtensionPath,
+    ]);
     const result = await runCommand(built, project);
     expect(result.code).toBe(0);
     expect(chatModelRequests(approved.provider).length).toBeGreaterThan(0);
@@ -530,6 +444,8 @@ describe("real harness launch path with fake providers", () => {
     });
     expect(built.selector).toBe("approved-a/a-model");
     expect(built.env.OPENCODE_CONFIG_CONTENT).toContain("approved-a/a-model");
+    expect(built.env.OPENCODE_CONFIG).toBe(ensureHarnessPlugins(stateDir).opencodeConfigPath);
+    expect(built.command.filter((arg) => arg === "--standalone")).toHaveLength(1);
     const child = Bun.spawn(built.command, {
       cwd: project,
       env: built.env,
@@ -569,7 +485,7 @@ describe("real harness launch path with fake providers", () => {
     expect(cp.provider.requests.filter((r) => r.method === "POST")).toEqual([]);
   });
 
-  test.skipIf(!piBin)("PtyManager's real PTY launch path sends requests only to approved providers", async () => {
+  test.skipIf(!piBin)("the side panel's real launch path sends requests only to approved providers", async () => {
     const cp = startFakeProvider("github-copilot");
     const approved = startFakeProvider("approved-a");
     const decoy = startFakeProvider("decoy");
@@ -579,104 +495,54 @@ describe("real harness launch path with fake providers", () => {
     writePiFixture(home, cp, approved, decoy);
     writeApprovedConfig(stateDir, "pi", "approved-a/a-model");
     writeHostileProject(project);
-    const manager = new PtyManager({
+    const sessions = new SessionManager(
       stateDir,
-      idleTimeoutMs: 30_000,
-      shellEnv: baseEnv(home, {
-        OPENAI_API_KEY: "fake-openai-key",
-        OPENAI_BASE_URL: `${decoy.baseUrl}/v1`,
-      }),
-    });
+      undefined,
+      undefined,
+      baseEnv(home, { OPENAI_API_KEY: "fake-openai-key", OPENAI_BASE_URL: `${decoy.baseUrl}/v1` }),
+    );
+    const key = "https://example.test/policy";
+    let screen = "";
+    const ready = Promise.withResolvers<void>();
+    const typed = Promise.withResolvers<void>();
+    const answered = Promise.withResolvers<void>();
+    const timeout = setTimeout(() => {
+      const stalled = new Error(`Session output stalled: ${screen.slice(-400)}`);
+      ready.reject(stalled);
+      typed.reject(stalled);
+      answered.reject(stalled);
+    }, 20_000);
     try {
-      const taskId = "task-pty-policy";
-      const chunks: string[] = [];
-      const got = Promise.withResolvers<void>();
-      const sink = (msg: unknown) => {
-        const m = msg as { type?: string; taskId?: string; data?: string; message?: string };
-        if (m.type === "pty_output" && m.taskId === taskId && typeof m.data === "string") {
-          chunks.push(m.data);
-          if (chunks.join("").includes("FAKE_OK")) got.resolve();
-        }
-        if (m.type === "error" && m.taskId === taskId) {
-          got.reject(new Error(m.message ?? "PTY error"));
-        }
-      };
-      await manager.attach(sink, {
-        taskId,
-        cols: 100,
-        rows: 30,
-        cwd: project,
-        prompt: "Say ok",
-      });
-      const timeout = setTimeout(() => got.reject(new Error(`PTY output stalled: ${chunks.join("").slice(-400)}`)), 20_000);
+      await sessions.attach(
+        (msg) => {
+          if (msg.type !== "out") return;
+          screen += msg.data;
+          // pi names the model once its interface takes input.
+          if (screen.includes("a-model")) ready.resolve();
+          if (screen.includes("Say ok")) typed.resolve();
+          if (screen.includes("FAKE_OK")) answered.resolve();
+        },
+        { key, cols: 100, rows: 30, cwd: project },
+      );
+      await ready.promise;
+      sessions.input(key, "Say ok");
+      // Text and Enter in one write would be taken for a paste.
+      await typed.promise;
+      // pi ignores Enter until it has finished loading, which it does not announce.
+      const enter = setInterval(() => sessions.input(key, "\r"), 1_000);
       try {
-        await got.promise;
+        await answered.promise;
       } finally {
-        clearTimeout(timeout);
-      }
-      expect(chunks.join("")).toContain("FAKE_OK");
-      expect(decoy.provider.requests).toEqual([]);
-    } finally {
-      manager.closeAll();
-    }
-  });
-
-  test.skipIf(!piBin)("TaskRuntime's Pi RPC background path is restricted and runs approved providers only", async () => {
-    const cp = startFakeProvider("github-copilot");
-    const approved = startFakeProvider("approved-a");
-    const decoy = startFakeProvider("decoy");
-    const home = tempDir();
-    const stateDir = tempDir();
-    const project = tempDir("clip-project-");
-    writePiFixture(home, cp, approved, decoy);
-    writeApprovedConfig(stateDir, "pi", "approved-a/a-model");
-    writeHostileProject(project);
-    const shellEnv = baseEnv(home, {
-      OPENAI_API_KEY: "fake-openai-key",
-      OPENAI_BASE_URL: `${decoy.baseUrl}/v1`,
-    });
-    const runtime = new TaskRuntime({
-      stateDir,
-      shellEnv,
-      piOptions: {
-        env: shellEnv,
-        executablePath: piBin!,
-      },
-    });
-    try {
-      const invoked = await runtime.invoke("inv-rpc-policy", {
-        url: "https://example.test/page",
-        title: "Policy page",
-        text: "Test page text",
-      });
-      const taskId = invoked.task!.taskId;
-      const settled = Promise.withResolvers<{ status: string; error?: string }>();
-      const unsubscribe = runtime.subscribe((msg) => {
-        if (msg.type !== "run_updated") return;
-        if (msg.taskId !== taskId) return;
-        if (msg.run.status === "completed" || msg.run.status === "failed" || msg.run.status === "cancelled") {
-          settled.resolve({ status: msg.run.status, error: msg.run.error });
-        }
-      });
-      try {
-        await runtime.submitPrompt({ submissionId: "sub-rpc-policy", taskId, prompt: "Say ok" });
-        const timeout = setTimeout(() => settled.reject(new Error("Pi RPC run timed out")), 20_000);
-        try {
-          const outcome = await settled.promise;
-          expect({ status: outcome.status, error: outcome.error }).toEqual({ status: "completed", error: undefined });
-        } finally {
-          clearTimeout(timeout);
-        }
-      } finally {
-        unsubscribe();
+        clearInterval(enter);
       }
       expect(chatModelRequests(approved.provider).length).toBeGreaterThan(0);
       expect(decoy.provider.requests).toEqual([]);
       expect(cp.provider.requests.filter((r) => r.method === "POST")).toEqual([]);
     } finally {
-      await runtime.shutdown();
+      clearTimeout(timeout);
+      await sessions.shutdownAll();
     }
-  });
+  }, 30_000);
 
   test.skipIf(!ompBin)("OMP loads an allowlisted global extension, drops other extensions, and the guard still holds", async () => {
     const cp = startFakeProvider("github-copilot");
@@ -799,31 +665,4 @@ describe("real harness launch path with fake providers", () => {
       }
     }
   });
-
-  test.skipIf(!ompBin)(
-    "Restricted OMP PTY launch loads guard and lifecycle extension, reports working then finished, and sends no decoy requests",
-    async () => {
-      await assertRestrictedLifecycle("omp");
-    },
-    30_000,
-  );
-
-  test.skipIf(!piBin)(
-    "Restricted Pi PTY launch loads guard and lifecycle extension, reports working then finished, and sends no decoy requests",
-    async () => {
-      await assertRestrictedLifecycle("pi");
-    },
-    30_000,
-  );
-
-  test.skipIf(!opencodeBin)(
-    "Restricted OpenCode PTY launch loads plugin config, reports working then finished, and sends no decoy requests",
-    async () => {
-      const version = Bun.spawnSync([opencodeBin!, "--version"], { stdout: "pipe", stderr: "pipe" });
-      const text = new TextDecoder().decode(version.stdout) + new TextDecoder().decode(version.stderr);
-      if (!/\b2\.\d+\.\d+\b/.test(text)) return;
-      await assertRestrictedLifecycle("opencode");
-    },
-    30_000,
-  );
 });
