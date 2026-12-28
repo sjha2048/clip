@@ -11,11 +11,12 @@ import {
   type ConversationSummary,
   type ServerMessage,
 } from "@clip/shared";
+import { enqueueApproval, loadApprovals, taskApprovalKey } from "../src/approvals.ts";
 import { userMessage } from "../src/conversations.ts";
 import { startDaemon, type StartDaemonResult } from "../src/daemon.ts";
-import { taskIdToUuid } from "../src/identity.ts";
+import { artifactDirId, taskIdToUuid } from "../src/identity.ts";
 import { appendMemoryEntry, ensureArtifactMemory } from "../src/memory.ts";
-import { configPath, workspaceDir, memoryMarkdownPath, memoryViewPath } from "../src/paths.ts";
+import { approvalsPath, configPath, workspaceDir, memoryMarkdownPath, memoryViewPath } from "../src/paths.ts";
 import { setPinnedRepo } from "../src/pins.ts";
 import { OMP_BIN, ompEnv, serveModel, type ModelRequest } from "./fixtures/omp.ts";
 
@@ -333,6 +334,43 @@ async function propose(window: Window, id: string, text: string, rationale?: str
   return card()!.id;
 }
 
+/** Puts a `gh` that logs its arguments, and fails while `failing` exists, ahead of the real one. */
+function fakeGh(root: string) {
+  const file = path.join(root, "gh.log");
+  const failing = path.join(root, "gh.fails");
+  fs.writeFileSync(
+    path.join(root, "gate", "gh"),
+    `#!/bin/sh\nprintf '%s\\n' "$*" >> '${file}'\nif [ -e '${failing}' ]; then echo 'HTTP 502: Bad Gateway' >&2; exit 1; fi\necho '{}'\n`,
+    { mode: 0o755 },
+  );
+  return {
+    calls: () => (fs.existsSync(file) ? fs.readFileSync(file, "utf8").trim().split("\n") : []),
+    fail: () => fs.writeFileSync(failing, ""),
+  };
+}
+
+/** What `clip draft comment` does from inside a session. */
+function queueComment(window: Window, stateDir: string, id: string, body: string): string {
+  const { taskId } = window.states.get(id)!;
+  const key = taskApprovalKey(taskId);
+  const { id: draft } = enqueueApproval(stateDir, {
+    key,
+    taskId,
+    kind: "pr-comment",
+    summary: "Comment on app.ts:7",
+    payload: { owner: "acme", repo: "web-app", prNumber: 42, path: "app.ts", line: 7, commitSha: "abc1234", body },
+  });
+  window.send({ type: "notify_approvals", key });
+  return draft;
+}
+
+/** Settles once the draft's card is shown. */
+async function draftComment(window: Window, stateDir: string, id: string, body: string): Promise<string> {
+  const draft = queueComment(window, stateDir, id, body);
+  await window.until(() => open(window, id, draft));
+  return draft;
+}
+
 function open(window: Window, id: string, requestId: string): boolean {
   return window.states.get(id)!.requests.some((request) => request.id === requestId);
 }
@@ -473,6 +511,142 @@ describe("conversations", () => {
     expect(
       await window.refused({ type: "conversation_answer", conversationId: id, requestId: decision, optionId: "accept" }),
     ).toBe("That request is no longer open.");
+  });
+
+  test("a draft is shown in full and sent once, only when approved", async () => {
+    const { stateDir, root, start } = await setup();
+    const gh = fakeGh(root);
+    const window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    const id = await window.start(task.taskId, "hello");
+
+    const draft = await draftComment(window, stateDir, id, "Off by one.\n\nSee the loop.");
+    expect(window.states.get(id)).toMatchObject({
+      status: "idle",
+      requests: [
+        {
+          id: draft,
+          kind: "draft",
+          title: "Post this comment?",
+          text: "Off by one.\n\nSee the loop.",
+          note: "web-app#42, app.ts:7",
+          action: "Post",
+        },
+      ],
+    });
+    const answered = { type: "conversation_answer", conversationId: id, requestId: draft } as const;
+    expect(await window.refused({ ...answered, optionId: "allow_once" })).toBe("Choose one of the options.");
+    expect(gh.calls()).toEqual([]);
+
+    // Clicked twice before the first is done.
+    window.send({ ...answered, optionId: "accept" });
+    window.send({ ...answered, optionId: "accept" });
+    await window.until(() => window.lines(id).includes("note: Posted inline comment on app.ts:7"));
+    expect(open(window, id, draft)).toBe(false);
+    expect(await window.refused({ ...answered, optionId: "accept" })).toBe("That request is no longer open.");
+    expect(gh.calls().filter((call) => call.includes("pulls/42/comments"))).toHaveLength(1);
+    expect(window.states.get(id)!.status).toBe("idle");
+    const from = window.messages.length;
+    window.send({ type: "menu_status" });
+    expect((await window.next("menu_status", from)).status.needsInput).toEqual([]);
+  });
+
+  test("drafts are shown one at a time, and a discarded one is never sent, also while the agent works", async () => {
+    const { stateDir, root, start } = await setup();
+    const gh = fakeGh(root);
+    const window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    const id = await window.start(task.taskId, "STREAM", "working");
+
+    const draft = await draftComment(window, stateDir, id, "Never mind");
+    const from = window.messages.length;
+    const second = queueComment(window, stateDir, id, "This one");
+    await window.next("notification", from);
+    expect(window.states.get(id)).toMatchObject({ status: "working", requests: [{ id: draft }] });
+    window.send({ type: "conversation_answer", conversationId: id, requestId: draft, decline: true });
+    await window.until(() => open(window, id, second));
+
+    expect(window.states.get(id)).toMatchObject({ status: "working", requests: [{ id: second }] });
+    const statuses = loadApprovals(stateDir, taskApprovalKey(task.taskId)).map((item) => item.status);
+    expect(statuses).toEqual(["rejected", "pending"]);
+    expect(gh.calls()).toEqual([]);
+  });
+
+  test("a draft that cannot be sent says why, in the conversation and in a notification", async () => {
+    const { stateDir, root, start } = await setup();
+    const gh = fakeGh(root);
+    gh.fail();
+    const window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    const id = await window.start(task.taskId, "hello");
+    const draft = await draftComment(window, stateDir, id, "Off by one");
+
+    const from = window.messages.length;
+    window.send({ type: "conversation_answer", conversationId: id, requestId: draft, optionId: "accept" });
+    const { notification } = await window.next("notification", from);
+    expect(notification).toMatchObject({ kind: "failed", taskId: task.taskId, conversationId: id });
+    expect(notification.body).toEndWith("HTTP 502: Bad Gateway");
+    const outcome = "note: Not posted to web-app#42, app.ts:7: Failed to post inline comment: HTTP 502: Bad Gateway";
+    await window.until(() => window.lines(id).at(-1) === outcome);
+    expect(open(window, id, draft)).toBe(false);
+    // The window would take an error for its latest message's.
+    expect(window.messages.slice(from).filter((message) => message.type === "error")).toEqual([]);
+  });
+
+  test("a draft that was being sent when Clip stopped is reported, not offered again", async () => {
+    const { stateDir, root, start, restart } = await setup();
+    const gh = fakeGh(root);
+    let window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    const id = await window.start(task.taskId, "hello");
+    await draftComment(window, stateDir, id, "Off by one");
+    const file = approvalsPath(artifactDirId(taskApprovalKey(task.taskId)), stateDir);
+    fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace('"pending"', '"sending"'));
+
+    window = await restart();
+    window.send({ type: "menu_status" });
+    const { status } = await window.next("menu_status");
+    expect(status.needsInput).toEqual([]);
+    const failed = status.notifications.filter(({ kind }) => kind === "failed");
+    expect(failed).toMatchObject([{ conversationId: id, read: false }]);
+    expect(failed[0]!.body).toContain("Check GitHub before you send it again.");
+    window.send({ type: "conversation_open", conversationId: id });
+    expect((await window.next("conversation_opened")).state.requests).toEqual([]);
+    expect(gh.calls()).toEqual([]);
+  });
+
+  test("removing access to a page withdraws its drafts from the menu", async () => {
+    const { stateDir, start } = await setup();
+    const window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    const id = await window.start(task.taskId, "hello");
+    await draftComment(window, stateDir, id, "Off by one");
+
+    window.send({ type: "revoke_source", sourceKey: task.artifactKey });
+    await window.next("error", 0, (error) => error.conversationId === id);
+    window.send({ type: "menu_status" });
+    expect((await window.next("menu_status")).status).toEqual({ needsInput: [], notifications: [] });
+  });
+
+  test("a waiting draft survives a restart, and its menu entry leads to its session", async () => {
+    const { stateDir, root, start, restart } = await setup();
+    const gh = fakeGh(root);
+    let window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    const id = await window.start(task.taskId, "hello");
+    const draft = await draftComment(window, stateDir, id, "Off by one");
+
+    window = await restart();
+    window.send({ type: "menu_status" });
+    const { status } = await window.next("menu_status");
+    expect(status.needsInput).toMatchObject([{ conversationId: id, approvals: [{ id: draft }] }]);
+    expect(status.notifications).toMatchObject([{ kind: "approval", conversationId: id }]);
+
+    window.send({ type: "conversation_open", conversationId: id });
+    expect((await window.next("conversation_opened")).state.requests).toMatchObject([{ id: draft, kind: "draft" }]);
+    window.send({ type: "conversation_answer", conversationId: id, requestId: draft, optionId: "accept" });
+    await window.until(() => !open(window, id, draft));
+    expect(gh.calls()).toHaveLength(1);
   });
 
   test("a question is filled in or declined", async () => {

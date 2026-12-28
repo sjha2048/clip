@@ -110,7 +110,7 @@ flowchart LR
 - **One process per open session.** The `clip` command inside a session reads its task from environment variables, so sessions cannot share a process. An idle process stops after two minutes and is loaded again when needed.
 - **Page context:** sent as an embedded resource with the first message, and again only when the page has changed. Today every run repeats it.
 - **Folder:** a PR session runs in the PR's worktree, prepared the same way as for the terminal. Other pages use the matched checkout or their workspace folder.
-- **Approvals:** over ACP, omp asks before commands its rules do not recognise and before deleting files, unless the user has set `tools.approvalMode: yolo` themselves. Ordinary edits do not ask. Clip shows these requests and adds no rules of its own. Pushes and GitHub replies still go through `clip draft`.
+- **Approvals:** over ACP, omp asks before commands its rules do not recognise and before deleting files, unless the user has set `tools.approvalMode: yolo` themselves. Ordinary edits do not ask. Clip shows these requests and adds no rules of its own. Pushes and GitHub replies still go through `clip draft`, and the window shows each draft as an approval card.
 
 ### Other agents
 

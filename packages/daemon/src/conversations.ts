@@ -15,10 +15,12 @@ import {
   type ConversationStatus,
   type ConversationSummary,
   type DurableTask,
+  type PendingApproval,
   type ServerMessage,
   type SourceSnapshot,
 } from "@clip/shared";
 import type { AcpClient, AcpEvent, AcpOpenOptions, AcpSession } from "./acp.ts";
+import { decideApproval, draftCard } from "./approvals.ts";
 import { loadAcpAgent } from "./config.ts";
 import { taskIdToUuid } from "./identity.ts";
 import {
@@ -64,7 +66,7 @@ interface Conversation {
   handingOver?: boolean;
   held?: string;
   model?: string;
-  /** What the agent asks. Proposed decisions stay on the task and are added to each state. */
+  /** What the agent asks. The task's proposed decisions and drafts are added to each state. */
   requests: ConversationRequest[];
   /** Clients that get the items. */
   viewers: Set<ClientSink>;
@@ -106,6 +108,15 @@ export function userMessage(error: unknown): string {
   return line || "The agent failed without saying why.";
 }
 
+/** The line of git's or gh's output that says what went wrong. */
+function unsentReason(error: string): string {
+  const lines = error
+    .replace(/^git push failed: /, "")
+    .split("\n")
+    .map((line) => line.trim().replace(/\s+/g, " "));
+  return userMessage(lines.find((line) => /^(!|fatal:|error:)/.test(line)) ?? error);
+}
+
 /** Settles with `promise`, or rejects as soon as the signal aborts. */
 async function untilAborted<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
   const aborted = Promise.withResolvers<never>();
@@ -131,6 +142,8 @@ function earlierId(taskId: string): string {
 
 export class Conversations {
   private readonly live = new Map<string, Conversation>();
+  /** Drafts the user has decided whose outcome is not saved yet. */
+  private readonly deciding = new Set<string>();
   /** Desktop clients, which are told about every conversation's state. */
   private readonly clients = new Set<ClientSink>();
   private readonly lists = new Map<ClientSink, ListWatches>();
@@ -192,7 +205,7 @@ export class Conversations {
     this.refreshLists();
   }
 
-  /** A decision was proposed or decided: the task's sessions show or drop its card. */
+  /** A decision or draft was added or decided: the task's sessions show or drop its card. */
   publishTask(taskId: string): void {
     for (const conversation of this.live.values()) {
       if (conversation.row.taskId === taskId) this.publish(conversation);
@@ -334,7 +347,7 @@ export class Conversations {
     this.attach(conversation, sink);
   }
 
-  private answer(msg: Extract<ConversationMessage, { type: "conversation_answer" }>): void {
+  private answer(msg: Extract<ConversationMessage, { type: "conversation_answer" }>): Promise<void> | void {
     const conversation = this.live.get(msg.conversationId);
     const request = conversation?.requests.find((open) => open.id === msg.requestId);
     if (!request) return this.decide(msg);
@@ -351,17 +364,66 @@ export class Conversations {
     }
   }
 
-  /** The user's verdict on a proposal. It is the task's, so no agent process is needed. */
-  private decide(msg: Extract<ConversationMessage, { type: "conversation_answer" }>): void {
+  /** The user's verdict on a proposal or draft. It is the task's, so no agent process is needed. */
+  private decide(msg: Extract<ConversationMessage, { type: "conversation_answer" }>): Promise<void> | void {
     const { conversationId, requestId, optionId, decline } = msg;
     const row = this.live.get(conversationId)?.row ?? this.store.getConversation(conversationId);
+    if (!row) throw new Error(NOT_OPEN);
+    // The other of two quick clicks.
+    if (this.deciding.has(requestId)) return;
     const { runtime } = this.opts;
-    if (!row || !runtime.proposedDecisions(row.taskId).some((decision) => decision.id === requestId)) {
+    const draft = this.openDrafts(row.taskId).find((open) => open.id === requestId);
+    if (!draft && !runtime.proposedDecisions(row.taskId).some((decision) => decision.id === requestId)) {
       throw new Error(NOT_OPEN);
     }
     if (!decline && optionId !== "accept") throw new Error("Choose one of the options.");
+    if (draft) return this.decideDraft(conversationId, row.taskId, draft, decline ? "reject" : "approve");
     runtime.decideDecision(row.taskId, requestId, decline ? "reject" : "accept");
     this.publishTask(row.taskId);
+  }
+
+  /** The task's drafts that still wait for the user. */
+  private openDrafts(taskId: string): PendingApproval[] {
+    return this.opts.runtime.pendingDrafts(taskId).filter((draft) => !this.deciding.has(draft.id));
+  }
+
+  /**
+   * Sending can outlast the window's interest, so its outcome is a line in the conversation, and a
+   * notification when it failed. It is no error, which the window would take for its latest message's.
+   */
+  private async decideDraft(
+    conversationId: string,
+    taskId: string,
+    draft: PendingApproval,
+    verdict: "approve" | "reject",
+  ): Promise<void> {
+    const { stateDir, runtime, shellEnv: env } = this.opts;
+    const { action, text: body, note } = draftCard(draft);
+    const push = action === "Push";
+    const what = push ? ` ${body}` : note ? ` to ${note}` : "";
+    const say = (text: string): void => {
+      const conversation = this.live.get(conversationId);
+      if (conversation) this.push(conversation, conversation.transcript.setNote(`clip-draft-${draft.id}`, text));
+    };
+    this.deciding.add(draft.id);
+    try {
+      if (verdict === "approve") say(`${push ? "Pushing" : "Posting"}${what}…`);
+      this.publishTask(taskId);
+      const decided = await decideApproval(stateDir, draft.key, draft.id, verdict, { env });
+      // Sending may take long enough for the daemon to have stopped.
+      if (this.lifetime.signal.aborted) return;
+      const { status, result, error } = decided.find((item) => item.id === draft.id)!;
+      if (status === "approved") say(push ? `Pushed${what}` : result!);
+      if (status === "failed") {
+        const reason = unsentReason(error!);
+        say(`Not ${push ? "pushed" : "posted"}${what}: ${reason}`);
+        runtime.announceUnsent(taskId, draft, reason);
+      }
+      runtime.announceApprovals(draft.key);
+    } finally {
+      this.deciding.delete(draft.id);
+      if (!this.lifetime.signal.aborted) this.publishTask(taskId);
+    }
   }
 
   private async stop(id: string): Promise<void> {
@@ -801,10 +863,15 @@ export class Conversations {
 
   private state({ row, model, held, requests }: Conversation): ConversationState {
     const { id: conversationId, taskId, title, agent, status, error } = row;
-    const proposals = this.opts.runtime
-      .proposedDecisions(taskId)
-      .map(({ id, text, rationale }): ConversationRequest => ({ id, kind: "decision", text, rationale }));
-    return { conversationId, taskId, title, agent, model, status, error, held, requests: [...requests, ...proposals] };
+    const { runtime } = this.opts;
+    const added = [
+      // One at a time, oldest first: nothing waits for them, so they must not bury the conversation.
+      ...this.openDrafts(taskId).slice(0, 1).map(draftCard),
+      ...runtime
+        .proposedDecisions(taskId)
+        .map(({ id, text, rationale }): ConversationRequest => ({ id, kind: "decision", text, rationale })),
+    ];
+    return { conversationId, taskId, title, agent, model, status, error, held, requests: [...requests, ...added] };
   }
 
   private push(conversation: Conversation, changes: ConversationItemChange[]): void {

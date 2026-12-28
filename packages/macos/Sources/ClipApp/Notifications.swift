@@ -47,6 +47,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
 
         var info = ["taskId": notification.taskId, "notificationId": notification.id]
         info["returnUrl"] = notification.returnUrl
+        info["conversationId"] = notification.conversationId
         post(identifier: notification.id, title: notification.title, body: notification.body, info: info)
     }
 

@@ -115,13 +115,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         refreshMenu()
     }
 
+    /// A draft to approve is not announced while the window shows its card. The next menu status
+    /// delivers it if the user hides the window without deciding.
+    private func deliver(_ notification: ClipNotification) {
+        if notification.kind == "approval", let id = notification.conversationId,
+           window.isViewing(conversationId: id) { return }
+        notifier?.deliver(notification)
+    }
+
     private func received(_ message: ServerMessage) {
         switch message {
         case .menuStatus(let status):
             menuBar?.update(status)
-            for item in status.notifications { notifier?.deliver(item) }
+            status.notifications.forEach(deliver)
         case .notification(let item):
-            notifier?.deliver(item)
+            deliver(item)
             refreshMenu()
         case .modelState(let state):
             settings?.updateModelState(state)

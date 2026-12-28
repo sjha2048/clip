@@ -465,6 +465,33 @@ struct RenderStates {
                     ]],
                 ])
             }),
+            ("27-draft-push", { scene in
+                scene.open("idle", reads() + [reply("p1", "Fixed and committed. The push is ready for you.")], [
+                    "requests": [[
+                        "id": "d1", "kind": "draft", "title": "Push this commit?", "text": "4f1c2aa to fix/selector-ux",
+                        "note": "example/clip", "action": "Push",
+                    ]],
+                ])
+            }),
+            ("28-draft-reply", { scene in
+                scene.open("idle", reads() + [reply("p1", "The reply is ready for you.")], [
+                    "requests": [[
+                        "id": "d1", "kind": "draft", "title": "Post this reply and resolve the thread?",
+                        "text": "Good catch. Tab now moves the highlight without saving, and Esc restores the earlier choice.\n\nFixed in 4f1c2aa.",
+                        "note": "clip#11, comment 2210", "action": "Post",
+                    ]],
+                ])
+            }),
+            ("29-draft-long", { scene in
+                let line = "The picker keeps its own copy of the list, so a late reply from the daemon can move the highlight. "
+                scene.open("idle", reads() + [reply("p1", "The comment is ready for you.")], [
+                    "requests": [[
+                        "id": "d1", "kind": "draft", "title": "Post this comment?",
+                        "text": String(repeating: line, count: 24) + "\n\nLast line of the comment.",
+                        "note": "clip#11, packages/macos/Sources/ClipApp/ModelPicker.swift:356", "action": "Post",
+                    ]],
+                ])
+            }),
         ]
     }
 

@@ -181,7 +181,8 @@ export interface PendingApproval {
   kind: OutboundActionKind;
   summary: string;
   payload: OutboundActionPayload;
-  status: "pending" | "approved" | "rejected" | "failed";
+  /** "sending": approved, and its outcome is not known yet. */
+  status: "pending" | "sending" | "approved" | "rejected" | "failed";
   result?: string;
   error?: string;
   createdAt: number;

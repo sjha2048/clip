@@ -1244,6 +1244,8 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
                 entry = (card, false)
             } else if request.kind == "decision" {
                 entry = (decisionCard(request), false)
+            } else if request.kind == "draft" {
+                entry = (draftCard(request), false)
             } else {
                 continue
             }
@@ -1277,6 +1279,14 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
             heading: "Save this decision?", detail: request.text,
             note: request.rationale.flatMap { $0.isEmpty ? nil : $0 },
             options: ["Save", "Discard"], numbered: false, stacked: false, prose: true
+        ) { [weak self] index in self?.answer(request.id, index == 0 ? .option("accept") : .decline) }
+    }
+
+    /// Never numbered: what leaves the Mac is approved with a click on the card that shows it.
+    private func draftCard(_ request: ConversationRequest) -> OptionsCard {
+        OptionsCard(
+            heading: request.title ?? "Send this?", detail: request.text, note: request.note,
+            options: [request.action ?? "Send", "Discard"], numbered: false, stacked: false, prose: true
         ) { [weak self] index in self?.answer(request.id, index == 0 ? .option("accept") : .decline) }
     }
 

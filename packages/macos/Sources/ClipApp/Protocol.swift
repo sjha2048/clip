@@ -122,6 +122,9 @@ struct InvocationResult: Decodable, Sendable {
 struct ClipNotification: Decodable, Sendable {
     let id: String
     let taskId: String
+    let conversationId: String?
+    /// "approval", or "failed" for a draft that was not sent.
+    let kind: String
     let returnUrl: String?
     let title: String
     let body: String
@@ -134,6 +137,8 @@ struct MenuStatus: Decodable, Sendable {
         let task: DurableTask
         /// Drafts waiting for the user's approval.
         let approvals: [PendingApproval]
+        /// The session that shows them.
+        let conversationId: String?
     }
 
     let needsInput: [Entry]

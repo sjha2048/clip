@@ -167,6 +167,9 @@ describe("author loop: plain git worktrees and approval gates", () => {
       expect(pending.length).toBe(1);
       expect(pending[0]!.status).toBe("pending");
 
+      // Committed after the draft, so the user has not approved it.
+      git(wt.path, ["commit", "--allow-empty", "-m", "later work"]);
+
       // Approve -> executes real git push to bare remote!
       const afterApprove = await decideApproval(
         stateDir,
@@ -177,6 +180,12 @@ describe("author loop: plain git worktrees and approval gates", () => {
       expect(afterApprove[0]!.status).toBe("approved");
       const remoteAfter = git(bareRemote, ["rev-parse", "refs/heads/fix/auth"]);
       expect(remoteAfter).toBe(newSha);
+
+      // Neither may reach git: one deletes the branch, the other forces the push.
+      for (const commitSha of ["", `+${newSha}`]) {
+        await expect(pushWorktreeBranch(wt.path, "fix/auth", { commitSha })).rejects.toThrow("Not a commit");
+      }
+      expect(git(bareRemote, ["rev-parse", "refs/heads/fix/auth"])).toBe(newSha);
 
       // Cleanly remove worktree.
       await removePrWorktree(primaryRepo, wt.path);
@@ -1008,6 +1017,49 @@ describe("author loop: plain git worktrees and approval gates", () => {
       expect(fs.readFileSync(path.join(second.path, ".env"), "utf8")).toBe("LOCAL=1\n");
       expect(second.headSha).toBe(first.headSha);
       expect(second.note).toMatch(/fast-forward failed/);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("what is drafted while another draft is being sent is kept", async () => {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "clip-appr-race-"));
+    const input = { key: "gh:acme/web-app#42", kind: "pr-comment", summary: "Comment", payload: { body: "Hi" } } as const;
+    try {
+      const item = enqueueApproval(stateDir, input);
+      const list = await decideApproval(stateDir, input.key, item.id, "approve", {
+        executor() {
+          expect(loadApprovals(stateDir, input.key).map((a) => a.status)).toEqual(["sending"]);
+          enqueueApproval(stateDir, input);
+          return "sent";
+        },
+      });
+      expect(list.map((a) => a.status)).toEqual(["approved", "pending"]);
+      expect(loadApprovals(stateDir, input.key)).toEqual(list);
+    } finally {
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+
+  test("a posted reply whose thread cannot be resolved counts as posted", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "clip-appr-resolve-"));
+    const key = "gh:acme/web-app#42";
+    try {
+      fs.writeFileSync(
+        path.join(root, "gh"),
+        "#!/bin/sh\ncase \"$*\" in *graphql*) echo 'HTTP 502' >&2; exit 1 ;; *) echo '{}' ;; esac\n",
+        { mode: 0o755 },
+      );
+      const item = enqueueApproval(root, {
+        key,
+        kind: "pr-reply",
+        summary: "Reply",
+        payload: { owner: "acme", repo: "web-app", prNumber: 42, commentId: 9, threadId: "T", resolveThread: true, body: "Done" },
+      });
+      const env = { ...(process.env as Record<string, string>), PATH: `${root}:${process.env.PATH}` };
+      const [decided] = await decideApproval(root, key, item.id, "approve", { env });
+      expect(decided!.status).toBe("approved");
+      expect(decided!.result).toContain("thread not resolved");
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
