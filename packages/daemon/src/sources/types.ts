@@ -1,14 +1,9 @@
 import type {
-  Artifact,
   ArtifactFocus,
   CaptureCoverage,
-  ChangeEntry,
-  CrossSourceDiscrepancy,
-  DurableTask,
   IdentityScope,
   SourceAccessState,
   SourceLink,
-  SourceSnapshot,
 } from "@clip/shared";
 
 export interface SourceResolveInput {
@@ -78,12 +73,3 @@ export type StructuredFields = {
   checks?: CheckField[];
   node?: NodeField;
 };
-
-export interface SuggestionContext {
-  artifact: Artifact;
-  snapshot: SourceSnapshot;
-  task?: DurableTask;
-  /** Defaults to `task.pendingChanges`. */
-  changes?: ChangeEntry[];
-  discrepancies?: CrossSourceDiscrepancy[];
-}

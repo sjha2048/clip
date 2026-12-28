@@ -27,7 +27,7 @@ import { loadApprovals, taskApprovalKey } from "./approvals.ts";
 import { buildBrief } from "./brief.ts";
 import { CompanionHub } from "./companion.ts";
 import { linkedKey, privateDirId, withoutProfile } from "./identity.ts";
-import { findDiscrepancies, findPrDependencies, linkedKeys, materialVersion } from "./links.ts";
+import { linkedKeys, materialVersion } from "./links.ts";
 import {
   appendMemoryEntry,
   deleteCaptures,
@@ -42,12 +42,7 @@ import {
 } from "./memory.ts";
 import { artifactDir, memoryMarkdownPath, workspaceDir } from "./paths.ts";
 import { dirOwner, recallView } from "./recall.ts";
-import {
-  detectChanges,
-  resolveSourceInvocation,
-  suggestActions,
-  type SourceCaptureInput,
-} from "./sources/index.ts";
+import { detectChanges, resolveSourceInvocation, type SourceCaptureInput } from "./sources/index.ts";
 import { ClipStore, decisionSources } from "./store.ts";
 import { getWorkstreamForArtifact } from "./workstreams.ts";
 
@@ -334,55 +329,24 @@ export class TaskRuntime {
     );
   }
 
-  /** The parts of a task that may be quoted in a prompt. */
-  private withoutRevoked(task: DurableTask): DurableTask {
-    const revoked = this.store.revocations();
-    if (revoked([task.scopedKey])) {
-      return { ...task, objective: undefined, decisions: [], failedAttempts: [], pendingQuestions: [], pendingChanges: [] };
-    }
-    return {
-      ...task,
-      decisions: task.decisions.filter((d) => !revoked(decisionSources(d))),
-      pendingQuestions: task.pendingQuestions.filter((q) => !revoked(q.sources ?? [])),
-    };
-  }
-
-  /** The decisions the user has yet to confirm, of those that may be quoted. */
+  /** The decisions the user has yet to confirm, without those that draw on removed pages. */
   proposedDecisions(taskId: string): DecisionRecord[] {
     const task = this.store.getTask(taskId);
-    return task ? this.withoutRevoked(task).decisions.filter((d) => d.status === "proposed") : [];
+    if (!task) return [];
+    const revoked = this.store.revocations();
+    return task.decisions.filter((d) => d.status === "proposed" && !revoked([task.scopedKey, ...decisionSources(d)]));
   }
 
-  private async describe(invocationId: string, { task, snapshot, choice }: Binding): Promise<InvocationResult> {
-    const revoked = this.store.revocations();
-    const siblingTasks = this.store.findTasksByScopedKey(task.scopedKey).filter((t) => t.taskId !== task.taskId);
-    const discrepancies = findDiscrepancies(this.store, task, revoked);
-    // Suggestions become prompts, so they are built only from content that may be sent.
-    const usable = this.withoutRevoked(task);
-    const context = {
-      artifact: { ...snapshot.artifact, focus: task.focus },
-      snapshot,
-      task: usable,
-      changes: usable.pendingChanges,
-      discrepancies,
-    };
-    const suggestions = suggestActions(context);
-    const prDependencies = await findPrDependencies(this.store, this.stateDir, task, revoked);
-
+  private describe(invocationId: string, { task, snapshot, choice }: Binding): InvocationResult {
     return {
       invocationId,
       bindingStatus: choice ? "ambiguous" : task.kind === "scratch" ? "scratch" : "bound",
       ambiguityReason: choice?.reason,
       candidates: choice?.candidates,
       task,
-      siblingTasks,
       snapshot,
-      pendingChanges: usable.pendingChanges,
-      suggestions,
-      discrepancies,
-      prDependencies,
-      coverage: snapshot.coverage,
-      coverageLabel: snapshot.coverageNote ?? "",
+      // Changes quote the page, so removed access withholds them.
+      pendingChanges: this.store.revocations()([task.scopedKey]) ? [] : task.pendingChanges,
     };
   }
 

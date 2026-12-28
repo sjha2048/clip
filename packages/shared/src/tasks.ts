@@ -69,15 +69,6 @@ export interface ChangeEntry {
   confidence: "verified" | "partial";
 }
 
-export interface ActionSuggestion {
-  id: string;
-  label: string;
-  promptTemplate: string;
-  kind: "compare" | "check" | "summarize" | "investigate" | "draft" | "recheck" | "attach-context";
-  groundedIn: string[];
-  partial?: boolean;
-}
-
 export interface EvidenceLink {
   id: string;
   sourceKey: string;
@@ -184,28 +175,6 @@ export interface ClipNotification {
   createdAt: number;
 }
 
-export interface CrossSourceDiscrepancy {
-  id: string;
-  decisionId: string;
-  decisionText: string;
-  localSourceUrl?: string;
-  linkedSourceKey: string;
-  linkedSourceUrl?: string;
-  previousRevision?: string;
-  currentRevision?: string;
-  previousExcerpt?: string;
-  currentExcerpt?: string;
-  summary: string;
-}
-
-export interface PrDependencyStatus {
-  siblingKey: string;
-  siblingUrl?: string;
-  commitSha?: string;
-  status: "present-in-head" | "sibling-only" | "unverified";
-  evidence: string;
-}
-
 /** One target the user can pick when the page alone does not identify the task. */
 export interface BindingCandidate {
   task: DurableTask;
@@ -222,14 +191,8 @@ export interface InvocationResult {
   /** Every choice, including starting fresh, when `bindingStatus` is "ambiguous". */
   candidates?: BindingCandidate[];
   task: DurableTask;
-  siblingTasks: DurableTask[];
   snapshot?: SourceSnapshot;
   pendingChanges: ChangeEntry[];
-  suggestions: ActionSuggestion[];
-  discrepancies: CrossSourceDiscrepancy[];
-  prDependencies: PrDependencyStatus[];
-  coverage: CaptureCoverage;
-  coverageLabel: string;
 }
 
 export interface MenuStatus {

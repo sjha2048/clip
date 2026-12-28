@@ -256,7 +256,7 @@ Releases are cut from an Apple Silicon Mac with `gh` logged in. `release` builds
 
 ### Source verification
 
-Fixture tests cover identity, change detection, suggestions and restart. Reading the live sites depends on their page structure and has not been verified yet.
+Fixture tests cover identity, change detection and restart. Reading the live sites depends on their page structure and has not been verified yet.
 
 | Source | Fixture tests | Live site |
 |---|---|---|
