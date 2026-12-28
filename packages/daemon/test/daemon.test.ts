@@ -12,23 +12,23 @@ import {
 import { startDaemon } from "../src/daemon.ts";
 import { encodeNativeMessage, NativeFrameReader } from "../src/framing.ts";
 import { configPath, pidPath } from "../src/paths.ts";
+import { APPROVED_MODEL, standInLaunch, writeStandIn } from "./fixtures/stand-in-harness.ts";
 
 const HOST_ENTRY = path.resolve(import.meta.dir, "../src/host.ts");
 
 function createTempStateDir(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "clip-t-"));
-  fs.writeFileSync(
-    configPath(dir),
-    JSON.stringify({
-      harness: {
-        name: "sh",
-        command: "/bin/sh",
-        args: ["-i"],
-      },
-    }),
-    "utf8",
-  );
+  fs.writeFileSync(configPath(dir), JSON.stringify({ harness: "pi", ...APPROVED_MODEL }), "utf8");
   return dir;
+}
+
+/** A daemon whose sessions run an interactive shell through the restricted launch path. */
+function startStandInDaemon(stateDir: string, ids?: string[]) {
+  return startDaemon({
+    modelLaunch: standInLaunch(writeStandIn(path.join(stateDir, "stand-in.sh")), ids),
+    stateDir,
+    registerSignals: false,
+  });
 }
 
 class MessageQueue<T> {
@@ -268,7 +268,7 @@ describe("daemon Unix socket survival", () => {
     let stopDaemon: (() => void) | null = null;
 
     try {
-      const started = await startDaemon({ modelLaunch: { testOnlyUnrestricted: true }, stateDir, registerSignals: false });
+      const started = await startStandInDaemon(stateDir);
       expect(started.alreadyRunning).toBe(false);
       if (started.alreadyRunning) throw new Error("unexpected alreadyRunning");
       stopDaemon = started.stop;
@@ -429,19 +429,19 @@ describe("harness switcher", () => {
     const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "clip-h-"));
     fs.writeFileSync(
       configPath(stateDir),
-      JSON.stringify({
-        defaultHarness: "first",
-        harnesses: [
-          { id: "first", label: "first", command: "/bin/sh", args: ["-i"] },
-          { id: "second", label: "second", command: "/bin/sh", args: ["-i"] },
-        ],
-      }),
+      JSON.stringify({ defaultHarness: "pi", ...APPROVED_MODEL }),
       "utf8",
     );
+    // The harness list offers what is installed on PATH.
+    const fakeBin = path.join(stateDir, "fake-bin");
+    fs.mkdirSync(fakeBin);
+    for (const name of ["omp", "pi"]) writeStandIn(path.join(fakeBin, name));
 
     const prevSkip = process.env.CLIP_SKIP_SHELL_ENV;
+    const prevPath = process.env.PATH;
     process.env.CLIP_SKIP_SHELL_ENV = "1";
-    const started = await startDaemon({ modelLaunch: { testOnlyUnrestricted: true }, stateDir, registerSignals: false });
+    process.env.PATH = `${fakeBin}${path.delimiter}${prevPath ?? "/usr/bin:/bin"}`;
+    const started = await startStandInDaemon(stateDir, ["omp", "pi"]);
     if (started.alreadyRunning) throw new Error("expected fresh daemon");
 
     try {
@@ -449,34 +449,34 @@ describe("harness switcher", () => {
       c1.send({ type: "harnesses" });
       const catalog = await c1.queue.waitFor((m) => m.type === "harnesses");
       if (catalog.type !== "harnesses") throw new Error("unreachable");
-      expect(catalog.defaultHarness).toBe("first");
-      expect(catalog.harnesses.some((h) => h.id === "first")).toBe(true);
-      expect(catalog.harnesses.some((h) => h.id === "second")).toBe(true);
+      expect(catalog.defaultHarness).toBe("pi");
+      expect(catalog.harnesses.some((h) => h.id === "pi")).toBe(true);
+      expect(catalog.harnesses.some((h) => h.id === "omp")).toBe(true);
 
       c1.send({ type: "attach", key: DEFAULT_SESSION_KEY, cols: 80, rows: 24 });
       const a1 = await c1.queue.waitFor((m) => m.type === "attached");
       if (a1.type !== "attached") throw new Error("unreachable");
-      expect(a1.session.harness).toBe("first");
+      expect(a1.session.harness).toBe("pi");
       const firstPid = a1.session.pid!;
 
       // Switch to second harness.
-      c1.send({ type: "restart", key: DEFAULT_SESSION_KEY, cols: 80, rows: 24, harness: "second" });
+      c1.send({ type: "restart", key: DEFAULT_SESSION_KEY, cols: 80, rows: 24, harness: "omp" });
       const a2 = await c1.queue.waitFor((m) => m.type === "attached");
       if (a2.type !== "attached") throw new Error("unreachable");
       expect(a2.reattached).toBe(false);
-      expect(a2.session.harness).toBe("second");
+      expect(a2.session.harness).toBe("omp");
       expect(a2.session.pid).not.toBe(firstPid);
       const secondPid = a2.session.pid!;
 
       await c1.close();
 
-      // Reattaching with a different preferred harness must keep the live session ("second").
+      // Reattaching with a different preferred harness must keep the live session ("omp").
       const c2 = await connectUnixClient(started.socketPath);
-      c2.send({ type: "attach", key: DEFAULT_SESSION_KEY, cols: 80, rows: 24, harness: "first" });
+      c2.send({ type: "attach", key: DEFAULT_SESSION_KEY, cols: 80, rows: 24, harness: "pi" });
       const a3 = await c2.queue.waitFor((m) => m.type === "attached");
       if (a3.type !== "attached") throw new Error("unreachable");
       expect(a3.reattached).toBe(true);
-      expect(a3.session.harness).toBe("second");
+      expect(a3.session.harness).toBe("omp");
       expect(a3.session.pid).toBe(secondPid);
 
       await c2.close();
@@ -484,6 +484,8 @@ describe("harness switcher", () => {
       started.stop();
       if (prevSkip === undefined) delete process.env.CLIP_SKIP_SHELL_ENV;
       else process.env.CLIP_SKIP_SHELL_ENV = prevSkip;
+      if (prevPath === undefined) delete process.env.PATH;
+      else process.env.PATH = prevPath;
       fs.rmSync(stateDir, { recursive: true, force: true });
     }
   });
@@ -503,16 +505,13 @@ describe("artifact binding and live context", () => {
     );
     fs.writeFileSync(
       configPath(stateDir),
-      JSON.stringify({
-        harness: { name: "sh", command: "/bin/sh", args: ["-i"] },
-        repoRoots: [path.join(root, "repos")],
-      }),
+      JSON.stringify({ harness: "pi", ...APPROVED_MODEL, repoRoots: [path.join(root, "repos")] }),
       "utf8",
     );
 
     const prevSkip = process.env.CLIP_SKIP_SHELL_ENV;
     process.env.CLIP_SKIP_SHELL_ENV = "1";
-    const started = await startDaemon({ modelLaunch: { testOnlyUnrestricted: true }, stateDir, registerSignals: false });
+    const started = await startStandInDaemon(stateDir);
     if (started.alreadyRunning) throw new Error("expected fresh daemon");
 
     try {

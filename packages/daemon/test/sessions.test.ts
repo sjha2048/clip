@@ -5,11 +5,13 @@ import path from "node:path";
 import type { ServerMessage } from "@clip/shared";
 import { configPath } from "../src/paths.ts";
 import { SessionManager, type ClientSink } from "../src/sessions.ts";
+import { APPROVED_MODEL, standInLaunch, writeStandIn } from "./fixtures/stand-in-harness.ts";
 
 let stateDir: string;
 
 beforeEach(() => {
   stateDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "clip-sessions-")));
+  fs.writeFileSync(configPath(stateDir), JSON.stringify({ harness: "pi", ...APPROVED_MODEL }), "utf8");
 });
 
 afterEach(() => {
@@ -32,29 +34,18 @@ class Client {
 describe("SessionManager attach", () => {
   test("serializes concurrent attaches and can be canceled by kill", async () => {
     const startLog = path.join(stateDir, "starts.log");
-    const scriptPath = path.join(stateDir, "session-harness.sh");
-    fs.writeFileSync(
-      scriptPath,
+    const script = writeStandIn(
+      path.join(stateDir, "session-harness.sh"),
       [
-        "#!/bin/sh",
         `printf 'START\\n' >> ${JSON.stringify(startLog)}`,
         "echo READY",
         "while IFS= read -r line; do echo \"GOT:$line\"; done",
-        "",
       ].join("\n"),
-      { encoding: "utf8", mode: 0o755 },
     );
-    const manager = new SessionManager(
-      stateDir,
-      {
-        id: "test-sh",
-        name: "test-sh",
-        label: "Test shell",
-        command: "/bin/sh",
-        args: [scriptPath],
-      },
-      { testOnlyUnrestricted: true },
-    );
+    const manager = new SessionManager(stateDir, standInLaunch(script), {
+      PATH: process.env.PATH ?? "/usr/bin:/bin",
+      HOME: stateDir,
+    });
     const key = "gh:acme/demo-repo#77";
     const untilStarted = async () => {
       for (let i = 0; i < 200 && !fs.existsSync(startLog); i++) await Bun.sleep(20);
@@ -90,30 +81,15 @@ describe("SessionManager attach", () => {
   });
 
   test("shares in-flight launches and aborts them on revoke or kill", async () => {
-    const script = path.join(stateDir, "fake-harness.sh");
-    fs.writeFileSync(
-      script,
-      '#!/bin/sh\necho READY\nwhile IFS= read -r line; do :; done\n',
-      { mode: 0o755 },
-    );
-    fs.writeFileSync(
-      configPath(stateDir),
-      JSON.stringify({
-        harness: "pi",
-        model: "approved-a/a-model",
-        approvedProviders: [{ id: "approved-a", hosts: ["127.0.0.1"], defaultModel: "a-model" }],
-      }),
-      "utf8",
+    const script = writeStandIn(
+      path.join(stateDir, "fake-harness.sh"),
+      "echo READY\nwhile IFS= read -r line; do :; done",
     );
     const makeManager = (gate: Promise<void>, onGuard: () => void) =>
       new SessionManager(
         stateDir,
-        undefined,
         {
-          harnesses: [{ id: "pi", label: "Pi" }],
-          executableOverride: script,
-          listModels: async (_harness, list) =>
-            list.map((p) => ({ provider: p.id, models: [p.defaultModel!] })),
+          ...standInLaunch(script),
           verifyGuardOverride: async () => {
             onGuard();
             await gate;

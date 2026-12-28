@@ -57,11 +57,6 @@ export interface PrepareModelLaunchOptions extends ModelPolicyOptions {
     hash?: string;
     error?: string;
   }>;
-  /**
-   * Explicit programmatic bypass for legacy unit tests that use shell-script stand-in
-   * harnesses. Never read from config or environment; production paths leave it unset.
-   */
-  testOnlyUnrestricted?: boolean;
 }
 
 function readJsonFile(file: string): Record<string, unknown> | undefined {

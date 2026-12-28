@@ -14,14 +14,7 @@ import {
   type WorktreeInfo,
 } from "@clip/shared";
 import { decideApproval, loadApprovals } from "./approvals.ts";
-import {
-  loadHarnessCatalog,
-  readConfigFile,
-  readSavedHarnessChoice,
-  resolveShellEnv,
-  type HarnessCatalog,
-  type HarnessConfig,
-} from "./config.ts";
+import { readConfigFile, readSavedHarnessChoice, resolveShellEnv } from "./config.ts";
 import {
   buildRestrictedHarnessCommand,
   type HarnessLaunchOverrides,
@@ -60,9 +53,9 @@ interface ManagedSession {
   key: string;
   sessionId: string;
   harness: string;
-  provider?: string;
-  model?: string;
-  modelSelector?: string;
+  provider: string;
+  model: string;
+  modelSelector: string;
   cwd: string;
   repoRoot?: string;
   worktreePath?: string;
@@ -209,10 +202,7 @@ function chunkUtf8(str: string, maxBytes: number): string[] {
 
 export class SessionManager {
   private readonly stateDir: string;
-  private readonly injectedHarness?: HarnessConfig;
   private readonly modelLaunch?: HarnessLaunchOverrides;
-  private readonly legacyMode: boolean;
-  private readonly catalog?: HarnessCatalog;
   private readonly shellEnv?: Record<string, string>;
   private readonly sessions = new Map<string, ManagedSession>();
   private readonly prHeadRefs = new Map<string, string>();
@@ -228,20 +218,12 @@ export class SessionManager {
 
   constructor(
     stateDir: string,
-    harness?: HarnessConfig,
     modelLaunch?: HarnessLaunchOverrides,
     shellEnv?: Record<string, string>,
   ) {
     this.stateDir = stateDir;
-    this.injectedHarness = harness;
     this.modelLaunch = modelLaunch;
     this.shellEnv = shellEnv;
-    this.legacyMode = modelLaunch?.testOnlyUnrestricted === true;
-    if (this.legacyMode || harness) {
-      this.catalog = harness
-        ? { defaultHarness: harness.id, harnesses: [harness] }
-        : loadHarnessCatalog(stateDir, resolveShellEnv());
-    }
     try {
       ensureCliLauncher(stateDir);
     } catch {
@@ -250,12 +232,6 @@ export class SessionManager {
   }
 
   listHarnesses(): { harnesses: HarnessDescriptor[]; defaultHarness: string } {
-    if (this.legacyMode && this.catalog) {
-      return {
-        harnesses: this.catalog.harnesses.map((h) => ({ id: h.id, label: h.label })),
-        defaultHarness: this.catalog.defaultHarness,
-      };
-    }
     // Only installed built-in harnesses are selectable. Custom harness commands are refused.
     const installed = installedHarnesses(this.shellEnv ?? resolveShellEnv());
     const saved = readSavedHarnessChoice(this.stateDir);
@@ -368,28 +344,14 @@ export class SessionManager {
     controller.abort();
   }
 
-  private resolveHarness(id?: string): HarnessConfig {
-    if (!this.catalog) throw new Error("Harness catalog is unavailable");
-    if (id) {
-      const found = this.catalog.harnesses.find((h) => h.id === id);
-      if (!found) throw new Error(`Unknown harness "${id}"`);
-      return found;
-    }
-    const def =
-      this.catalog.harnesses.find((h) => h.id === this.catalog!.defaultHarness) ??
-      this.catalog.harnesses[0];
-    if (!def) throw new Error("No harnesses configured");
-    return def;
-  }
-
   private toInfo(session: ManagedSession): SessionInfo {
     return {
       key: session.key,
       sessionId: session.sessionId,
       harness: session.harness,
-      ...(session.provider ? { provider: session.provider } : {}),
-      ...(session.model ? { model: session.model } : {}),
-      ...(session.modelSelector ? { modelSelector: session.modelSelector } : {}),
+      provider: session.provider,
+      model: session.model,
+      modelSelector: session.modelSelector,
       cwd: session.cwd,
       repoRoot: session.repoRoot,
       worktreePath: session.worktreePath,
@@ -757,49 +719,16 @@ export class SessionManager {
         ? [...configArgs]
         : undefined;
     const baseEnv = this.shellEnv ?? resolveShellEnv();
-    let built: {
-      command: string[];
-      env: Record<string, string>;
-      harnessId: string;
-      provider?: string;
-      model?: string;
-      selector?: string;
-    };
-    if (this.legacyMode) {
-      const legacyHarness = this.resolveHarness(opts.harness);
-      const resolvedArgs = legacyHarness.args.map((arg) =>
-        arg
-          .replaceAll("{sessionId}", harnessSessionId)
-          .replaceAll("{sessionUuid}", taskIdToUuid(harnessSessionId))
-          .replaceAll("{workspace}", cwd)
-          .replaceAll("{promptFile}", promptFile)
-          .replaceAll("{contextFile}", contextFile),
-      );
-      built = {
-        command: [legacyHarness.command, ...resolvedArgs],
-        env: baseEnv,
-        harnessId: legacyHarness.id,
-      };
-    } else {
-      const command = await buildRestrictedHarnessCommand({
-        ...(this.modelLaunch ?? {}),
-        stateDir: this.stateDir,
-        env: baseEnv,
-        cwd,
-        existingHarness,
-        sessionIds,
-        promptFile,
-        userArgs,
-      });
-      built = {
-        command: command.command,
-        env: command.env,
-        harnessId: command.harnessId,
-        provider: command.provider,
-        model: command.model,
-        selector: command.selector,
-      };
-    }
+    const built = await buildRestrictedHarnessCommand({
+      ...this.modelLaunch,
+      stateDir: this.stateDir,
+      env: baseEnv,
+      cwd,
+      existingHarness,
+      sessionIds,
+      promptFile,
+      userArgs,
+    });
     if (this.access().revoked([key])) {
       throw new Error(REVOKED_PAGE);
     }
@@ -846,9 +775,9 @@ export class SessionManager {
         key,
         sessionId,
         harness: built.harnessId,
-        ...(built.provider ? { provider: built.provider } : {}),
-        ...(built.model ? { model: built.model } : {}),
-        ...(built.selector ? { modelSelector: built.selector } : {}),
+        provider: built.provider,
+        model: built.model,
+        modelSelector: built.selector,
         cwd,
         repoRoot,
         worktreePath: activeWorktreePath,

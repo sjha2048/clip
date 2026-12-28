@@ -1,27 +1,12 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { DEFAULT_HARNESS, HARNESS_PRESETS } from "@clip/shared";
 import type { AcpAgent } from "./acp.ts";
 import { configPath, ensureDir } from "./paths.ts";
 
 export interface RepoMatchConfig {
   repoRoots?: string[];
   repoOverrides?: Record<string, string>;
-}
-
-export interface HarnessConfig {
-  id: string;
-  label: string;
-  /** Alias for id kept for compatibility. */
-  name: string;
-  command: string;
-  args: string[];
-}
-
-export interface HarnessCatalog {
-  defaultHarness: string;
-  harnesses: HarnessConfig[];
 }
 
 export interface ConfiguredAgent extends AcpAgent {
@@ -137,164 +122,6 @@ export function readConfigFileState(stateDir: string): ConfigFileState {
 
 export function readConfigFile(stateDir: string): ClipConfigFile | null {
   return readConfigFileState(stateDir).config;
-}
-
-function resolveCommand(command: string, shellEnv: Record<string, string>): string {
-  if (command === "{shell}") {
-    return shellEnv.SHELL || "/bin/zsh";
-  }
-  return command;
-}
-
-function isCommandAvailable(command: string, shellEnv: Record<string, string>): boolean {
-  const resolved = resolveCommand(command, shellEnv);
-  if (path.isAbsolute(resolved)) {
-    try {
-      fs.accessSync(resolved, fs.constants.X_OK);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-  return Bun.which(resolved, { PATH: shellEnv.PATH ?? process.env.PATH }) !== null;
-}
-
-function normalizeCustomEntry(entry: CustomHarnessEntry, fallback?: HarnessConfig): HarnessConfig | null {
-  const id =
-    typeof entry.id === "string" && entry.id.length > 0
-      ? entry.id
-      : typeof entry.name === "string" && entry.name.length > 0
-        ? entry.name
-        : fallback?.id;
-  const command =
-    typeof entry.command === "string" && entry.command.length > 0
-      ? entry.command
-      : fallback?.command;
-  if (!id || !command) return null;
-
-  const label =
-    typeof entry.label === "string" && entry.label.length > 0
-      ? entry.label
-      : typeof entry.name === "string" && entry.name.length > 0
-        ? entry.name
-        : id;
-  const args =
-    Array.isArray(entry.args) && entry.args.every((a): a is string => typeof a === "string")
-      ? [...entry.args]
-      : fallback
-        ? [...fallback.args]
-        : [];
-
-  return { id, label, name: id, command, args };
-}
-
-export function loadHarnessCatalog(
-  stateDir: string,
-  shellEnv: Record<string, string> = resolveShellEnv(),
-): HarnessCatalog {
-  const byId = new Map<string, HarnessConfig>();
-  const explicitIds = new Set<string>();
-
-  for (const preset of HARNESS_PRESETS) {
-    byId.set(preset.id, {
-      id: preset.id,
-      label: preset.label,
-      name: preset.id,
-      command: resolveCommand(preset.command, shellEnv),
-      args: [...preset.args],
-    });
-  }
-
-  let defaultId: string = DEFAULT_HARNESS.name;
-  const cfg = readConfigFile(stateDir);
-
-  if (cfg?.harnesses && Array.isArray(cfg.harnesses)) {
-    for (const rawEntry of cfg.harnesses) {
-      if (!rawEntry || typeof rawEntry !== "object") continue;
-      const existing =
-        typeof rawEntry.id === "string" ? byId.get(rawEntry.id) : undefined;
-      const normalized = normalizeCustomEntry(rawEntry, existing);
-      if (normalized) {
-        normalized.command = resolveCommand(normalized.command, shellEnv);
-        byId.set(normalized.id, normalized);
-        explicitIds.add(normalized.id);
-      }
-    }
-  }
-
-  const hasStringHarness = typeof cfg?.harness === "string" && cfg.harness.trim().length > 0;
-  if (hasStringHarness) {
-    const id = (cfg!.harness as string).trim();
-    defaultId = id;
-    if (!byId.has(id)) {
-      byId.set(id, {
-        id,
-        label: id,
-        name: id,
-        command: resolveCommand(id, shellEnv),
-        args: [],
-      });
-    }
-    explicitIds.add(id);
-  } else if (cfg?.harness && typeof cfg.harness === "object") {
-    const fallback: HarnessConfig = {
-      id: DEFAULT_HARNESS.name,
-      label: DEFAULT_HARNESS.name,
-      name: DEFAULT_HARNESS.name,
-      command: DEFAULT_HARNESS.command,
-      args: [...DEFAULT_HARNESS.args],
-    };
-    const legacy = normalizeCustomEntry(cfg.harness, fallback);
-    if (legacy) {
-      legacy.command = resolveCommand(legacy.command, shellEnv);
-      byId.set(legacy.id, legacy);
-      explicitIds.add(legacy.id);
-      defaultId = legacy.id;
-    }
-  }
-
-  if (!hasStringHarness && typeof cfg?.defaultHarness === "string" && byId.has(cfg.defaultHarness)) {
-    defaultId = cfg.defaultHarness;
-  }
-
-  const commandOverride =
-    typeof cfg?.harnessCommand === "string" && cfg.harnessCommand.trim().length > 0
-      ? resolveCommand(cfg.harnessCommand.trim(), shellEnv)
-      : undefined;
-  const argsOverride =
-    Array.isArray(cfg?.harnessArgs) && cfg.harnessArgs.every((a): a is string => typeof a === "string")
-      ? [...cfg.harnessArgs]
-      : undefined;
-
-  if (commandOverride || argsOverride) {
-    const current = byId.get(defaultId);
-    if (current) {
-      byId.set(defaultId, {
-        ...current,
-        command: commandOverride ?? current.command,
-        args: argsOverride ?? current.args,
-      });
-      explicitIds.add(defaultId);
-    }
-  }
-
-  const available: HarnessConfig[] = [];
-  for (const entry of byId.values()) {
-    if (explicitIds.has(entry.id) || isCommandAvailable(entry.command, shellEnv)) {
-      available.push(entry);
-    }
-  }
-
-  // Ensure defaultHarness is always present and valid.
-  if (!available.some((h) => h.id === defaultId)) {
-    const fallback = available[0] ?? byId.get(defaultId);
-    if (fallback) {
-      if (!available.includes(fallback)) available.unshift(fallback);
-      defaultId = fallback.id;
-    }
-  }
-
-  return { defaultHarness: defaultId, harnesses: available };
 }
 
 /** Agents Clip knows without any config. An entry in config.json replaces the one for its id. */

@@ -492,7 +492,6 @@ describe("real harness launch path with fake providers", () => {
     const sessions = new SessionManager(
       stateDir,
       undefined,
-      undefined,
       baseEnv(home, { OPENAI_API_KEY: "fake-openai-key", OPENAI_BASE_URL: `${decoy.baseUrl}/v1` }),
     );
     const key = "https://example.test/policy";

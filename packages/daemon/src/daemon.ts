@@ -87,7 +87,7 @@ export function canConnectUnix(sock: string, timeoutMs = 500): Promise<boolean> 
 export interface StartDaemonOptions {
   stateDir?: string;
   registerSignals?: boolean;
-  /** Test-only legacy harness injection. Production leaves this unset. */
+  /** Replaces parts of the restricted launch, for tests. */
   modelLaunch?: HarnessLaunchOverrides;
   /** Explicit environment, for tests; production resolves the login shell. */
   shellEnv?: Record<string, string>;
@@ -137,7 +137,7 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<StartD
   fs.writeFileSync(pidFile, `${process.pid}\n`, { mode: 0o600 });
 
   const env = opts.shellEnv ?? resolveShellEnv();
-  const manager = new SessionManager(stateDir, undefined, opts.modelLaunch, env);
+  const manager = new SessionManager(stateDir, opts.modelLaunch, env);
   refreshHostLauncher(stateDir);
   const modelState = new ModelStateController(stateDir, env);
   const runtime = new TaskRuntime({ stateDir });
