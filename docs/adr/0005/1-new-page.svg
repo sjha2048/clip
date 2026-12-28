@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 136" width="680" height="136" role="img" aria-label="A page Clip has not worked on yet: only the prompt" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
+<title>A page Clip has not worked on yet: only the prompt</title>
+<rect x="0.5" y="0.5" width="679" height="135" rx="12" fill="#25282F" stroke="#3F444E"/>
+<circle cx="26" cy="24" r="6" fill="#ED6A5E"/>
+<circle cx="46" cy="24" r="6" fill="#F4BF4F"/>
+<circle cx="66" cy="24" r="6" fill="#61C554"/>
+<text x="340.0" y="29" fill="#E6E6E6" font-size="13" font-weight="600" text-anchor="middle">clip #11 · model picker</text>
+<line x1="20" y1="48" x2="660" y2="48" stroke="#4A505B"/>
+<text x="20" y="76" fill="#9298A3" font-size="14">❯</text>
+<text x="40" y="76" fill="#E6E6E6" font-size="14">fix the Tab bug in the picker</text>
+<rect x="292.47" y="63" width="2" height="17" rx="0" fill="#E6E6E6"/>
+<line x1="20" y1="92" x2="660" y2="92" stroke="#4A505B"/>
+<text x="20" y="117" fill="#9298A3" font-size="12">omp · Sonnet 5.6</text>
+<text x="660" y="117" fill="#9298A3" font-size="12" text-anchor="end">⏎ Send · Esc Hide</text>
+</svg>
