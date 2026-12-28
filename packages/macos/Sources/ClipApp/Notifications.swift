@@ -1,7 +1,7 @@
 import AppKit
 @preconcurrency import UserNotifications
 
-/// Local notifications bound to an exact (taskId, runId, returnUrl). No-op outside an `.app` bundle.
+/// Local notifications that lead to one task or conversation. No-op outside an `.app` bundle.
 @MainActor
 final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     private static let category = "clip.task"
@@ -46,12 +46,11 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         UserDefaults.standard.set(delivered, forKey: Self.deliveredKey)
 
         var info = ["taskId": notification.taskId, "notificationId": notification.id]
-        info["runId"] = notification.runId
         info["returnUrl"] = notification.returnUrl
         post(identifier: notification.id, title: notification.title, body: notification.body, info: info)
     }
 
-    /// A prompt that failed to send while the panel was closed.
+    /// A prompt that failed to send while the window was closed.
     func deliverFailure(message: String, taskId: String) {
         post(
             identifier: UUID().uuidString, title: "Your prompt wasn't sent", body: message,
@@ -72,57 +71,6 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     }
 
     private static func identifier(_ conversationId: String) -> String { "conversation.\(conversationId)" }
-
-    /// Posts a notification when a background PTY session changes lifecycle activity.
-    func deliverPtyActivity(
-        taskId: String,
-        title: String?,
-        url: String?,
-        activity: PtyActivity
-    ) {
-        let body: String
-        switch activity {
-        case .finished:
-            body = "Finished, ready for you"
-        case .permission:
-            body = "Needs your approval"
-        case .question:
-            body = "Has a question for you"
-        case .failed:
-            body = "Stopped with an error"
-        case .interrupted, .working:
-            return
-        }
-        postPty(taskId: taskId, title: title, url: url, body: body)
-    }
-
-    /// Posts a notification when a background PTY session exits.
-    func deliverPtyExit(
-        taskId: String,
-        title: String?,
-        url: String?,
-        exitCode: Int?
-    ) {
-        let body: String
-        if let exitCode, exitCode != 0 {
-            body = "Session exited (code \(exitCode))"
-        } else {
-            body = "Session completed"
-        }
-        postPty(taskId: taskId, title: title, url: url, body: body)
-    }
-
-    private func postPty(taskId: String, title: String?, url: String?, body: String) {
-        let heading = (title?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
-            ?? "Clip session"
-        var info: [String: String] = ["taskId": taskId]
-        if let url, !url.isEmpty { info["returnUrl"] = url }
-        post(
-            identifier: "pty.\(taskId).\(Int(Date().timeIntervalSince1970 * 1000))",
-            title: heading,
-            body: body,
-            info: info)
-    }
 
     private func post(identifier: String, title: String, body: String, info: [String: String]) {
         guard let center else { return }
@@ -149,7 +97,6 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         let info = response.notification.request.content.userInfo
         let action = response.actionIdentifier
         let taskId = info["taskId"] as? String
-        let runId = info["runId"] as? String
         let returnUrl = info["returnUrl"] as? String
         let notificationId = info["notificationId"] as? String
         let conversationId = info["conversationId"] as? String
@@ -160,9 +107,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
                 if action == Self.returnAction {
                     if let url = ReturnLink.url(returnUrl) { NSWorkspace.shared.open(url) }
                 } else {
-                    let task = TaskReference(
-                        taskId: taskId, runId: runId, returnUrl: returnUrl, conversationId: conversationId)
-                    self?.onOpen(task, notificationId)
+                    self?.onOpen(TaskReference(taskId: taskId, conversationId: conversationId), notificationId)
                 }
             }
         }

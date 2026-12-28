@@ -1,7 +1,7 @@
 import AppKit
 
-/// `--render-states <dir>`: fills the real views with fixture data and writes each state as a PNG
-/// in light and dark. Nothing is shown, focused, or sent.
+/// `--render-states <dir>`: fills the real views with fixture data and writes each state as a PNG.
+/// Nothing is shown, focused, or sent.
 @MainActor
 struct RenderStates {
     /// Swallows requests, remembering the invocation id so fixture replies can be addressed to it.
@@ -15,103 +15,30 @@ struct RenderStates {
         }
     }
 
-    @MainActor
-    private struct Scene {
-        let panel: PanelController
-        let daemon: Recorder
-
-        func deliver(_ message: [String: Any]) {
-            do {
-                let data = try JSONSerialization.data(withJSONObject: message)
-                panel.handle(try JSONDecoder().decode(ServerMessage.self, from: data))
-            } catch {
-                fatalError("bad fixture: \(error)")
-            }
-        }
-
-        func invoked(_ extra: [String: Any] = [:], task: [String: Any] = RenderStates.task()) {
-            var result: [String: Any] = [
-                "invocationId": daemon.invocationId, "bindingStatus": "bound", "task": task,
-                "siblingTasks": [Any](), "pendingChanges": [Any](), "discrepancies": [Any](),
-                "suggestions": [Any](), "harnessReady": true, "coverage": "full",
-                "coverageLabel": "",
-            ]
-            result.merge(extra) { $1 }
-            deliver(["type": "invoked", "result": result])
-        }
-
-        func type(_ text: String) {
-            panel.textView.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
-        }
-
-        func pressReturn() {
-            _ = panel.textView(panel.textView, doCommandBy: #selector(NSResponder.insertNewline(_:)))
-        }
-    }
-
     let directory: URL
-
-    private static let pageTitle = "PAY-214 Retry failed card payments"
 
     private static func modelStateFixture() -> ModelStateInfo {
         ModelStateInfo(
             approvedProviders: [
-                ApprovedProviderInfo(id: "github-copilot", hosts: ["api.githubcopilot.com"], defaultModel: "claude-sonnet-5.5"),
-                ApprovedProviderInfo(id: "approved-gateway", hosts: ["gateway.example.test"], defaultModel: "gateway-model"),
+                ApprovedProviderInfo(id: "github-copilot"),
+                ApprovedProviderInfo(id: "approved-gateway"),
             ],
             harnesses: [HarnessOption(id: "opencode", label: "OpenCode"), HarnessOption(id: "omp", label: "OMP"), HarnessOption(id: "pi", label: "Pi")],
             models: [
-                ProviderModelsInfo(provider: "github-copilot", models: ["claude-sonnet-5.5", "claude-haiku-4.5"], error: nil),
-                ProviderModelsInfo(provider: "approved-gateway", models: ["gateway-model"], error: nil),
+                ProviderModelsInfo(provider: "github-copilot", models: ["claude-sonnet-5.5", "claude-haiku-4.5"]),
+                ProviderModelsInfo(provider: "approved-gateway", models: ["gateway-model"]),
             ],
             modelsByHarness: nil,
             saved: SavedChoiceInfo(harness: "omp", model: "github-copilot/claude-sonnet-5.5"),
-            effective: EffectiveChoiceInfo(
-                harness: "omp", provider: "github-copilot", model: "claude-sonnet-5.5",
-                selector: "github-copilot/claude-sonnet-5.5"),
-            reason: nil,
-            loading: false,
-            droppedExtensions: nil,
-            loadedExtensions: nil,
-            updatedAt: 1
+            effective: EffectiveChoiceInfo(harness: "omp", selector: "github-copilot/claude-sonnet-5.5"),
+            reason: nil
         )
     }
 
     private static func task(_ extra: [String: Any] = [:]) -> [String: Any] {
-        var task: [String: Any] = [
-            "taskId": "t", "artifactKey": "jira:PAY-214", "scopedKey": "jira:PAY-214", "kind": "jira",
-            "label": pageTitle, "decisions": [Any](), "pendingChanges": [Any](), "runIds": [Any](),
-            "returnUrl": "https://example.atlassian.net/browse/PAY-214",
-        ]
+        var task: [String: Any] = ["taskId": "t", "kind": "github-pr", "label": "clip#11", "pendingChanges": [Any]()]
         task.merge(extra) { $1 }
         return task
-    }
-
-    private func scenes() -> [(String, (Scene) -> Void)] {
-        [
-            ("01-compact-empty", { _ in }),
-            ("02-compact-bound", { $0.invoked() }),
-            ("03-compact-prompt", { scene in
-                scene.invoked()
-                scene.type("Does the retry plan cover declined cards?")
-            }),
-            ("04-ade-overlay", { scene in
-                scene.deliver(["type": "pty_sessions", "sessions": [[
-                    "taskId": "t",
-                    "title": Self.pageTitle,
-                    "url": "https://example.atlassian.net/browse/PAY-214",
-                    "harness": "omp",
-                    "cwd": "/Users/dev/code/billing",
-                    "repoRoot": "/Users/dev/code/billing",
-                    "state": "running",
-                    "exitCode": NSNull(),
-                    "createdAt": 1,
-                    "lastActivityAt": 2,
-                ]]])
-                scene.invoked(task: Self.task(["harnessSessionId": "sess-1"]))
-                scene.panel.toggleDetails()
-            }),
-        ]
     }
 
     /// AppKit draws accent-colored buttons gray in a window without the keyboard, and these windows
@@ -131,23 +58,14 @@ struct RenderStates {
             FileHandle.standardError.write(Data("clip: \(error)\n".utf8))
             exit(1)
         }
+        // The conversation window is dark in both appearances; Settings follows the system.
         for appearance in [("light", NSAppearance.Name.aqua), ("dark", NSAppearance.Name.darkAqua)] {
             NSApp.appearance = NSAppearance(named: appearance.1)
-            for (name, fill) in scenes() {
-                let daemon = Recorder()
-                let panel = PanelController(daemon: daemon)
-                panel.offscreen = true
-                panel.fixtureSource = ("Google Chrome", .tab(url: "https://example.atlassian.net/browse/PAY-214", title: Self.pageTitle))
-                panel.present()
-                fill(Scene(panel: panel, daemon: daemon))
-                write(panel.panel.contentView!, background: .underPageBackgroundColor, margin: 16, "\(name)-\(appearance.0)")
-            }
             let hotKey = HotKeyController { _ in }
             let settings = SettingsController(hotKey: hotKey)
             settings.updateModelState(Self.modelStateFixture())
-            write(settings.snapshotView(), background: .windowBackgroundColor, margin: 0, "05-settings-\(appearance.0)")
+            write(settings.snapshotView(), background: .windowBackgroundColor, margin: 0, "settings-\(appearance.0)")
         }
-        // The conversation window is dark in both appearances.
         for (name, fill) in Self.windowScenes() + Self.listScenes() {
             let daemon = Recorder()
             let controller = ConversationController(daemon: daemon)
@@ -181,14 +99,11 @@ struct RenderStates {
             title: String = "model picker by sahil · Pull Request #11 · example/clip",
             sessions: [[String: Any]] = [], elsewhere: [[String: Any]] = []
         ) {
-            let task = RenderStates.task([
-                "kind": kind, "label": label, "returnUrl": "https://github.com/example/clip/pull/11",
-            ])
+            let task = RenderStates.task(["kind": kind, "label": label])
             var result: [String: Any] = [
                 "snapshot": ["title": title],
                 "invocationId": daemon.invocationId, "bindingStatus": "bound", "task": task,
-                "siblingTasks": [Any](), "pendingChanges": [Any](), "discrepancies": [Any](),
-                "suggestions": [Any](), "harnessReady": true, "coverage": "full", "coverageLabel": "",
+                "pendingChanges": [Any](),
             ]
             result.merge(extra) { $1 }
             deliver(["type": "invoked", "result": result])
@@ -247,15 +162,15 @@ struct RenderStates {
     }
 
     private static func reads() -> [[String: Any]] {
-        ["PanelController.swift", "PanelViews.swift", "Settings.swift"].enumerated().map { index, file in
+        ["ConversationWindow.swift", "PanelViews.swift", "Settings.swift"].enumerated().map { index, file in
             tool("r\(index)", "Read \(file)", "read")
         }
     }
 
     private static func smallEdit() -> [String: Any] {
-        tool("e1", "Edit PanelController.swift", "edit", [
+        tool("e1", "Edit ConversationWindow.swift", "edit", [
             "diffs": [[
-                "path": "packages/macos/Sources/ClipApp/PanelController.swift", "added": 1, "removed": 1,
+                "path": "packages/macos/Sources/ClipApp/ConversationWindow.swift", "added": 1, "removed": 1,
                 "lines": [diffLine("remove", 1209, "setModelChoice(harness)"), diffLine("add", 1209, "highlight(harness)")],
             ]],
         ])

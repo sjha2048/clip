@@ -2,7 +2,8 @@
 /**
  * Runs a single development Clip app from this checkout: builds the dev bundle, owns a dev daemon
  * whose state lives in ~/.clip-dev, launches the app through LaunchServices, and watches the
- * checkout for rebuilds/restarts.
+ * checkout for rebuilds/restarts. While a conversation is under way the daemon is not restarted
+ * for a change; press r to restart it.
  */
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -24,7 +25,7 @@ const daemonScript = path.join(root, "packages/daemon/src/daemon.ts");
 const socketPath = path.join(devStateDir, "daemon.sock");
 const pidPath = path.join(devStateDir, "daemon.pid");
 
-type WatchCategory = "macos" | "xterm" | "daemon";
+type WatchCategory = "macos" | "daemon";
 
 interface WatchedEntry {
   category: WatchCategory;
@@ -310,21 +311,13 @@ async function stopOwnedDaemon(handle: DaemonHandle | null): Promise<void> {
   }
 }
 
-interface DaemonReply {
-  ptySessions?: Array<{ state?: unknown }>;
-  menuStatus?: { running: number; needsInput: number };
-  conversations?: Array<{ status?: unknown }>;
-}
-
 /**
- * Asks the daemon for its PTY sessions (`pty_list` -> `pty_sessions`), open task runs
- * (`menu_status` -> running/needsInput) and conversations (`conversation_list`). Rejects if the
- * query does not complete.
+ * Asks the daemon for its conversations (`conversation_list`); true if a turn is under way in one of
+ * them. Rejects if the query does not complete.
  */
 function queryDevDaemon(timeoutMs = 2_000): Promise<boolean> {
   return new Promise((resolve, reject) => {
     const socket = createConnection({ path: socketPath });
-    const reply: DaemonReply = {};
     let buffer = "";
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -340,9 +333,7 @@ function queryDevDaemon(timeoutMs = 2_000): Promise<boolean> {
     socket.once("error", (error) => finish(error));
     socket.once("close", () => finish(new Error("connection closed")));
     socket.on("connect", () => {
-      socket.write(
-        ["pty_list", "menu_status", "conversation_list"].map((type) => `${JSON.stringify({ type })}\n`).join(""),
-      );
+      socket.write(`${JSON.stringify({ type: "conversation_list" })}\n`);
     });
     socket.on("data", (chunk: Buffer) => {
       buffer += chunk.toString("utf8");
@@ -366,44 +357,13 @@ function queryDevDaemon(timeoutMs = 2_000): Promise<boolean> {
           finish(new Error(detail));
           return;
         }
-        if (
-          message.type === "pty_sessions" &&
-          "sessions" in message &&
-          Array.isArray(message.sessions)
-        ) {
-          const sessions: Array<{ state?: unknown }> = [];
-          for (const session of message.sessions) {
-            if (typeof session === "object" && session !== null && "state" in session) {
-              sessions.push({ state: session.state });
-            }
-          }
-          reply.ptySessions = sessions;
-        }
-        if (
-          message.type === "menu_status" &&
-          "status" in message &&
-          typeof message.status === "object" &&
-          message.status !== null
-        ) {
-          const status = message.status;
-          const running =
-            "running" in status && Array.isArray(status.running) ? status.running.length : 0;
-          const needsInput =
-            "needsInput" in status && Array.isArray(status.needsInput)
-              ? status.needsInput.length
-              : 0;
-          reply.menuStatus = { running, needsInput };
-        }
         if (message.type === "conversation_list" && "elsewhere" in message && Array.isArray(message.elsewhere)) {
-          reply.conversations = message.elsewhere;
-        }
-        if (reply.ptySessions && reply.menuStatus && reply.conversations) {
-          const live =
-            reply.ptySessions.some((session) => session.state !== "exited") ||
-            reply.conversations.some(({ status }) =>
-              ["starting", "working", "waiting"].includes(String(status)),
-            );
-          finish(null, live || reply.menuStatus.running > 0 || reply.menuStatus.needsInput > 0);
+          // Without a task, `elsewhere` holds every conversation under way.
+          const conversations: Array<{ status?: unknown }> = message.elsewhere;
+          finish(
+            null,
+            conversations.some(({ status }) => ["starting", "working", "waiting"].includes(String(status))),
+          );
           return;
         }
       }
@@ -426,9 +386,7 @@ async function handleDaemonChange(force: boolean): Promise<void> {
     const live = await devDaemonHasLiveWork();
     if (shuttingDown) return;
     if (live) {
-      console.log(
-        "[dev] Dev daemon has a live terminal session or running task. Restart pending — press r to restart.",
-      );
+      console.log("[dev] A conversation is under way. Restart pending — press r to restart.");
       return;
     }
   }
@@ -532,7 +490,6 @@ async function scanWatched(): Promise<WatchSnapshot> {
     "macos",
     (name) => name.endsWith(".swift"),
   );
-  await addWatchedDirectory(snapshot, path.join(root, "packages/macos/Resources/xterm"), "xterm");
   await addWatchedFile(snapshot, path.join(root, "packages/macos/Resources/Info.plist"), "macos");
   await addWatchedFile(snapshot, buildScript, "macos");
   await addWatchedDirectory(snapshot, path.join(root, "packages/daemon/src"), "daemon");
@@ -601,10 +558,6 @@ async function processBatch(batch: Set<WatchCategory>, force: boolean): Promise<
     const ok = await buildDev();
     if (shuttingDown) return;
     if (ok) relaunch = true;
-  }
-  if (batch.has("xterm")) {
-    console.log("[dev] Terminal resources changed; relaunching...");
-    relaunch = true;
   }
   if (!relaunch || shuttingDown) return;
   await ensureDaemonRunning();

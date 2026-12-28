@@ -35,12 +35,9 @@ fi
 if [ -f Resources/AppIcon.icns ]; then
   cp Resources/AppIcon.icns "$staging/Contents/Resources/AppIcon.icns"
 fi
-if ! $dev && [ -d Resources/xterm ]; then
-  cp -R Resources/xterm "$staging/Contents/Resources/xterm"
-fi
 
 /usr/bin/swiftc -O -swift-version 6 -target arm64-apple-macosx14.0 \
-  -framework AppKit -framework Carbon -framework UserNotifications -framework WebKit \
+  -framework AppKit -framework Carbon -framework UserNotifications \
   -o "$staging/Contents/MacOS/Clip" \
   Sources/ClipApp/*.swift
 
