@@ -325,7 +325,7 @@ describe("identity", () => {
 
   test("the side panel and a task share memory for one Jira site and not for another", async () => {
     const { task } = await open(jira(["A"]));
-    const panels = new SessionManager(stateDir, undefined, { testOnlyUnrestricted: true });
+    const panels = new SessionManager(stateDir);
     const visit = (host: string) => {
       const url = `https://${host}/browse/APP-7`;
       const artifact = parseScopedArtifact(url, "APP-7");
@@ -489,7 +489,7 @@ describe("linked sources", () => {
 
   test("what an agent saves with the CLI keeps the sources it had seen, and removing one hides it", async () => {
     runtime.shutdown();
-    const daemon = await startDaemon({ stateDir, modelLaunch: { testOnlyUnrestricted: true } });
+    const daemon = await startDaemon({ stateDir });
     if (daemon.alreadyRunning) throw new Error("unexpected daemon");
     runtime = daemon.runtime;
     try {
@@ -799,7 +799,7 @@ test("only one daemon can own a state directory, and the next one can take over"
 
 test("the daemon asks the companion for the page and routes errors by request", async () => {
   runtime.shutdown();
-  const daemon = await startDaemon({ stateDir, modelLaunch: { testOnlyUnrestricted: true } });
+  const daemon = await startDaemon({ stateDir });
   if (daemon.alreadyRunning) throw new Error("unexpected daemon");
   const connect = async (onMessage: (msg: ServerMessage, send: (msg: object) => void) => void) => {
     let buffer = "";

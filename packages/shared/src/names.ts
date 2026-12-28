@@ -30,38 +30,6 @@ export const ALLOWED_EXTENSION_IDS: readonly string[] = [
  */
 export const DEFAULT_SESSION_KEY = "scratch";
 
-export interface HarnessPreset {
-  id: string;
-  label: string;
-  command: string;
-  args: readonly string[];
-}
-
-/**
- * Built-in harness presets. The daemon filters this list to binaries actually
- * present on the user's login-shell PATH (plus any custom entries in config.json).
- */
-export const HARNESS_PRESETS: readonly HarnessPreset[] = [
-  {
-    id: "omp",
-    label: "omp",
-    command: "omp",
-    args: ["--session-id", "{sessionUuid}", "--append-system-prompt", "{promptFile}"],
-  },
-  {
-    id: "pi",
-    label: "pi",
-    command: "pi",
-    args: ["--session-id", "{sessionId}", "--append-system-prompt", "{promptFile}"],
-  },
-  {
-    id: "opencode",
-    label: "opencode",
-    command: "opencode",
-    args: ["--session", "{sessionId}"],
-  },
-] as const;
-
 /**
  * Default harness command: omp with durable per-session UUID (--session-id).
  */

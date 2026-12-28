@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { loadHarnessCatalog, loadRepoConfig, writeModelChoice } from "../src/config.ts";
+import { loadRepoConfig, readSavedHarnessChoice, writeModelChoice } from "../src/config.ts";
 import { configPath } from "../src/paths.ts";
 
 const tempDirs: string[] = [];
@@ -30,7 +30,7 @@ describe("config.json of an earlier version", () => {
     fs.writeFileSync(configPath(stateDir), JSON.stringify(old), "utf8");
 
     expect(loadRepoConfig(stateDir).repoRoots).toEqual(["/tmp/src"]);
-    expect(loadHarnessCatalog(stateDir, { PATH: "/nonexistent" }).defaultHarness).toBe("opencode");
+    expect(readSavedHarnessChoice(stateDir)).toBe("opencode");
 
     writeModelChoice(stateDir, { harness: "pi", model: "approved-a/a-model" });
     expect(JSON.parse(fs.readFileSync(configPath(stateDir), "utf8"))).toEqual({
