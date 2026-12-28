@@ -7,6 +7,8 @@ final class SettingsController: NSObject, NSWindowDelegate {
 
     private let hotKey: HotKeyController
     var onShortcutChanged: () -> Void = {}
+    var onWindowChanged: () -> Void = {}
+    private let newWindowCheckbox = NSButton(checkboxWithTitle: "Use the new conversation window", target: nil, action: nil)
 
     private var window: NSWindow?
     private var recorder: Any?
@@ -103,6 +105,12 @@ final class SettingsController: NSObject, NSWindowDelegate {
         heading("Shortcut")
         section.addArrangedSubview(Views.row([shortcutLabel, recordButton, resetButton]))
         Views.add(shortcutStatus, to: section, width: width)
+        heading("Window")
+        newWindowCheckbox.target = self
+        newWindowCheckbox.action = #selector(newWindowChanged)
+        section.addArrangedSubview(newWindowCheckbox)
+        note("One window that grows into the conversation, drawn by Clip. It runs omp with your own setup and "
+            + "login. Off, Clip opens the terminal overlay.")
         heading("Chrome extension")
         if ClipVariant.isDev {
             note("The Chrome extension connects to the release Clip only. This build can't set it up or remove it.")
@@ -113,7 +121,8 @@ final class SettingsController: NSObject, NSWindowDelegate {
         }
         Views.add(companionStatus, to: section, width: width)
         heading("Harness and model")
-        note("Harness and model for new sessions. Only installed harnesses and approved providers are offered.")
+        note("Harness and model for new sessions in the old window and the Chrome side panel. The new window uses "
+            + "omp's own settings. Only installed harnesses and approved providers are offered.")
 
         harnessPopup.removeAllItems()
         harnessPopup.widthAnchor.constraint(equalToConstant: 160).isActive = true
@@ -173,7 +182,13 @@ final class SettingsController: NSObject, NSWindowDelegate {
         window.setContentSize(NSSize(width: column.frame.width + 40, height: column.fittingSize.height + 40))
     }
 
+    @objc private func newWindowChanged() {
+        UserDefaults.standard.set(newWindowCheckbox.state == .on, forKey: NewWindowSetting.key)
+        onWindowChanged()
+    }
+
     private func refresh() {
+        newWindowCheckbox.state = NewWindowSetting.isOn ? .on : .off
         loadHarnessConfig()
         if let state = modelState {
             applyModelState(state)
@@ -301,6 +316,7 @@ final class SettingsController: NSObject, NSWindowDelegate {
         let window = window ?? makeWindow()
         self.window = window
         if let state = modelState { applyModelState(state) }
+        newWindowCheckbox.state = .on
         repoRootsField.stringValue = Self.defaultRepoRoots.joined(separator: ", ")
         harnessSavedLabel.stringValue = ""
         display(shortcut: .standard, status: .registered, extensionSetUp: false)

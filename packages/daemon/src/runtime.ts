@@ -162,10 +162,6 @@ function makeId(prefix: string): string {
   return `${prefix}-${crypto.randomBytes(6).toString("hex")}`;
 }
 
-function hasHistory(task: DurableTask): boolean {
-  return task.runIds.length > 0 || task.decisions.length > 0;
-}
-
 function pushEvent(run: TaskRun, type: RunEvent["type"], message?: string, data?: Record<string, unknown>): void {
   if (run.events.length >= MAX_RUN_EVENTS) {
     // Tool activity is only shown live, so it goes first. The first event is the original prompt.
@@ -288,7 +284,7 @@ export class TaskRuntime {
     const [first] = bindings;
     if (bindings.length === 1) return this.describe(invocationId, first!);
     const candidates = bindings.map(({ task, snapshot }, index) => {
-      const work = hasHistory(task) ? `continue "${task.objective ?? task.decisions[0]?.text}"` : "no earlier work";
+      const work = this.hasHistory(task) ? `continue "${task.objective ?? task.decisions[0]?.text}"` : "no earlier work";
       return { task, snapshot, label: `Chrome profile ${index + 1}: ${work}` };
     });
     return this.describe(invocationId, {
@@ -334,6 +330,10 @@ export class TaskRuntime {
     return task;
   }
 
+  private hasHistory(task: DurableTask): boolean {
+    return task.runIds.length > 0 || task.decisions.length > 0 || this.store.hasConversations(task.taskId);
+  }
+
   private bind(input: SourceCaptureInput): Binding {
     let resolved = resolveSourceInvocation(input);
     const scopedKey = resolved.artifact.scopedKey ?? resolved.artifact.key;
@@ -358,7 +358,7 @@ export class TaskRuntime {
     } else {
       // An unused page-level task can take the first focus; any other task keeps its own subject.
       task =
-        own.find((t) => t.focus?.id === focus.id) ?? own.find((t) => !t.focus?.id && !hasHistory(t));
+        own.find((t) => t.focus?.id === focus.id) ?? own.find((t) => !t.focus?.id && !this.hasHistory(t));
       if (task) task.focus = { ...focus, excerpt: focus.excerpt ?? snapshot.selection?.slice(0, 200) };
     }
 
@@ -387,7 +387,7 @@ export class TaskRuntime {
 
     // The same item may have history under another profile. Never pick that silently: without a
     // companion the profile is unknown, and with one only profile-less history can be adopted.
-    if (own.some(hasHistory)) return { task, snapshot };
+    if (own.some((t) => this.hasHistory(t))) return { task, snapshot };
     const earlier = this.store
       .findTasksByArtifactKey(artifact.key)
       .filter(
@@ -395,7 +395,7 @@ export class TaskRuntime {
           t.scopedKey !== scopedKey &&
           withoutProfile(t.scopedKey) === withoutProfile(scopedKey) &&
           (!artifact.scope?.profile || !t.scope?.profile) &&
-          hasHistory(t),
+          this.hasHistory(t),
       );
     if (earlier.length === 0) return { task, snapshot };
     return {
@@ -993,8 +993,7 @@ export class TaskRuntime {
       } else {
         // The snapshot from invocation time wins: the user may have changed tabs since.
         snapshot = input.snapshot && !input.continueTaskId ? input.snapshot : this.snapshotOf(task);
-        this.requireOwnSnapshot(task, snapshot);
-        this.adoptProfile(task, snapshot);
+        this.acceptSnapshot(task, snapshot);
       }
       const { cwd, repoRoot, worktree } = await this.resolveWorkingDirectory(task);
       const brief = buildBrief({ store: this.store, stateDir: this.stateDir, task, snapshot, checkout: worktree });
@@ -1319,6 +1318,21 @@ export class TaskRuntime {
     this.store.upsertTask(task);
   }
 
+  /**
+   * Take a capture as the task's page before its content is sent anywhere: one of another item is
+   * refused, and history made without a browser profile moves to the capture's. The caller saves
+   * the task.
+   */
+  acceptSnapshot(task: DurableTask, snapshot: SourceSnapshot): void {
+    this.requireOwnSnapshot(task, snapshot);
+    this.adoptProfile(task, snapshot);
+  }
+
+  /** What the browser showed of the task's page, if this daemon has seen it. */
+  capturedSnapshot(taskId: string): SourceSnapshot | undefined {
+    return this.snapshots.get(taskId);
+  }
+
   /** Refuse page content captured from another item or another browser profile. */
   private requireOwnSnapshot(task: DurableTask, snapshot: SourceSnapshot): void {
     const { key, scopedKey = key, scope } = snapshot.artifact;
@@ -1333,8 +1347,9 @@ export class TaskRuntime {
     const { scope, scopedKey } = snapshot.artifact;
     if (!scope?.profile || !scopedKey || task.scope?.profile || scopedKey === task.scopedKey) return;
     for (const other of this.store.findTasksByScopedKey(scopedKey)) {
-      if (!hasHistory(other)) this.store.deleteTask(other.taskId);
+      if (!this.hasHistory(other)) this.store.deleteTask(other.taskId);
     }
+    this.store.moveConversations(task.taskId, scopedKey);
 
     const previousKey = task.scopedKey;
     const previousMemory = fs.readFileSync(this.memoryFile(task), "utf8");

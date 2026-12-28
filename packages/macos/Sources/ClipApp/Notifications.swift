@@ -58,6 +58,21 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
             info: ["taskId": taskId])
     }
 
+    /// A conversation that waits, finished or failed. A later one for it replaces the earlier.
+    func deliverConversation(conversationId: String, taskId: String, title: String, body: String) {
+        post(
+            identifier: Self.identifier(conversationId), title: title, body: body,
+            info: ["taskId": taskId, "conversationId": conversationId])
+    }
+
+    func withdrawConversations(_ conversationIds: [String]) {
+        let identifiers = conversationIds.map(Self.identifier)
+        center?.removePendingNotificationRequests(withIdentifiers: identifiers)
+        center?.removeDeliveredNotifications(withIdentifiers: identifiers)
+    }
+
+    private static func identifier(_ conversationId: String) -> String { "conversation.\(conversationId)" }
+
     /// Posts a notification when a background PTY session changes lifecycle activity.
     func deliverPtyActivity(
         taskId: String,
@@ -137,6 +152,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         let runId = info["runId"] as? String
         let returnUrl = info["returnUrl"] as? String
         let notificationId = info["notificationId"] as? String
+        let conversationId = info["conversationId"] as? String
         completionHandler()
         guard let taskId, action != UNNotificationDismissActionIdentifier else { return }
         DispatchQueue.main.async { [weak self] in
@@ -144,7 +160,9 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
                 if action == Self.returnAction {
                     if let url = ReturnLink.url(returnUrl) { NSWorkspace.shared.open(url) }
                 } else {
-                    self?.onOpen(TaskReference(taskId: taskId, runId: runId, returnUrl: returnUrl), notificationId)
+                    let task = TaskReference(
+                        taskId: taskId, runId: runId, returnUrl: returnUrl, conversationId: conversationId)
+                    self?.onOpen(task, notificationId)
                 }
             }
         }

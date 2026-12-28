@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 278" width="680" height="278" role="img" aria-label="Returning to a Jira ticket: a session waiting for an answer comes first" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
+<title>Returning to a Jira ticket: a session waiting for an answer comes first</title>
+<rect x="0.5" y="0.5" width="679" height="277" rx="12" fill="#25282F" stroke="#3F444E"/>
+<circle cx="26" cy="24" r="6" fill="#ED6A5E"/>
+<circle cx="46" cy="24" r="6" fill="#F4BF4F"/>
+<circle cx="66" cy="24" r="6" fill="#61C554"/>
+<text x="340.0" y="29" fill="#E6E6E6" font-size="13" font-weight="600" text-anchor="middle">PAY-214 · Retry failed payments</text>
+<circle cx="26" cy="63" r="4" fill="#7FB4E8"/>
+<text x="40" y="68" fill="#7FB4E8" font-size="13">Status changed: In Progress → In Review</text>
+<line x1="20" y1="84" x2="660" y2="84" stroke="#4A505B"/>
+<text x="20" y="112" fill="#9298A3" font-size="14">❯</text>
+<text x="40" y="112" fill="#9298A3" font-size="14">Answer “Does the plan cover declined cards?”…</text>
+<rect x="37" y="99" width="2" height="17" rx="0" fill="#E6E6E6"/>
+<line x1="20" y1="128" x2="660" y2="128" stroke="#4A505B"/>
+<text x="20" y="152" fill="#9298A3" font-size="12">On this ticket</text>
+<rect x="12" y="162" width="656" height="34" rx="6" fill="#343944"/>
+<circle cx="28" cy="179" r="4" fill="#F4BF4F"/>
+<text x="44" y="184" fill="#E6E6E6" font-size="13">Does the plan cover declined cards?</text>
+<text x="656" y="184" fill="#F4BF4F" font-size="12" text-anchor="end">needs your answer</text>
+<circle cx="28" cy="215" r="4" fill="#9CC27E"/>
+<text x="44" y="220" fill="#E6E6E6" font-size="13">Turn the criteria into tests</text>
+<text x="656" y="220" fill="#9298A3" font-size="12" text-anchor="end">Tue · 5 turns</text>
+<text x="20" y="259" fill="#9298A3" font-size="12">⏎ Open · ↑↓ Choose</text>
+<text x="660" y="259" fill="#9298A3" font-size="12" text-anchor="end">⌘N New session</text>
+</svg>

@@ -1,0 +1,1103 @@
+import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
+import fs from "node:fs";
+import path from "node:path";
+import type { Socket, Subprocess } from "bun";
+import {
+  keyToSessionId,
+  type ClientMessage,
+  type ConversationItem,
+  type ConversationState,
+  type ConversationStatus,
+  type ConversationSummary,
+  type ServerMessage,
+} from "@clip/shared";
+import { userMessage } from "../src/conversations.ts";
+import { startDaemon, type StartDaemonResult } from "../src/daemon.ts";
+import { taskIdToUuid } from "../src/harness/pty-adapters.ts";
+import { appendMemoryEntry, ensureArtifactMemory } from "../src/memory.ts";
+import { configPath, workspaceDir } from "../src/paths.ts";
+import { setPinnedRepo } from "../src/pins.ts";
+import { OMP_BIN, ompEnv, serveModel, type ModelRequest } from "./fixtures/omp.ts";
+
+setDefaultTimeout(20_000);
+
+const FAKE = path.join(import.meta.dir, "fixtures/fake-acp-agent.ts");
+const NOTION = "https://www.notion.so/acme/Launch-plan-0123456789abcdef0123456789abcdef";
+const TICKET = "https://acme.atlassian.net/browse/PAY-214";
+
+/** What the terminal stand-in does: adds a turn to the session's history and stays until stdin ends. */
+const TERMINAL_TURN = `
+const fs = require("fs");
+const file = process.env.FAKE_ACP_DIR + "/" + process.argv.at(-1) + ".json";
+const history = JSON.parse(fs.readFileSync(file, "utf8"));
+history.push({ sessionUpdate: "user_message_chunk", content: { type: "text", text: "typed in the terminal" } });
+fs.writeFileSync(file, JSON.stringify(history));
+process.stdin.on("end", () => process.exit(0)).resume();
+`;
+
+type Started = Extract<StartDaemonResult, { alreadyRunning: false }>;
+
+const cleanups: Array<() => Promise<void> | void> = [];
+
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+});
+
+/** A client that keeps what the daemon told it, the way the window does. */
+class Window {
+  readonly messages: ServerMessage[] = [];
+  readonly states = new Map<string, ConversationState>();
+  readonly items = new Map<string, ConversationItem[]>();
+  private waiting: Array<() => void> = [];
+  private socket!: Socket<undefined>;
+
+  static async open(sock: string): Promise<Window> {
+    const window = new Window();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    window.socket = await Bun.connect({
+      unix: sock,
+      socket: {
+        data(_socket, bytes) {
+          const lines = (buffer + decoder.decode(bytes, { stream: true })).split("\n");
+          buffer = lines.pop()!;
+          for (const line of lines) window.receive(JSON.parse(line) as ServerMessage);
+        },
+      },
+    });
+    return window;
+  }
+
+  private receive(message: ServerMessage): void {
+    this.messages.push(message);
+    if (message.type === "conversation_state") this.states.set(message.state.conversationId, message.state);
+    if (message.type === "conversation_opened") {
+      this.states.set(message.state.conversationId, message.state);
+      this.items.set(message.state.conversationId, message.items);
+    }
+    if (message.type === "conversation_items") {
+      const items = this.items.get(message.conversationId);
+      if (!items) throw new Error("items before conversation_opened");
+      for (const change of message.changes) {
+        const index = items.findIndex((item) => item.id === change.id);
+        if ("append" in change) {
+          const reply = items[index] as Extract<ConversationItem, { kind: "reply" }>;
+          items[index] = { ...reply, text: reply.text + change.append };
+        } else if (index === -1) items.push(change);
+        else items[index] = change;
+      }
+    }
+    for (const wake of this.waiting.splice(0)) wake();
+  }
+
+  send(message: ClientMessage): void {
+    this.socket.write(`${JSON.stringify(message)}\n`);
+  }
+
+  close(): void {
+    this.socket.end();
+  }
+
+  async until(done: () => boolean): Promise<void> {
+    while (!done()) {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      this.waiting.push(resolve);
+      await promise;
+    }
+  }
+
+  /** The first matching message at or after `from`. */
+  async next<T extends ServerMessage["type"]>(
+    type: T,
+    from = 0,
+    match: (message: Extract<ServerMessage, { type: T }>) => boolean = () => true,
+  ): Promise<Extract<ServerMessage, { type: T }>> {
+    for (;;) {
+      for (let i = from; i < this.messages.length; i++) {
+        const message = this.messages[i]!;
+        if (message.type === type && match(message as Extract<ServerMessage, { type: T }>)) {
+          return message as Extract<ServerMessage, { type: T }>;
+        }
+      }
+      const { promise, resolve } = Promise.withResolvers<void>();
+      this.waiting.push(resolve);
+      await promise;
+    }
+  }
+
+  /** The next state of the conversation with one of these statuses. */
+  async reaches(id: string, from: number, ...statuses: ConversationStatus[]): Promise<ConversationState> {
+    const message = await this.next(
+      "conversation_state",
+      from,
+      ({ state }) => state.conversationId === id && statuses.includes(state.status),
+    );
+    return message.state;
+  }
+
+  /** Items as one line each. */
+  lines(id: string): string[] {
+    return (this.items.get(id) ?? []).map((item) =>
+      item.kind === "tool" ? `tool: ${item.tool.title}` : `${item.kind}: ${item.text}`,
+    );
+  }
+
+  async page(url: string, title: string, text?: string, sourceLinks?: Array<{ url: string }>) {
+    const from = this.messages.length;
+    const invocationId = crypto.randomUUID();
+    this.send({ type: "invoke", invocationId, url, title, text, sourceLinks } as ClientMessage);
+    const { result } = await this.next("invoked", from, (message) => message.result.invocationId === invocationId);
+    return result;
+  }
+
+  /** Start a conversation and return its ID once it is no longer busy (or waits for an answer). */
+  async start(taskId: string, prompt: string, ...until: ConversationStatus[]): Promise<string> {
+    const id = crypto.randomUUID();
+    const from = this.messages.length;
+    this.send({ type: "conversation_start", conversationId: id, taskId, prompt });
+    await this.reaches(id, from, ...(until.length ? until : (["idle"] as const)));
+    return id;
+  }
+
+  async prompt(id: string, prompt: string, ...until: ConversationStatus[]): Promise<ConversationState> {
+    const from = this.messages.length;
+    this.send({ type: "conversation_prompt", conversationId: id, prompt });
+    return this.reaches(id, from, ...(until.length ? until : (["idle"] as const)));
+  }
+
+  async refused(message: ClientMessage): Promise<string> {
+    const from = this.messages.length;
+    this.send(message);
+    return (await this.next("error", from)).message;
+  }
+
+  async list(taskId?: string): Promise<{ page: ConversationSummary[]; elsewhere: ConversationSummary[] }> {
+    const from = this.messages.length;
+    this.send({ type: "conversation_list", taskId });
+    return this.next("conversation_list", from, (message) => message.taskId === taskId);
+  }
+}
+
+interface LogRecord {
+  type: string;
+  pid: number;
+  cwd?: string;
+  taskId?: string;
+  text?: string;
+}
+
+async function setup(opts: { mode?: string; command?: string } = {}) {
+  // Short, because a daemon's socket path has a small limit.
+  const root = fs.realpathSync(fs.mkdtempSync("/tmp/clip-conv-"));
+  cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }));
+  const stateDir = path.join(root, "s");
+  const agentDir = path.join(root, "agent");
+  fs.mkdirSync(stateDir);
+  fs.mkdirSync(agentDir);
+  const configure = (command: string) =>
+    fs.writeFileSync(
+      configPath(stateDir),
+      JSON.stringify({
+        repoRoots: [],
+        agents: { omp: { command, args: [FAKE], resume: ["-e", TERMINAL_TURN, "{sessionId}"] } },
+      }),
+    );
+  configure(opts.command ?? process.execPath);
+
+  // A git that waits while the gate is closed, to hold the daemon in the middle of its slow work.
+  const gateDir = path.join(root, "gate");
+  const shut = path.join(gateDir, "shut");
+  const waiting = path.join(gateDir, "waiting");
+  fs.mkdirSync(gateDir);
+  fs.writeFileSync(
+    path.join(gateDir, "git"),
+    `#!/bin/sh\nif [ -e '${shut}' ]; then : > '${waiting}'; while [ -e '${shut}' ]; do sleep 0.01; done; fi\nexec '${Bun.which("git")}' "$@"\n`,
+    { mode: 0o755 },
+  );
+  const gate = {
+    close: () => fs.writeFileSync(shut, ""),
+    open: () => fs.rmSync(shut),
+    reached: () => until(() => fs.existsSync(waiting)),
+  };
+  /** Give the item a checkout, so that preparing its folder runs git. */
+  const pin = (scopedKey: string): void => {
+    const checkout = path.join(root, "checkout");
+    fs.mkdirSync(checkout);
+    Bun.spawnSync(["git", "init", "-q", checkout]);
+    setPinnedRepo(stateDir, scopedKey, checkout);
+  };
+
+  const shellEnv: Record<string, string> = {
+    PATH: `${gateDir}${path.delimiter}${process.env.PATH!}`,
+    HOME: root,
+    FAKE_ACP_DIR: agentDir,
+    ...(opts.mode ? { FAKE_ACP_MODE: opts.mode } : {}),
+  };
+  const scripts: string[] = [];
+  let daemon: Started | undefined;
+
+  const connect = async (): Promise<Window> => {
+    const window = await Window.open(daemon!.socketPath);
+    cleanups.push(() => window.close());
+    return window;
+  };
+  const start = async (): Promise<Window> => {
+    const result = await startDaemon({
+      stateDir,
+      shellEnv,
+      openTerminal: async (file) => {
+        scripts.push(file);
+      },
+      terminalCheckMs: 20,
+    });
+    if (result.alreadyRunning) throw new Error("a daemon is already running");
+    daemon = result;
+    return connect();
+  };
+  cleanups.push(async () => daemon?.stop());
+
+  const log = (type: string): LogRecord[] => {
+    const file = path.join(agentDir, "log.jsonl");
+    if (!fs.existsSync(file)) return [];
+    const records: LogRecord[] = fs
+      .readFileSync(file, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    return records.filter((record) => record.type === type);
+  };
+  const sessionId = (id: string): string => daemon!.runtime.store.getConversation(id)!.sessionId!;
+  /** The user messages the agent received in a conversation, context included. */
+  const received = (id: string): string[] => {
+    const history: Array<{ sessionUpdate: string; content: { text: string } }> = JSON.parse(
+      fs.readFileSync(path.join(agentDir, `${sessionId(id)}.json`), "utf8"),
+    );
+    return history.filter((update) => update.sessionUpdate === "user_message_chunk").map((update) => update.content.text);
+  };
+
+  return {
+    gate,
+    pin,
+    root,
+    stateDir,
+    agentDir,
+    shellEnv,
+    scripts,
+    configure,
+    log,
+    received,
+    sessionId,
+    start,
+    connect,
+    get daemon() {
+      return daemon!;
+    },
+    async restart(): Promise<Window> {
+      await daemon!.stop();
+      return start();
+    },
+  };
+}
+
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** For what has no message: a process ending, a file another process writes. */
+async function until(done: () => boolean): Promise<void> {
+  while (!done()) await Bun.sleep(5);
+}
+
+function firstRequest(window: Window, id: string) {
+  return window.states.get(id)!.requests[0]!;
+}
+
+function answer(window: Window, id: string, optionId: string): Promise<ConversationState> {
+  const from = window.messages.length;
+  window.send({ type: "conversation_answer", conversationId: id, requestId: firstRequest(window, id).id, optionId });
+  return window.reaches(id, from, "idle");
+}
+
+describe("conversations", () => {
+  test("a start is shown at once, then the approval is answered and the turn finishes", async () => {
+    const { stateDir, start, log, received } = await setup();
+    const window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "Ship on Friday");
+    const id = crypto.randomUUID();
+
+    window.send({ type: "conversation_start", conversationId: id, taskId: task.taskId, prompt: "APPROVE rm\nplease" });
+    const opened = await window.next("conversation_opened");
+    expect(opened.state).toMatchObject({ conversationId: id, taskId: task.taskId, title: "APPROVE rm", status: "starting" });
+    expect(opened.items).toEqual([{ id: "item-1", kind: "message", text: "APPROVE rm\nplease" }]);
+
+    await window.reaches(id, 0, "waiting");
+    expect(firstRequest(window, id)).toMatchObject({
+      kind: "approval",
+      title: "Run rm",
+      options: [
+        { id: "allow_once", name: "Allow once", kind: "allow_once" },
+        { id: "allow_always", name: "Always allow", kind: "allow_always" },
+        { id: "reject_once", name: "Reject", kind: "reject_once" },
+      ],
+    });
+    const wrong = await window.refused({
+      type: "conversation_answer",
+      conversationId: id,
+      requestId: firstRequest(window, id).id,
+      optionId: "reject_always",
+    });
+    expect(wrong).toContain("not offered");
+
+    const done = await answer(window, id, "allow_once");
+
+    expect(done.requests).toEqual([]);
+    expect(window.lines(id)).toEqual(["message: APPROVE rm\nplease", "reply: Chose allow_once"]);
+    const cwd = workspaceDir(keyToSessionId(task.taskId), stateDir);
+    expect(log("new")).toMatchObject([{ cwd, taskId: task.taskId }]);
+    const [message] = received(id);
+    expect(message).toStartWith("<clip-context>\n");
+    expect(message).toContain("Ship on Friday");
+    expect(message).toEndWith("</clip-context>\n\nAPPROVE rm\nplease");
+  });
+
+  test("a question is filled in or declined", async () => {
+    const { start } = await setup();
+    const window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    const id = await window.start(task.taskId, "ASK", "waiting");
+
+    const question = firstRequest(window, id);
+    expect(question).toMatchObject({ kind: "question", message: "Fill in the form" });
+    let from = window.messages.length;
+    window.send({
+      type: "conversation_answer",
+      conversationId: id,
+      requestId: question.id,
+      values: { pick: "a", count: 3 },
+    });
+    await window.reaches(id, from, "idle");
+    expect(window.lines(id).at(-1)).toBe("reply: accept");
+
+    await window.prompt(id, "ASK", "waiting");
+    from = window.messages.length;
+    window.send({ type: "conversation_answer", conversationId: id, requestId: firstRequest(window, id).id, decline: true });
+    await window.reaches(id, from, "idle");
+    expect(window.lines(id).at(-1)).toBe("reply: decline");
+  });
+
+  test("a message typed during a turn is held and sent after it, and stop drops it", async () => {
+    const { start, log } = await setup();
+    const window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    const id = await window.start(task.taskId, "APPROVE", "waiting");
+
+    window.send({ type: "conversation_prompt", conversationId: id, prompt: "and this" });
+    window.send({ type: "conversation_prompt", conversationId: id, prompt: "and that" });
+    await window.until(() => window.states.get(id)!.held === "and this\n\nand that");
+    let from = window.messages.length;
+    await answer(window, id, "allow_once");
+
+    // The page is unchanged, so the second message goes without it.
+    expect(window.lines(id)).toEqual([
+      "message: APPROVE",
+      "reply: Chose allow_once",
+      "message: and this\n\nand that",
+      "reply: Answer to: and this\n\nand that",
+    ]);
+    // Never idle between the two turns.
+    const idles = window.messages.slice(from).filter((m) => m.type === "conversation_state" && m.state.status === "idle");
+    expect(idles).toHaveLength(1);
+    expect((await window.list(task.taskId)).page).toMatchObject([{ conversationId: id, turns: 2 }]);
+
+    await window.prompt(id, "STREAM", "working");
+    window.send({ type: "conversation_prompt", conversationId: id, prompt: "never sent" });
+    await window.until(() => window.states.get(id)!.held === "never sent");
+    await window.until(() => window.lines(id).at(-1) === "reply: working");
+    from = window.messages.length;
+    window.send({ type: "conversation_stop", conversationId: id });
+    const stopped = await window.reaches(id, from, "stopped");
+
+    expect(stopped.held).toBeUndefined();
+    expect(window.lines(id).slice(-2)).toEqual(["reply: working", "note: Stopped"]);
+    expect(log("prompt").map((record) => record.text)).toEqual(["APPROVE", "and this\n\nand that", "STREAM"]);
+  });
+
+  test("another window joins mid-turn, and leaving and opening again show the same", async () => {
+    const { start, connect, log } = await setup();
+    const first = await start();
+    const { task } = await first.page(NOTION, "Launch plan", "body");
+    const id = await first.start(task.taskId, "STREAM", "working");
+    await first.until(() => first.lines(id).at(-1) === "reply: working");
+
+    const second = await connect();
+    second.send({ type: "conversation_open", conversationId: id });
+    const joined = await second.next("conversation_opened");
+    expect(joined.state.status).toBe("working");
+    expect(second.lines(id)).toEqual(["message: STREAM", "reply: working"]);
+
+    first.send({ type: "conversation_leave", conversationId: id });
+    let from = first.messages.length;
+    second.send({ type: "conversation_stop", conversationId: id });
+    await second.until(() => second.lines(id).at(-1) === "note: Stopped");
+    await first.reaches(id, from, "stopped");
+    // It left, so it is told the state and gets no items.
+    expect(first.messages.slice(from).some((m) => m.type === "conversation_items")).toBe(false);
+    from = first.messages.length;
+    first.send({ type: "conversation_open", conversationId: id });
+    await first.next("conversation_opened", from);
+    expect(first.lines(id)).toEqual(second.lines(id));
+
+    // With nobody looking, the idle session is let go and read back from the agent.
+    first.send({ type: "conversation_leave", conversationId: id });
+    second.send({ type: "conversation_leave", conversationId: id });
+    await until(() => !alive(log("new")[0]!.pid));
+    from = first.messages.length;
+    first.send({ type: "conversation_open", conversationId: id });
+    await first.next("conversation_opened", from);
+    expect(first.lines(id)).toEqual(["message: STREAM", "reply: working"]);
+    expect(log("load")).toHaveLength(1);
+  });
+
+  test("after a restart, sessions are listed, opened without the page block, and continued", async () => {
+    const { stateDir, start, restart, received } = await setup();
+    let window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "The first version");
+    const other = await window.page(TICKET, "PAY-214 Refunds", "Refunds fail");
+    const done = await window.start(task.taskId, "hello");
+    const cut = await window.start(other.task.taskId, "STREAM", "working");
+    await window.until(() => window.lines(cut).at(-1) === "reply: working");
+
+    window = await restart();
+
+    const menu = await window.list();
+    expect(menu.page).toEqual([]);
+    // Both may have been active in the same millisecond, so their order is not asserted.
+    const listed = menu.elsewhere.map((row) => [row.conversationId, row.status, row.pageLabel]);
+    expect(listed).toHaveLength(2);
+    expect(listed).toContainEqual([cut, "failed", "PAY-214"]);
+    expect(listed).toContainEqual([done, "idle", "Launch plan"]);
+    expect((await window.list(task.taskId)).page).toMatchObject([{ conversationId: done, title: "hello", turns: 1 }]);
+    window.send({ type: "conversation_open", conversationId: cut });
+    expect((await window.next("conversation_opened")).state.error).toBe("Clip restarted while this was running.");
+
+    let from = window.messages.length;
+    window.send({ type: "conversation_open", conversationId: done });
+    await window.next("conversation_opened", from);
+    expect(window.lines(done)).toHaveLength(2);
+    expect(window.lines(done)[0]).toBe("message: hello");
+
+    // The daemon has not seen the page since, so it keeps what it had and sends nothing again.
+    await window.prompt(done, "again");
+    expect(received(done).at(-1)).toBe("again");
+    const contextFile = path.join(stateDir, "artifacts", keyToSessionId(task.taskId), "context.md");
+    expect(fs.readFileSync(contextFile, "utf8")).toContain("The first version");
+
+    await window.page(NOTION, "Launch plan", "The second version");
+    await window.prompt(done, "and now");
+    expect(received(done).at(-1)).toContain("The second version");
+    expect(window.lines(done).at(-2)).toBe("message: and now");
+
+    from = window.messages.length;
+    await window.prompt(cut, "carry on");
+    expect(window.lines(cut)).toContain("message: carry on");
+  });
+
+  test("the page context is sent again after compaction", async () => {
+    const { start, received } = await setup();
+    const window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    const id = await window.start(task.taskId, "one");
+    await window.prompt(id, "two");
+    await window.prompt(id, "COMPACT");
+    await window.prompt(id, "three");
+
+    expect(received(id).map((message) => message.includes("<clip-context>"))).toEqual([true, false, false, true]);
+    expect(window.lines(id)).toContain("note: Context compacted");
+  });
+
+  test("an agent without embedded context gets it as text", async () => {
+    const { start, log } = await setup({ mode: "no-context" });
+    const window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    await window.start(task.taskId, "hello");
+
+    expect(log("prompt")[0]!.text).toStartWith("<clip-context>\n");
+  });
+
+  test("one conversation runs per page, and different pages run at once", async () => {
+    const { start } = await setup();
+    const window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    const other = await window.page(TICKET, "PAY-214 Refunds", "body");
+    const idle = await window.start(task.taskId, "one");
+    const running = await window.start(task.taskId, "STREAM", "working");
+    const elsewhere = await window.start(other.task.taskId, "STREAM", "working");
+
+    const second = crypto.randomUUID();
+    const refusal = "Another session on this page is still running";
+    expect(
+      await window.refused({ type: "conversation_start", conversationId: second, taskId: task.taskId, prompt: "x" }),
+    ).toBe(refusal);
+    expect(await window.refused({ type: "conversation_prompt", conversationId: idle, prompt: "x" })).toBe(refusal);
+    expect(window.messages.at(-1)).toMatchObject({ type: "error", conversationId: idle });
+
+    const list = await window.list(task.taskId);
+    expect(list.page.map((row) => row.conversationId)).toEqual([running, idle]);
+    expect(list.elsewhere.map((row) => row.conversationId)).toEqual([elsewhere]);
+    // A watched list is sent again when a row changes.
+    const from = window.messages.length;
+    window.send({ type: "conversation_stop", conversationId: elsewhere });
+    await window.next("conversation_list", from, (message) => message.elsewhere.length === 0);
+  });
+
+  test("a client keeps the overview and a page's list, and each is sent again when it changes", async () => {
+    const { start } = await setup();
+    const window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    await window.list();
+    await window.list(task.taskId);
+    const from = window.messages.length;
+
+    const id = await window.start(task.taskId, "hello");
+
+    await window.next("conversation_list", from, (message) =>
+      message.taskId === undefined && message.elsewhere.some((row) => row.conversationId === id && row.status === "idle"),
+    );
+    await window.next("conversation_list", from, (message) =>
+      message.taskId === task.taskId && message.page.some((row) => row.conversationId === id && row.status === "idle"),
+    );
+  });
+
+  test("a session whose folder is gone can be read but not continued, and the folder stays gone", async () => {
+    const { stateDir, start, restart } = await setup();
+    let window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    const id = await window.start(task.taskId, "hello");
+    window = await restart();
+    const cwd = workspaceDir(keyToSessionId(task.taskId), stateDir);
+    fs.rmSync(cwd, { recursive: true });
+
+    const reason = `The folder this session worked in is gone: ${cwd}`;
+    expect((await window.list(task.taskId)).page).toMatchObject([{ readOnly: reason }]);
+    window.send({ type: "conversation_open", conversationId: id });
+    await window.next("conversation_opened");
+    expect(window.lines(id)[0]).toBe("message: hello");
+    expect(await window.refused({ type: "conversation_prompt", conversationId: id, prompt: "more" })).toBe(reason);
+    expect(fs.existsSync(cwd)).toBe(false);
+  });
+
+  test("revoking the page closes its sessions and takes them off the list", async () => {
+    const { start, log } = await setup();
+    const window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    const id = await window.start(task.taskId, "STREAM", "working");
+    await window.list(task.taskId);
+
+    let from = window.messages.length;
+    window.send({ type: "revoke_source", sourceKey: task.scopedKey });
+    const removed = await window.next("error", from);
+    expect(removed).toMatchObject({ conversationId: id, message: "Clip's access to this page was removed." });
+    await window.next("conversation_list", from, (message) => message.page.length === 0);
+    await until(() => !alive(log("new")[0]!.pid));
+    expect(await window.refused({ type: "conversation_open", conversationId: id })).toBe("That session no longer exists.");
+    from = window.messages.length;
+    expect(
+      await window.refused({
+        type: "conversation_start",
+        conversationId: crypto.randomUUID(),
+        taskId: task.taskId,
+        prompt: "x",
+      }),
+    ).toContain("You removed Clip's access to this page");
+  });
+
+  test("revoking a source an agent was shown through recall removes that session", async () => {
+    const setupResult = await setup();
+    const { stateDir, start } = setupResult;
+    const window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    const id = await window.start(task.taskId, "STREAM", "working");
+    // Saved after the session began, so only recall shows it.
+    const file = ensureArtifactMemory(stateDir, task.memoryId!, task.artifactKey, task.label);
+    setupResult.daemon.runtime.store.recordMemoryEntry("note-000000000001", ["jira:CAP-9"]);
+    appendMemoryEntry(file, "notes", "Refunds are capped", "note-000000000001");
+
+    let from = window.messages.length;
+    window.send({ type: "recall_query", query: "capped", taskId: task.taskId, linkedOnly: true });
+    expect((await window.next("recall_results", from)).results).not.toEqual([]);
+    from = window.messages.length;
+    window.send({ type: "revoke_source", sourceKey: "jira:CAP-9" });
+
+    expect(await window.next("error", from)).toMatchObject({ conversationId: id });
+    expect((await window.list(task.taskId)).page).toEqual([]);
+  });
+
+  test("sending a message marks the page's changes as seen, and opening alone does not", async () => {
+    const { start, received } = await setup();
+    const window = await start();
+    await window.page(NOTION, "Launch plan", "Ship on Friday");
+    const changed = await window.page(NOTION, "Launch plan", "Ship on Monday");
+    expect(changed.pendingChanges).not.toEqual([]);
+
+    const id = await window.start(changed.task.taskId, "what moved?");
+
+    expect(received(id)[0]).toContain("Changed since the user's last review");
+    expect((await window.page(NOTION, "Launch plan", "Ship on Monday")).pendingChanges).toEqual([]);
+    // Having seen the changes is no news about the page, so it is not sent again for that.
+    await window.prompt(id, "thanks");
+    expect(received(id).at(-1)).toBe("thanks");
+
+    expect((await window.page(NOTION, "Launch plan", "Ship in May")).pendingChanges).not.toEqual([]);
+    window.send({ type: "conversation_open", conversationId: id });
+    await window.next("conversation_opened", window.messages.length);
+    expect((await window.page(NOTION, "Launch plan", "Ship in May")).pendingChanges).not.toEqual([]);
+  });
+
+  test("a repeated start does not start twice, and another page's capture is refused", async () => {
+    const { start, log } = await setup();
+    const window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    const other = await window.page(TICKET, "PAY-214 Refunds", "other body");
+
+    const refused = await window.refused({
+      type: "conversation_start",
+      conversationId: crypto.randomUUID(),
+      taskId: task.taskId,
+      prompt: "x",
+      snapshot: other.snapshot,
+    });
+    expect(refused).toContain("does not belong to this task");
+
+    const id = crypto.randomUUID();
+    const message = { type: "conversation_start", conversationId: id, taskId: task.taskId, prompt: "once" } as const;
+    window.send(message);
+    window.send(message);
+    await window.reaches(id, 0, "idle");
+    await window.until(() => window.messages.filter((m) => m.type === "conversation_opened").length === 2);
+
+    expect(window.lines(id).filter((line) => line.startsWith("message: "))).toEqual(["message: once"]);
+    expect(log("new")).toHaveLength(1);
+    expect(log("prompt")).toHaveLength(1);
+  });
+
+  test("a start that fails is tried again by the next message", async () => {
+    const { start, configure, log } = await setup({ command: "/nonexistent/agent" });
+    const window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    const id = await window.start(task.taskId, "hello", "failed");
+    expect(window.states.get(id)!.error).toBe("Agent command not found: /nonexistent/agent");
+
+    configure(process.execPath);
+    await window.prompt(id, "try again");
+
+    expect(window.states.get(id)!.error).toBeUndefined();
+    expect(window.lines(id).slice(0, 2)).toEqual(["message: hello", "message: try again"]);
+    expect(log("new")).toHaveLength(1);
+  });
+
+  test("a start that hangs can be stopped: its process ends and the next message works", async () => {
+    const { start, log } = await setup({ mode: "hang-once" });
+    const window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    const id = await window.start(task.taskId, "hello", "starting");
+    await until(() => log("new").length === 1);
+
+    const from = window.messages.length;
+    window.send({ type: "conversation_stop", conversationId: id });
+    await window.reaches(id, from, "stopped");
+
+    expect(window.lines(id)).toEqual(["message: hello", "note: Stopped"]);
+    await until(() => !alive(log("new")[0]!.pid));
+    await window.prompt(id, "again");
+    expect(window.lines(id).at(-2)).toBe("message: again");
+    expect(window.lines(id).at(-1)).toStartWith("reply: Answer to: again");
+  });
+
+  test("a load that hangs can be stopped: its process ends and the session opens again", async () => {
+    const { start, restart, log } = await setup({ mode: "hang-load-once" });
+    let window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    const id = await window.start(task.taskId, "hello");
+    window = await restart();
+
+    window.send({ type: "conversation_prompt", conversationId: id, prompt: "more" });
+    await until(() => log("load").length === 1);
+    let from = window.messages.length;
+    window.send({ type: "conversation_stop", conversationId: id });
+    await window.reaches(id, from, "stopped");
+    await until(() => !alive(log("load")[0]!.pid));
+
+    from = window.messages.length;
+    await window.prompt(id, "once more");
+    window.send({ type: "conversation_open", conversationId: id });
+    await window.next("conversation_opened", from);
+    expect(window.lines(id)[0]).toBe("message: hello");
+    expect(window.states.get(id)!.error).toBeUndefined();
+  });
+
+  test("a failed turn's error stays in view when a held message goes straight on", async () => {
+    const { start } = await setup();
+    const window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    const id = await window.start(task.taskId, "ASKFAIL", "waiting");
+    window.send({ type: "conversation_prompt", conversationId: id, prompt: "next" });
+    await window.until(() => window.states.get(id)!.held === "next");
+
+    await answer(window, id, "allow_once");
+
+    expect(window.lines(id).slice(0, 3)).toEqual([
+      "message: ASKFAIL",
+      "note: Internal error: model unavailable",
+      "message: next",
+    ]);
+  });
+
+  test("a failed message is kept in memory only while the agent may not have it", async () => {
+    const { start, restart, log } = await setup();
+    let window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    const failed = await window.start(task.taskId, "FAIL", "failed");
+    window.send({ type: "conversation_leave", conversationId: failed });
+    let from = window.messages.length;
+    window.send({ type: "conversation_open", conversationId: failed });
+    await window.next("conversation_opened", from);
+    // Not read back from the agent: it is still here.
+    expect(log("load")).toEqual([]);
+    const other = await window.page(TICKET, "PAY-214 Refunds", "body");
+    const cut = await window.start(other.task.taskId, "STREAM", "working");
+
+    window = await restart();
+    window.send({ type: "conversation_open", conversationId: cut });
+    expect((await window.next("conversation_opened")).state.status).toBe("failed");
+    window.send({ type: "conversation_leave", conversationId: cut });
+
+    // Marked failed by the restart, it holds nothing the agent lacks and is let go.
+    await until(() => !alive(log("load")[0]!.pid));
+  });
+
+  test("a load that fails leaves what another window shows, and tells it", async () => {
+    const { stateDir, agentDir, start, connect, sessionId } = await setup();
+    const first = await start();
+    const { task } = await first.page(NOTION, "Launch plan", "body");
+    const id = await first.start(task.taskId, "hello");
+    await first.list(task.taskId);
+    let from = first.messages.length;
+    first.send({ type: "conversation_terminal", conversationId: id });
+    await first.next("conversation_list", from, (message) => message.page[0]!.readOnly !== undefined);
+    // The terminal is done, and the agent no longer has the session.
+    fs.rmSync(path.join(stateDir, "terminal", `${id}.pid`));
+    fs.rmSync(path.join(agentDir, `${sessionId(id)}.json`));
+
+    const second = await connect();
+    from = first.messages.length;
+    second.send({ type: "conversation_open", conversationId: id });
+    await second.next("conversation_opened");
+
+    await first.until(() => first.lines(id).at(-1)!.startsWith("note: Could not load this session."));
+    expect(first.lines(id)[0]).toBe("message: hello");
+    expect(second.lines(id)).toEqual(first.lines(id));
+  });
+
+  test("a terminal that takes a session while git is still working gets it alone", async () => {
+    const { stateDir, gate, start, log, pin } = await setup();
+    const window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    pin(task.scopedKey);
+    const id = await window.start(task.taskId, "hello");
+    window.send({ type: "conversation_leave", conversationId: id });
+    await until(() => !alive(log("new")[0]!.pid));
+
+    gate.close();
+    window.send({ type: "conversation_open", conversationId: id });
+    await gate.reached();
+    fs.mkdirSync(path.join(stateDir, "terminal"), { recursive: true });
+    fs.writeFileSync(path.join(stateDir, "terminal", `${id}.pid`), `opening\n${Date.now()}`);
+    gate.open();
+    await window.next("conversation_opened", window.messages.length);
+
+    await until(() => !alive(log("load")[0]!.pid));
+    const refused = await window.refused({ type: "conversation_prompt", conversationId: id, prompt: "more" });
+    expect(refused).toBe("This session is open in your terminal.");
+  });
+
+  test("revoking while the terminal is being prepared opens nothing", async () => {
+    const { gate, scripts, start, pin } = await setup();
+    const window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    pin(task.scopedKey);
+    const id = await window.start(task.taskId, "hello");
+
+    gate.close();
+    window.send({ type: "conversation_terminal", conversationId: id });
+    await gate.reached();
+    const from = window.messages.length;
+    window.send({ type: "revoke_source", sourceKey: task.scopedKey });
+    await window.next("menu_status", from);
+    gate.open();
+
+    await window.next("error", from, (message) => message.conversationId === id);
+    // Both the removal and the refused handover are reported.
+    await window.until(() => window.messages.slice(from).filter((m) => m.type === "error").length === 2);
+    expect(scripts).toEqual([]);
+  });
+
+  test("shutting down while the terminal is being prepared opens nothing", async () => {
+    const context = await setup();
+    const { gate, scripts, start, pin } = context;
+    const window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    pin(task.scopedKey);
+    const id = await window.start(task.taskId, "hello");
+
+    gate.close();
+    window.send({ type: "conversation_terminal", conversationId: id });
+    await gate.reached();
+    const stopping = context.daemon.stop();
+    gate.open();
+    await stopping;
+
+    expect(scripts).toEqual([]);
+  });
+
+  test("revoking a page whose session went to the terminal removes the script that names it", async () => {
+    const { stateDir, scripts, start } = await setup();
+    const window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    const id = await window.start(task.taskId, "hello");
+    await window.list(task.taskId);
+    let from = window.messages.length;
+    window.send({ type: "conversation_terminal", conversationId: id });
+    await window.next("conversation_list", from, (message) => message.page[0]!.readOnly !== undefined);
+    expect(fs.readFileSync(scripts[0]!, "utf8")).toContain("Launch plan");
+
+    from = window.messages.length;
+    window.send({ type: "revoke_source", sourceKey: task.scopedKey });
+    await window.next("menu_status", from);
+
+    expect(fs.readdirSync(path.join(stateDir, "terminal"))).toEqual([]);
+  });
+
+  test("agent errors reach the window without their JSON", () => {
+    for (const [message, shown] of [
+      ['Internal error: {"code":1}', "Internal error"],
+      ['Request failed: { "status": 500 }', "Request failed"],
+      ["Bad reply: {", "Bad reply"],
+      ["Bad list [", "Bad list"],
+      ['Rejected [ {"at": 1} ]', "Rejected"],
+      ["Agent omp exited with code 3: TypeError: x is not a function\n    at run (a.ts:1)", "Agent omp exited with code 3: TypeError: x is not a function"],
+    ]) {
+      expect(userMessage(new Error(message))).toBe(shown!);
+    }
+  });
+
+  test("the agent's model is part of the state", async () => {
+    const { start } = await setup({ mode: "models" });
+    const window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    const id = await window.start(task.taskId, "hello");
+
+    expect(window.states.get(id)!.model).toBe("Small");
+  });
+
+  test("`clip memory failed` in a session saves the attempt, although there is no run", async () => {
+    const setupResult = await setup();
+    const { stateDir, shellEnv, start } = setupResult;
+    const window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    await window.start(task.taskId, "hello");
+
+    const cli = Bun.spawn(
+      [process.execPath, path.join(import.meta.dir, "../src/cli.ts"), "memory", "failed", "Retried", "--reason", "flaky"],
+      {
+        env: {
+          ...shellEnv,
+          CLIP_STATE_DIR: stateDir,
+          CLIP_TASK_ID: task.taskId,
+          CLIP_ARTIFACT_KEY: task.scopedKey,
+          CLIP_ARTIFACT_ID: task.memoryId!,
+        },
+        stdout: "ignore",
+        stderr: "inherit",
+      },
+    );
+
+    expect(await cli.exited).toBe(0);
+    expect(setupResult.daemon.runtime.store.getTask(task.taskId)!.failedAttempts).toMatchObject([
+      { summary: "Retried", reason: "flaky" },
+    ]);
+  });
+
+  test("a session handed to the terminal is refused until the terminal is done, then shows its turns", async () => {
+    const { stateDir, shellEnv, scripts, start, log } = await setup();
+    const window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    const id = await window.start(task.taskId, "hello");
+    await window.list(task.taskId);
+
+    let from = window.messages.length;
+    window.send({ type: "conversation_terminal", conversationId: id });
+    const taken = "This session is open in your terminal.";
+    await window.next("conversation_list", from, (message) => message.page[0]!.readOnly === taken);
+    expect(alive(log("new")[0]!.pid)).toBe(false);
+    expect(await window.refused({ type: "conversation_prompt", conversationId: id, prompt: "more" })).toBe(taken);
+
+    // The terminal app runs the script.
+    const terminal = Bun.spawn(["/bin/sh", scripts[0]!], { env: shellEnv, stdin: "pipe", stdout: "ignore" });
+    cleanups.push(() => terminal.kill("SIGKILL"));
+    const record = path.join(stateDir, "terminal", `${id}.pid`);
+    await until(() => fs.readFileSync(record, "utf8").startsWith(`${terminal.pid}\n`));
+    expect(await window.refused({ type: "conversation_prompt", conversationId: id, prompt: "more" })).toBe(taken);
+    from = window.messages.length;
+    window.send({ type: "conversation_open", conversationId: id });
+    await window.next("conversation_opened", from);
+
+    from = window.messages.length;
+    terminal.stdin.end();
+    await terminal.exited;
+    // Without anything being asked, the list says it can be continued again.
+    await window.next("conversation_list", from, (message) => message.page[0]?.readOnly === undefined);
+    from = window.messages.length;
+    window.send({ type: "conversation_open", conversationId: id });
+    await window.next("conversation_opened", from);
+    expect(window.lines(id).at(-1)).toBe("message: typed in the terminal");
+    await window.prompt(id, "back again");
+    expect(window.lines(id).at(-2)).toBe("message: back again");
+  });
+
+  test("a session from the terminal overlay is listed as earlier and can be continued", async () => {
+    const setupResult = await setup();
+    const { root, agentDir, start, log } = setupResult;
+    const window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    expect((await window.list(task.taskId)).page).toEqual([]);
+    const cwd = path.join(root, "overlay");
+    fs.mkdirSync(cwd);
+    setupResult.daemon.runtime.markPtySession(task.taskId, { harnessId: "omp", cwd });
+    fs.writeFileSync(
+      path.join(agentDir, `${taskIdToUuid(task.taskId)}.json`),
+      JSON.stringify([{ sessionUpdate: "user_message_chunk", content: { type: "text", text: "from the overlay" } }]),
+    );
+
+    const [earlier] = (await window.list(task.taskId)).page;
+    expect(earlier).toMatchObject({ title: "Earlier session", status: "idle" });
+    expect(earlier!.turns).toBeUndefined();
+    const id = earlier!.conversationId;
+    window.send({ type: "conversation_open", conversationId: id });
+    await window.next("conversation_opened");
+    expect(window.lines(id)).toEqual(["message: from the overlay"]);
+    await window.prompt(id, "continue");
+
+    expect(window.lines(id).slice(0, 2)).toEqual(["message: from the overlay", "message: continue"]);
+    expect(log("load")).toMatchObject([{ cwd }]);
+    expect((await window.list(task.taskId)).page.map((row) => row.conversationId)).toEqual([id]);
+  });
+
+  (OMP_BIN ? test : test.skip)(
+    "with a real omp: a PR is reviewed in its worktree, and continued after a restart",
+    async () => {
+      const root = fs.realpathSync(fs.mkdtempSync("/tmp/clip-conv-"));
+      cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }));
+      const sent: string[] = [];
+      const model = serveModel(({ messages, tools }: ModelRequest) => {
+        // Requests without tools are side jobs, such as naming the session.
+        if (!tools?.length) return { content: "Aux reply." };
+        sent.push(JSON.stringify(messages));
+        const asked = messages.findLastIndex((message) => message.role === "user");
+        if (JSON.stringify(messages[asked]).includes("CONTINUE-NOW")) return { content: "Second reply." };
+        const done = messages.slice(asked).filter((message) => message.role === "tool").length;
+        if (done === 0) return { tool: "bash", args: { command: "rm gone.txt", i: "Removing file" } };
+        if (done === 1) return { tool: "read", args: { path: "app.ts", i: "Reading" } };
+        const edit = ["@@:open app.ts", "@@:find", "export const v = 2;", "@@:rep", "export const v = 3;", ""];
+        if (done === 2) return { tool: "edit", args: { input: edit.join("\n"), i: "Editing" } };
+        return { content: "Reviewed." };
+      });
+      cleanups.push(() => model.stop());
+
+      const env = {
+        ...ompEnv(root, model.baseUrl),
+        GIT_AUTHOR_NAME: "Test User",
+        GIT_AUTHOR_EMAIL: "test@example.com",
+        GIT_COMMITTER_NAME: "Test User",
+        GIT_COMMITTER_EMAIL: "test@example.com",
+      };
+      const git = (cwd: string, ...args: string[]): void => {
+        const result = Bun.spawnSync(["git", "-C", cwd, ...args], { env, stderr: "pipe" });
+        if (result.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${result.stderr.toString()}`);
+      };
+      // A checkout of acme/demo-repo, with PR 42 on a local bare remote.
+      const remote = path.join(root, "remote.git");
+      const checkout = path.join(root, "repos", "demo-repo");
+      const stateDir = path.join(root, "s");
+      for (const dir of [remote, checkout, stateDir]) fs.mkdirSync(dir, { recursive: true });
+      git(remote, "init", "--bare", "-b", "main");
+      git(checkout, "init", "-b", "main");
+      git(checkout, "remote", "add", "origin", "https://github.com/acme/demo-repo.git");
+      git(checkout, "config", `url.${remote}.insteadOf`, "https://github.com/acme/demo-repo.git");
+      fs.writeFileSync(path.join(checkout, "app.ts"), "export const v = 1;\n");
+      git(checkout, "add", ".");
+      git(checkout, "commit", "-m", "initial");
+      git(checkout, "push", "origin", "main");
+      git(checkout, "checkout", "-b", "feature");
+      fs.writeFileSync(path.join(checkout, "app.ts"), "export const v = 2;\n");
+      fs.writeFileSync(path.join(checkout, "gone.txt"), "bye\n");
+      git(checkout, "add", ".");
+      git(checkout, "commit", "-m", "the change");
+      git(checkout, "push", "origin", "feature", "feature:refs/pull/42/head");
+      git(checkout, "checkout", "main");
+      fs.writeFileSync(configPath(stateDir), JSON.stringify({ repoRoots: [path.join(root, "repos")] }));
+
+      let daemon: Started | undefined;
+      cleanups.push(async () => daemon?.stop());
+      const boot = async (): Promise<Window> => {
+        const result = await startDaemon({ stateDir, shellEnv: env });
+        if (result.alreadyRunning) throw new Error("a daemon is already running");
+        daemon = result;
+        const window = await Window.open(result.socketPath);
+        cleanups.push(() => window.close());
+        return window;
+      };
+
+      let window = await boot();
+      const url = "https://github.com/acme/demo-repo/pull/42";
+      const { task } = await window.page(url, "The change", "PAGE-MARKER");
+      const id = await window.start(task.taskId, "REMOVE-AND-EDIT please", "waiting", "failed");
+      const worktree = daemon!.runtime.store.getConversation(id)!.cwd!;
+      expect(worktree).toStartWith(path.join(stateDir, "worktrees"));
+      const request = firstRequest(window, id);
+      expect(request).toMatchObject({ kind: "approval", command: "rm gone.txt" });
+      if (request.kind !== "approval") throw new Error("not an approval");
+      expect(fs.existsSync(path.join(worktree, "gone.txt"))).toBe(true);
+      await answer(window, id, request.options.find((option) => option.kind === "allow_once")!.id);
+
+      const edited = () =>
+        window.items.get(id)!.flatMap((item) => (item.kind === "tool" ? (item.tool.diffs ?? []) : []));
+      expect(fs.existsSync(path.join(worktree, "gone.txt"))).toBe(false);
+      expect(fs.readFileSync(path.join(worktree, "app.ts"), "utf8")).toBe("export const v = 3;\n");
+      expect(fs.readFileSync(path.join(checkout, "app.ts"), "utf8")).toBe("export const v = 1;\n");
+      expect(edited()).toMatchObject([{ added: 1, removed: 1 }]);
+      expect(window.lines(id).at(-1)).toBe("reply: Reviewed.");
+      expect(window.states.get(id)!.model).toBe("Probe");
+
+      await daemon!.stop();
+      window = await boot();
+      window.send({ type: "conversation_open", conversationId: id });
+      await window.next("conversation_opened");
+
+      expect(window.lines(id)[0]).toBe("message: REMOVE-AND-EDIT please");
+      expect(edited()).toMatchObject([{ added: 1, removed: 1 }]);
+      expect(window.lines(id).at(-1)).toBe("reply: Reviewed.");
+      await window.prompt(id, "CONTINUE-NOW");
+      expect(window.lines(id).at(-1)).toBe("reply: Second reply.");
+      for (const earlier of ["PAGE-MARKER", "REMOVE-AND-EDIT", "rm gone.txt", "Reviewed."]) {
+        expect(sent.at(-1)).toContain(earlier);
+      }
+    },
+    60_000,
+  );
+});
+

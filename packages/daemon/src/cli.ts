@@ -428,8 +428,8 @@ export async function main(args: string[]): Promise<void> {
       if (sub === "failed") {
         const text = leadingText(args.slice(2));
         const reason = getFlag(args, "--reason");
-        if (!taskId || !runId || !text || !reason) {
-          console.error("Usage, inside a background run: clip memory failed <text> --reason <why> [--retry-when <condition>]");
+        if (!taskId || !text || !reason) {
+          console.error("Usage, inside a Clip session: clip memory failed <text> --reason <why> [--retry-when <condition>]");
           process.exit(2);
         }
         denyRevoked();

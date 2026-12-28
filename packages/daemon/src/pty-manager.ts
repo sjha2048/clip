@@ -21,8 +21,7 @@ import {
   resolveRestrictedPtyHarnessCommand,
   type ResolveRestrictedPtyOptions,
 } from "./harness/pty-adapters.ts";
-import { artifactDirId, bareKey, linkedKey, privateDirId, withoutProfile } from "./identity.ts";
-import { terminalId } from "./memory.ts";
+import { bareKey, linkedKey, withoutProfile } from "./identity.ts";
 import {
   artifactDir,
   contextMarkdownPath,
@@ -34,11 +33,8 @@ import { getPinnedRepo } from "./pins.ts";
 import { matchLocalRepo } from "./repo-match.ts";
 import type { PtyBinding, TaskRuntime } from "./runtime.ts";
 import { chunkUtf8, type ClientSink } from "./sessions.ts";
-import {
-  ensurePrWorktree,
-  resolveWorktreeSessionId,
-  type EnsurePrWorktreeResult,
-} from "./worktrees.ts";
+import { ensureScopedPrWorktree } from "./workspace.ts";
+import type { EnsurePrWorktreeResult } from "./worktrees.ts";
 
 export interface PtyAttachRequest {
   taskId: string;
@@ -799,25 +795,15 @@ export class PtyManager {
     ) {
       return {};
     }
-    const baseWorktreeId = terminalId(this.stateDir, artifactDirId(scope.scopedKey));
-    const worktreeId = await resolveWorktreeSessionId({
+    return ensureScopedPrWorktree({
       stateDir: this.stateDir,
-      sessionId: baseWorktreeId,
-      repoRoot: scope.repoRoot,
-      hashedId: privateDirId(scope.scopedKey),
-      env: scope.shellEnv,
-      signal,
-    });
-    const worktree = await ensurePrWorktree({
-      stateDir: this.stateDir,
-      sessionId: worktreeId,
+      scopedKey: scope.scopedKey,
       repoRoot: scope.repoRoot,
       prNumber: scope.prNumber,
       repo: scope.prRepo,
       env: scope.shellEnv,
       signal,
     });
-    return { worktree, worktreeId };
   }
 
   private async spawnSession(

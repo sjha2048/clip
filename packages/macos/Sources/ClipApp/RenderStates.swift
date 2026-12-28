@@ -7,8 +7,11 @@ struct RenderStates {
     /// Swallows requests, remembering the invocation id so fixture replies can be addressed to it.
     private final class Recorder: DaemonSending {
         var invocationId = ""
+        var conversationId = ""
         func send(_ message: ClientMessage, completion: (@MainActor @Sendable (Bool) -> Void)?) {
             if case .invoke(let id, _, _, _) = message { invocationId = id }
+            if case .conversationStart(let id, _, _, _) = message { conversationId = id }
+            if case .conversationOpen(let id) = message { conversationId = id }
         }
     }
 
@@ -144,6 +147,401 @@ struct RenderStates {
             settings.updateModelState(Self.modelStateFixture())
             write(settings.snapshotView(), background: .windowBackgroundColor, margin: 0, "05-settings-\(appearance.0)")
         }
+        // The conversation window is dark in both appearances.
+        for (name, fill) in Self.windowScenes() + Self.listScenes() {
+            let daemon = Recorder()
+            let controller = ConversationController(daemon: daemon)
+            controller.offscreen = true
+            controller.now = { Self.listNow }
+            controller.fixtureSource = ("Google Chrome", .tab(url: "https://github.com/example/clip/pull/11", title: "Model picker"))
+            controller.present()
+            fill(WindowScene(controller: controller, daemon: daemon))
+            write(controller.view, background: .black, margin: 16, "window-\(name)")
+        }
+    }
+
+    // MARK: - Conversation window
+
+    @MainActor
+    private struct WindowScene {
+        let controller: ConversationController
+        let daemon: Recorder
+
+        func deliver(_ message: [String: Any]) {
+            do {
+                let data = try JSONSerialization.data(withJSONObject: message)
+                controller.handle(try JSONDecoder().decode(ServerMessage.self, from: data))
+            } catch {
+                fatalError("bad fixture: \(error)")
+            }
+        }
+
+        func bind(
+            _ extra: [String: Any] = [:], kind: String = "github-pr", label: String = "clip#11",
+            title: String = "model picker by sahil · Pull Request #11 · example/clip",
+            sessions: [[String: Any]] = [], elsewhere: [[String: Any]] = []
+        ) {
+            let task = RenderStates.task([
+                "kind": kind, "label": label, "returnUrl": "https://github.com/example/clip/pull/11",
+            ])
+            var result: [String: Any] = [
+                "snapshot": ["title": title],
+                "invocationId": daemon.invocationId, "bindingStatus": "bound", "task": task,
+                "siblingTasks": [Any](), "pendingChanges": [Any](), "discrepancies": [Any](),
+                "suggestions": [Any](), "harnessReady": true, "coverage": "full", "coverageLabel": "",
+            ]
+            result.merge(extra) { $1 }
+            deliver(["type": "invoked", "result": result])
+            if result["bindingStatus"] as? String == "bound" {
+                deliver(["type": "conversation_list", "taskId": "t", "page": sessions, "elsewhere": elsewhere])
+            }
+        }
+
+        func type(_ text: String) {
+            let view = controller.view.promptView
+            view.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+        }
+
+        func send(_ text: String) {
+            type(text)
+            _ = controller.textView(controller.view.promptView, doCommandBy: #selector(NSResponder.insertNewline(_:)))
+        }
+
+        func state(_ status: String, _ extra: [String: Any] = [:]) -> [String: Any] {
+            var state: [String: Any] = [
+                "conversationId": daemon.conversationId, "taskId": "t", "title": "fix the Tab bug in the picker",
+                "agent": "omp", "model": "Sonnet 5.6", "status": status, "requests": [Any](),
+            ]
+            state.merge(extra) { $1 }
+            return state
+        }
+
+        /// Sends a first message and delivers the conversation the daemon would answer with.
+        func open(
+            _ status: String, _ items: [[String: Any]], _ extra: [String: Any] = [:],
+            message: String = "fix the Tab bug in the picker"
+        ) {
+            bind()
+            send(message)
+            let first: [String: Any] = ["id": "m1", "kind": "message", "text": message]
+            deliver(["type": "conversation_opened", "state": state(status, extra), "items": [first] + items])
+        }
+    }
+
+    private static func tool(
+        _ id: String, _ title: String, _ action: String, status: String = "done", _ extra: [String: Any] = [:]
+    ) -> [String: Any] {
+        var tool: [String: Any] = ["title": title, "action": action, "status": status]
+        tool.merge(extra) { $1 }
+        return ["id": id, "kind": "tool", "tool": tool]
+    }
+
+    private static func reply(_ id: String, _ text: String) -> [String: Any] {
+        ["id": id, "kind": "reply", "text": text]
+    }
+
+    private static func diffLine(_ kind: String, _ line: Int?, _ text: String) -> [String: Any] {
+        var row: [String: Any] = ["kind": kind, "text": text]
+        row["line"] = line
+        return row
+    }
+
+    private static func reads() -> [[String: Any]] {
+        ["PanelController.swift", "PanelViews.swift", "Settings.swift"].enumerated().map { index, file in
+            tool("r\(index)", "Read \(file)", "read")
+        }
+    }
+
+    private static func smallEdit() -> [String: Any] {
+        tool("e1", "Edit PanelController.swift", "edit", [
+            "diffs": [[
+                "path": "packages/macos/Sources/ClipApp/PanelController.swift", "added": 1, "removed": 1,
+                "lines": [diffLine("remove", 1209, "setModelChoice(harness)"), diffLine("add", 1209, "highlight(harness)")],
+            ]],
+        ])
+    }
+
+    private static func largeEdit() -> [String: Any] {
+        var lines: [[String: Any]] = []
+        for number in 40..<64 {
+            switch number % 6 {
+            case 0: lines.append(diffLine("remove", number, "    let index = harnessIds.firstIndex(of: wanted) ?? 0"))
+            case 1: lines.append(diffLine("add", number, "    let index = harnessIds.firstIndex(of: wanted) ?? fallbackIndex(for: installed, preferring: saved)"))
+            case 2: lines.append(diffLine("add", number, "    highlight(index)"))
+            case 5: lines.append(diffLine("gap", nil, "118 unchanged lines"))
+            default: lines.append(diffLine("context", number, "    harnessPopup.addItems(withTitles: installed.map(\\.label))"))
+            }
+        }
+        return tool("e2", "Edit Settings.swift", "edit", [
+            "diffs": [["path": "packages/macos/Sources/ClipApp/Settings.swift", "added": 8, "removed": 4, "lines": lines]],
+        ])
+    }
+
+    private static func approval(_ command: String, _ names: [String]) -> [String: Any] {
+        [
+            "id": "a1", "kind": "approval", "title": command, "command": command,
+            "options": names.enumerated().map { ["id": "o\($0)", "name": $1, "kind": "allow_once"] },
+        ]
+    }
+
+    private static let longReply = """
+    ## What was wrong
+
+    **Tab** saved the harness as soon as the highlight moved, because the popup's action ran for keyboard \
+    changes too. It now only moves the highlight; `⏎` saves. See [the AppKit notes](https://developer.apple.com/documentation/appkit/nspopupbutton) \
+    for why the action fires.
+
+    - `highlight(_:)` moves the selection without saving
+    - `commit()` is the only place that calls `setModelChoice`
+      - also used by the *mouse* path
+    1. Run the picker tests
+    2. Try it with VoiceOver
+
+    ```swift
+    func highlight(_ index: Int) {
+        guard harnessIds.indices.contains(index) else { return }
+        selectedHarnessId = harnessIds[index]   // nothing is written until commit()
+    }
+    ```
+
+    ### Still open
+
+    A saved model that is no longer offered falls back to the first one without saying so. I left it alone: \
+    changing it touches `applyModelState` and the daemon's `set_model_choice`.
+    """
+
+    private static func date(_ month: Int, _ day: Int, _ hour: Int) -> Date {
+        Calendar.current.date(from: DateComponents(year: 2026, month: month, day: day, hour: hour))!
+    }
+
+    /// Saturday afternoon; the list's ages are told from here.
+    private static let listNow = date(12, 26, 14)
+
+    private static func session(
+        _ id: String, _ title: String, _ status: String = "idle", at: Date, turns: Int? = nil,
+        _ extra: [String: Any] = [:]
+    ) -> [String: Any] {
+        var row: [String: Any] = [
+            "conversationId": id, "taskId": "t", "title": title, "status": status, "pageLabel": "clip #11",
+            "lastActiveAt": at.timeIntervalSince1970 * 1000,
+        ]
+        row["turns"] = turns
+        row.merge(extra) { $1 }
+        return row
+    }
+
+    private static func pullRequestSessions() -> [[String: Any]] {
+        [
+            session("c1", "Review keyboard handling", at: date(12, 26, 12), turns: 4),
+            session("c2", "Fix Tab saving the harness", at: date(12, 25, 16), turns: 2),
+            session("c3", "Why was the popover replaced?", at: date(12, 19, 11), turns: 1),
+            session("c4", "Port the picker to Settings", "stopped", at: date(12, 18, 11), turns: 3),
+        ]
+    }
+
+    private static func commits() -> [String: Any] {
+        ["pendingChanges": [["id": "x", "kind": "commits-added", "summary": "3 new commits", "confidence": "verified"]]]
+    }
+
+    private static func manySessions() -> [[String: Any]] {
+        pullRequestSessions() + [
+            session("c5", "Add a test for the picker", at: date(12, 17, 9), turns: 2),
+            session("c6", "What does highlight do?", at: date(12, 15, 9), turns: 1),
+            session("c7", "Earlier session", at: date(11, 30, 9)),
+            session("c8", "Rename the harness popup to something that says what it does for the user", at: date(11, 2, 9), turns: 9),
+        ]
+    }
+
+    private static func listScenes() -> [(String, (WindowScene) -> Void)] {
+        [
+            ("15-list-pull-request", { $0.bind(commits(), sessions: pullRequestSessions()) }),
+            ("16-list-notion", { scene in
+                scene.bind(kind: "notion", label: "Downloads Spec", title: "Downloads Spec", sessions: [
+                    session("n1", "Is the offline cap realistic?", at: date(12, 26, 13), turns: 3, ["passage": "Offline"]),
+                    session("n2", "Draft the billing copy", at: date(12, 21, 9), turns: 6, ["passage": "Billing"]),
+                    session("n3", "List the open questions", at: date(12, 12, 9), turns: 1),
+                ])
+            }),
+            ("17-list-jira", { scene in
+                scene.bind(
+                    ["pendingChanges": [[
+                        "id": "s", "kind": "content-changed", "section": "status", "before": "In Progress",
+                        "after": "In Review", "summary": "Status changed from In Progress to In Review",
+                        "confidence": "verified",
+                    ]]],
+                    kind: "jira", label: "PAY-214", title: "[PAY-214] Retry failed payments - Jira",
+                    sessions: [
+                        session("j2", "Turn the criteria into tests", at: date(12, 22, 9), turns: 5),
+                        session("j1", "Does the plan cover declined cards?", "waiting", at: date(12, 20, 9), turns: 2),
+                    ])
+            }),
+            ("18-menu", { scene in
+                scene.bind(
+                    sessions: Array(pullRequestSessions().prefix(2)),
+                    elsewhere: [
+                        session("o2", "Update the install script", "working", at: date(12, 26, 13), turns: 1, [
+                            "taskId": "other2", "pageLabel": "clip #14",
+                            "startedAt": (listNow.timeIntervalSince1970 - 200) * 1000,
+                        ]),
+                        session("o1", "Does the plan cover declined cards?", "waiting", at: date(12, 26, 9), turns: 2, [
+                            "taskId": "other1", "pageLabel": "PAY-214",
+                        ]),
+                    ])
+                scene.send("")
+                scene.deliver(["type": "conversation_opened", "state": scene.state("idle"), "items": [
+                    ["id": "m1", "kind": "message", "text": "Review keyboard handling"],
+                ]])
+                scene.controller.view.onSessions()
+            }),
+            ("19-show-all-collapsed", { $0.bind(sessions: manySessions()) }),
+            ("20-show-all-open", { scene in
+                scene.bind(sessions: manySessions())
+                scene.controller.view.sessions.onShowAll()
+            }),
+            ("21-read-only", { scene in
+                scene.bind(sessions: [session("c1", "Review keyboard handling", at: date(12, 19, 12), turns: 4, [
+                    "readOnly": "The folder this session worked in is gone, so it can't be continued.",
+                ])])
+                scene.send("")
+                scene.deliver(["type": "conversation_opened", "state": scene.state("idle"), "items": [
+                    ["id": "m1", "kind": "message", "text": "Review keyboard handling"],
+                    reply("p1", "Tab moves the highlight and Return saves. Shift-Tab goes back."),
+                ]])
+            }),
+            ("22-new-session", { scene in
+                scene.bind(commits(), sessions: pullRequestSessions())
+                scene.controller.view.onNewSession()
+            }),
+            ("24-in-terminal", { scene in
+                scene.bind(sessions: [session("c1", "Review keyboard handling", at: date(12, 26, 12), turns: 4, [
+                    "readOnly": "This session is open in your terminal.",
+                ])])
+                scene.send("")
+                scene.deliver(["type": "conversation_opened", "state": scene.state("idle"), "items": [
+                    ["id": "m1", "kind": "message", "text": "Review keyboard handling"],
+                    reply("p1", "Tab moves the highlight and Return saves. Shift-Tab goes back."),
+                ]])
+            }),
+            ("25-terminal-refused", { scene in
+                scene.bind(sessions: Array(pullRequestSessions().prefix(2)))
+                scene.send("")
+                scene.deliver(["type": "conversation_opened", "state": scene.state("working"), "items": [
+                    ["id": "m1", "kind": "message", "text": "Review keyboard handling"],
+                ]])
+                scene.controller.view.onSessions()
+                _ = scene.controller.panel.performKeyEquivalent(with: NSEvent.keyEvent(
+                    with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0, windowNumber: 0,
+                    context: nil, characters: "t", charactersIgnoringModifiers: "t", isARepeat: false, keyCode: 17)!)
+                scene.deliver([
+                    "type": "error", "conversationId": scene.daemon.conversationId,
+                    "message": "Wait for this turn to finish, or stop it, before opening the terminal.",
+                ])
+            }),
+            ("23-refused", { scene in
+                scene.bind(sessions: [session("c2", "Fix Tab saving the harness", "working", at: date(12, 26, 13), turns: 2)]
+                    + Array(pullRequestSessions().prefix(1)))
+                scene.controller.view.onNewSession()
+                scene.send("Check the VoiceOver labels too")
+                scene.deliver([
+                    "type": "error", "conversationId": scene.daemon.conversationId,
+                    "message": "Another session on this page is still running",
+                ])
+            }),
+        ]
+    }
+
+    private static func windowScenes() -> [(String, (WindowScene) -> Void)] {
+        [
+            ("01-new-page", { $0.bind() }),
+            ("02-typing", { scene in
+                scene.bind()
+                scene.type("fix the Tab bug in the picker")
+            }),
+            ("03-starting", { scene in
+                scene.bind()
+                scene.send("fix the Tab bug in the picker\nand keep Shift-Tab going back")
+            }),
+            ("04-conversation", { scene in
+                scene.open(
+                    "waiting",
+                    reads() + [smallEdit(), reply("p1", "Tab now only moves the highlight. Running the tests next.")],
+                    ["requests": [approval("bun test picker", ["Allow once", "Always allow", "Reject"])]])
+            }),
+            ("05-long-reply", { scene in
+                scene.open("idle", reads() + [reply("p1", longReply)])
+            }),
+            ("06-diff-collapsed", { scene in
+                scene.open("working", [largeEdit(), tool("t1", "Edit Settings.swift again", "edit", status: "running")])
+            }),
+            ("07-diff-expanded", { scene in
+                scene.open("working", [largeEdit()])
+                scene.controller.view.layoutSubtreeIfNeeded()
+                scene.controller.view.transcript.toggle("e2#0")
+            }),
+            ("08-command-output", { scene in
+                let output = (1...30).map { "\u{1B}[32m✓\u{1B}[0m picker > keeps the saved harness, case \($0)" }
+                    .joined(separator: "\n") + "\n\n 30 pass\n 0 fail\nRan 30 tests across 1 file. [412ms]\n"
+                scene.open("idle", [
+                    tool("x1", "bun test picker", "execute", ["command": "bun test picker", "output": output, "outputCut": true]),
+                    tool("x2", "swiftc", "execute", status: "failed", [
+                        "command": "packages/macos/build.sh --dev", "output": "error: cannot find 'highlight' in scope",
+                    ]),
+                    ["id": "n1", "kind": "note", "text": "Working in your own checkout: the pull request has no worktree."],
+                    ["id": "z1", "kind": "plan", "title": "Updated the plan"],
+                    reply("p1", "All 30 tests pass; the dev build still fails on one name."),
+                ])
+            }),
+            ("09-approval-four", { scene in
+                scene.open("waiting", [tool("x1", "rm", "execute", status: "pending", ["command": "rm -rf .build/dev"])], [
+                    "requests": [approval(
+                        "rm -rf packages/macos/.build/dev packages/macos/.build/.Clip.staging.* && packages/macos/build.sh --dev",
+                        ["Allow once", "Always allow", "Reject", "Always reject"])],
+                ])
+            }),
+            ("10-question", { scene in
+                scene.open("waiting", [reply("p1", "Two things before I change the picker.")], ["requests": [[
+                    "id": "q1", "kind": "question", "message": "How should the picker behave?",
+                    "fields": [
+                        ["name": "key", "label": "Which key saves?", "required": true, "type": "choice",
+                         "options": [["value": "return", "label": "Return"], ["value": "tab", "label": "Tab"]], "initial": "return"],
+                        ["name": "also", "label": "Also change", "required": false, "type": "choices",
+                         "hint": "Pick any that apply.",
+                         "options": [["value": "model", "label": "Model popup"], ["value": "roots", "label": "Repo roots field"]]],
+                        ["name": "delay", "label": "Delay before saving (ms)", "required": false, "type": "number", "initial": 250],
+                        ["name": "note", "label": "Anything else?", "required": false, "type": "text"],
+                        ["name": "tests", "label": "Add a test", "required": false, "type": "boolean", "initial": true],
+                    ],
+                ]]])
+            }),
+            ("11-held", { scene in
+                scene.open("working", reads() + [tool("x1", "bun test picker", "execute", status: "running", ["command": "bun test picker"])])
+                scene.send("Also check that Shift-Tab goes back.")
+                scene.deliver(["type": "conversation_state", "state": scene.state("working", ["held": "Also check that Shift-Tab goes back."])])
+            }),
+            ("12-failed", { scene in
+                scene.open("failed", reads(), ["error": "omp exited: no API key is set up for this model."])
+            }),
+            ("13-scrolled", { scene in
+                var items: [[String: Any]] = []
+                for turn in 1...40 {
+                    items.append(["id": "m\(turn + 1)", "kind": "message", "text": "Check case \(turn) as well"])
+                    items.append(tool("r\(turn)", "Read case\(turn).swift", "read"))
+                    items.append(reply("p\(turn)", "Case \(turn) is covered by `test\(turn)`; nothing to change."))
+                }
+                scene.open("idle", items)
+                scene.controller.view.transcript.scroll(toFraction: 0.5)
+            }),
+            ("14-ambiguous", { scene in
+                let task = task(["label": "clip #11 · model picker"])
+                scene.bind([
+                    "bindingStatus": "ambiguous", "ambiguityReason": "This page is open in more than one Chrome profile.",
+                    "candidates": [
+                        ["task": task, "snapshot": [String: Any](), "label": "Chrome profile 1: continue \"Review keyboard handling\""],
+                        ["task": task, "snapshot": [String: Any](), "label": "Chrome profile 2: no earlier work"],
+                    ],
+                ])
+            }),
+        ]
     }
 
     private func write(_ view: NSView, background: NSColor, margin: CGFloat, _ name: String) {

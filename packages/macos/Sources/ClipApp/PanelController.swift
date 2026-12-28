@@ -827,7 +827,8 @@ final class PanelController: NSObject, NSTextViewDelegate, NSWindowDelegate {
         case .error(let error):
             failed(error)
 
-        case .modelState, .runAccepted, .runUpdated, .menuStatus, .taskDetail, .notification, .approvals, .briefPreview, .other:
+        case .modelState, .runAccepted, .runUpdated, .menuStatus, .taskDetail, .notification, .approvals, .briefPreview,
+             .conversationOpened, .conversationItems, .conversationState, .conversationList, .other:
             break
         }
     }

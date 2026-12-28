@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 350" width="680" height="350" role="img" aria-label="Returning to a pull request: the prompt first, then the sessions on this page, the latest one selected" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
+<title>Returning to a pull request: the prompt first, then the sessions on this page, the latest one selected</title>
+<rect x="0.5" y="0.5" width="679" height="349" rx="12" fill="#25282F" stroke="#3F444E"/>
+<circle cx="26" cy="24" r="6" fill="#ED6A5E"/>
+<circle cx="46" cy="24" r="6" fill="#F4BF4F"/>
+<circle cx="66" cy="24" r="6" fill="#61C554"/>
+<text x="340.0" y="29" fill="#E6E6E6" font-size="13" font-weight="600" text-anchor="middle">clip #11 · model picker</text>
+<circle cx="26" cy="63" r="4" fill="#7FB4E8"/>
+<text x="40" y="68" fill="#7FB4E8" font-size="13">3 new commits since you were last here</text>
+<line x1="20" y1="84" x2="660" y2="84" stroke="#4A505B"/>
+<text x="20" y="112" fill="#9298A3" font-size="14">❯</text>
+<text x="40" y="112" fill="#9298A3" font-size="14">Continue “Review keyboard handling”…</text>
+<rect x="37" y="99" width="2" height="17" rx="0" fill="#E6E6E6"/>
+<line x1="20" y1="128" x2="660" y2="128" stroke="#4A505B"/>
+<text x="20" y="152" fill="#9298A3" font-size="12">On this pull request</text>
+<rect x="12" y="162" width="656" height="34" rx="6" fill="#343944"/>
+<circle cx="28" cy="179" r="4" fill="#9CC27E"/>
+<text x="44" y="184" fill="#E6E6E6" font-size="13">Review keyboard handling</text>
+<text x="656" y="184" fill="#9298A3" font-size="12" text-anchor="end">2h ago · 4 turns</text>
+<circle cx="28" cy="215" r="4" fill="#9CC27E"/>
+<text x="44" y="220" fill="#E6E6E6" font-size="13">Fix Tab saving the harness</text>
+<text x="656" y="220" fill="#9298A3" font-size="12" text-anchor="end">yesterday · 2 turns</text>
+<circle cx="28" cy="251" r="4" fill="#9CC27E"/>
+<text x="44" y="256" fill="#E6E6E6" font-size="13">Why was the popover replaced?</text>
+<text x="656" y="256" fill="#9298A3" font-size="12" text-anchor="end">Dec 19 · 1 turn</text>
+<circle cx="28" cy="287" r="4" fill="#9298A3"/>
+<text x="44" y="292" fill="#E6E6E6" font-size="13">Port the picker to Settings</text>
+<text x="656" y="292" fill="#9298A3" font-size="12" text-anchor="end">Dec 18 · stopped</text>
+<text x="20" y="331" fill="#9298A3" font-size="12">⏎ Continue · ↑↓ Choose</text>
+<text x="660" y="331" fill="#9298A3" font-size="12" text-anchor="end">⌘N New session</text>
+</svg>

@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed (ready for implementation)
+Superseded by [ADR 0005](0005-one-window-over-acp.md). The overlay described here stays in use until ADR 0005 is built.
 
 ## Context
 

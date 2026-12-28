@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 400" width="680" height="400" role="img" aria-label="The same window after sending: replies, a tool line, a diff and an approval above the prompt" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
+<title>The same window after sending: replies, a tool line, a diff and an approval above the prompt</title>
+<rect x="0.5" y="0.5" width="679" height="399" rx="12" fill="#25282F" stroke="#3F444E"/>
+<circle cx="26" cy="24" r="6" fill="#ED6A5E"/>
+<circle cx="46" cy="24" r="6" fill="#F4BF4F"/>
+<circle cx="66" cy="24" r="6" fill="#61C554"/>
+<text x="340.0" y="29" fill="#E6E6E6" font-size="13" font-weight="600" text-anchor="middle">clip #11 · model picker</text>
+<text x="660" y="29" fill="#7FB4E8" font-size="12" text-anchor="end">Sessions ▾</text>
+<text x="20" y="70" fill="#E6E6E6" font-size="14" font-weight="600">fix the Tab bug in the picker</text>
+<circle cx="26" cy="95" r="4" fill="#9CC27E"/>
+<text x="40" y="100" fill="#9298A3" font-size="14">Read 3 files</text>
+<circle cx="26" cy="121" r="4" fill="#9CC27E"/>
+<text x="40" y="126" fill="#E6E6E6" font-size="14">Edited</text>
+<text x="98" y="126" fill="#E6E6E6" font-size="14" font-weight="600">PanelController.swift</text>
+<text x="284" y="126" fill="#9298A3" font-size="12">+1 −1</text>
+<rect x="40" y="137" width="620" height="23" rx="0" fill="#45282C"/>
+<text x="50" y="153" fill="#E8CBCB" font-size="13">1209 -  setModelChoice(harness)</text>
+<rect x="40" y="160" width="620" height="23" rx="0" fill="#263B2A"/>
+<text x="50" y="176" fill="#CDE8CB" font-size="13">1209 +  highlight(harness)</text>
+<text x="40" y="210" fill="#E6E6E6" font-size="14">Tab now only moves the highlight. Running the tests next.</text>
+<rect x="20" y="228" width="640" height="68" rx="8" fill="none" stroke="#F4BF4F"/>
+<text x="34" y="251" fill="#9298A3" font-size="12">Run this command?</text>
+<text x="168" y="251" fill="#E6E6E6" font-size="14">bun test picker</text>
+<text x="34" y="281" fill="#F4BF4F" font-size="12">⌘1</text>
+<text x="60" y="281" fill="#E6E6E6" font-size="13">Allow once</text>
+<text x="170" y="281" fill="#F4BF4F" font-size="12">⌘2</text>
+<text x="196" y="281" fill="#E6E6E6" font-size="13">Always allow</text>
+<text x="322" y="281" fill="#F4BF4F" font-size="12">⌘3</text>
+<text x="348" y="281" fill="#E6E6E6" font-size="13">Reject</text>
+<line x1="20" y1="312" x2="660" y2="312" stroke="#4A505B"/>
+<text x="20" y="340" fill="#9298A3" font-size="14">❯</text>
+<text x="40" y="340" fill="#9298A3" font-size="14">Reply or steer…</text>
+<rect x="37" y="327" width="2" height="17" rx="0" fill="#E6E6E6"/>
+<line x1="20" y1="356" x2="660" y2="356" stroke="#4A505B"/>
+<text x="20" y="381" fill="#9298A3" font-size="12">omp · Sonnet 5.6 · waiting for you</text>
+<text x="660" y="381" fill="#9298A3" font-size="12" text-anchor="end">⌘. Stop · Esc Hide</text>
+</svg>
