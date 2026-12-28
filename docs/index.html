@@ -4,17 +4,17 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Clip: your harness on the page you’re looking at</title>
-  <meta name="description" content="Press ⌥Space on a pull request and Clip opens omp, pi or opencode in a worktree of that branch. It runs on your Mac with the logins you already have.">
+  <meta name="description" content="Press ⌥Space on a pull request, ask, and Clip runs omp in a worktree of that branch. It runs on your Mac with the logins you already have.">
   <meta name="theme-color" content="#ffffff">
   <link rel="canonical" href="https://useclip.straystream.com/">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://useclip.straystream.com/">
   <meta property="og:title" content="Clip: your harness on the page you’re looking at">
-  <meta property="og:description" content="Press ⌥Space on a pull request and Clip opens omp, pi or opencode in a worktree of that branch. It runs on your Mac with the logins you already have.">
+  <meta property="og:description" content="Press ⌥Space on a pull request, ask, and Clip runs omp in a worktree of that branch. It runs on your Mac with the logins you already have.">
   <meta property="og:image" content="https://useclip.straystream.com/media/review.webp">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Clip: your harness on the page you’re looking at">
-  <meta name="twitter:description" content="Press ⌥Space on a pull request and Clip opens omp, pi or opencode in a worktree of that branch. It runs on your Mac with the logins you already have.">
+  <meta name="twitter:description" content="Press ⌥Space on a pull request, ask, and Clip runs omp in a worktree of that branch. It runs on your Mac with the logins you already have.">
   <meta name="twitter:image" content="https://useclip.straystream.com/media/review.webp">
   <link rel="icon" type="image/svg+xml" href="assets/logo.svg">
   <link rel="stylesheet" href="styles.css">
@@ -37,7 +37,7 @@
   <main id="main">
     <div class="hero wrap">
       <h1>Open your harness on the page you’re looking at.</h1>
-      <p class="lead">Press <span class="nowrap">⌥Space</span> on a pull request and Clip opens omp, pi or opencode in a worktree of that branch. It runs on your Mac with the logins you already have.</p>
+      <p class="lead">Press <span class="nowrap">⌥Space</span> on a pull request, ask, and Clip runs omp in a worktree of that branch. It runs on your Mac with the logins you already have.</p>
       <div class="command">
         <pre tabindex="0" aria-label="Install command"><code>curl -fsSL https://useclip.straystream.com/install.sh | bash</code></pre>
         <button class="copy" type="button" hidden>Copy</button>
@@ -92,7 +92,7 @@
       <section class="scene scene-background" data-scene="background" aria-labelledby="h-background">
         <div class="head">
           <h2 id="h-background">Close it and the agent keeps going</h2>
-          <p><span class="nowrap">⌥Space</span> hides Clip. The session keeps running, and macOS notifies you when it finishes or needs an answer. Every session is in the Agents list, scrollback included.</p>
+          <p><span class="nowrap">⌥Space</span> hides Clip. The session keeps running, and macOS notifies you when it finishes or needs an answer. <kbd>⌘K</kbd> lists what is running on other pages.</p>
         </div>
         <div class="player">
           <div class="screen">
@@ -112,7 +112,7 @@
       <section class="scene scene-memory" data-scene="memory" aria-labelledby="h-memory">
         <div class="head">
           <h2 id="h-memory">Come back to the PR next week</h2>
-          <p>Save a note for the page with <code>clip memory add notes</code>. The next session you open there starts with it.</p>
+          <p>Clip lists the page’s earlier sessions and what changed since. A note saved with <code>clip memory add notes</code> reaches the next session you start there.</p>
         </div>
         <div class="player">
           <div class="screen">
@@ -140,7 +140,7 @@
           <tbody>
             <tr><th scope="row">GitHub pull request</th><td>A worktree of the PR branch. If one can’t be created, Clip opens your main checkout and tells the agent.</td></tr>
             <tr><th scope="row">GitHub issue, Actions run or repo</th><td>Your local checkout of that repo</td></tr>
-            <tr><th scope="row">Any other page (Jira, Notion, Slack, Figma, docs) or a repo you have not cloned</th><td>A scratch folder with a <code>context.md</code> holding the address and title</td></tr>
+            <tr><th scope="row">Any other page (Jira, Notion, Slack, Figma, docs) or a repo you have not cloned</th><td>A folder of its own</td></tr>
           </tbody>
         </table>
       </div>
@@ -168,26 +168,28 @@
         <table class="keys">
           <tbody>
             <tr><th scope="row"><kbd>⌥Space</kbd></th><td>Show or hide</td></tr>
-            <tr><th scope="row"><kbd>Return</kbd></th><td>Start</td></tr>
-            <tr><th scope="row"><kbd>⌘D</kbd></th><td>Switch between compact bar and terminal</td></tr>
-            <tr><th scope="row"><kbd>⌘\</kbd></th><td>In the terminal: Agents list</td></tr>
-            <tr><th scope="row"><kbd>⌘W</kbd></th><td>In the terminal: hide, session keeps running</td></tr>
-            <tr><th scope="row"><kbd>Esc</kbd></th><td>Closes the compact bar, goes to the agent in the terminal</td></tr>
+            <tr><th scope="row"><kbd>Return</kbd></th><td>Send, or open the selected session</td></tr>
+            <tr><th scope="row"><kbd>⌘1</kbd> to <kbd>⌘4</kbd></th><td>Answer an approval</td></tr>
+            <tr><th scope="row"><kbd>⌘.</kbd></th><td>Stop the current turn</td></tr>
+            <tr><th scope="row"><kbd>⌘N</kbd></th><td>New session on this page</td></tr>
+            <tr><th scope="row"><kbd>⌘K</kbd></th><td>All sessions</td></tr>
+            <tr><th scope="row"><kbd>⌘T</kbd></th><td>Open the session in your terminal app</td></tr>
+            <tr><th scope="row"><kbd>Esc</kbd></th><td>Hide, the session keeps running</td></tr>
           </tbody>
         </table>
       </section>
       <section class="access" aria-labelledby="h-access">
         <h2 id="h-access">What Clip can see and do</h2>
         <p>By itself, Clip reads the address and title of the current tab, and only when you open it. Private windows are skipped.</p>
-        <p>Clip has no account, API key or model of its own. You choose the harness and model in Settings, and it launches only providers you have approved. GitHub Copilot is approved out of the box; add others under <code>approvedProviders</code> in <code>~/.clip/config.json</code>.</p>
-        <p>Sessions, memory and settings are stored in <code>~/.clip</code>. Clip does not sandbox the agent: it can do whatever your harness allows.</p>
+        <p>Clip has no account, API key or model of its own. It runs omp with your own settings and login, so page content goes to the model provider you set up there.</p>
+        <p>Memory and settings are stored in <code>~/.clip</code>; omp keeps the conversations. Clip does not sandbox the agent: it can do whatever omp allows.</p>
       </section>
     </div>
 
     <section id="install" class="install wrap" aria-labelledby="h-install">
       <h2 id="h-install">Install</h2>
       <ol>
-        <li>Install one of omp, pi or OpenCode&nbsp;2. OpenCode 1.x is not supported.</li>
+        <li>Install omp and log in.</li>
         <li>Paste the command below into Terminal. It puts the latest Clip in Applications and opens it.</li>
         <li>Press <kbd>⌥Space</kbd> on any page. macOS asks once per browser for permission to read the tab.</li>
       </ol>
@@ -197,7 +199,7 @@
       </div>
       <p>Run it again to update. You can <a href="https://github.com/sjha2048/clip/blob/main/docs/install.sh">read the script</a> first.</p>
       <p>Or <a href="https://github.com/sjha2048/clip/releases/latest">download the <code>.dmg</code></a> and drag Clip to Applications. macOS blocks that copy the first time; allow it in System Settings, Privacy &amp; Security.</p>
-      <p class="fine">There is also a <a href="https://github.com/sjha2048/clip#chrome-side-panel">Chrome extension</a> that lets Clip read selected text and page content.</p>
+      <p class="fine">There is also a <a href="https://github.com/sjha2048/clip#chrome-side-panel">Chrome extension</a> that lets Clip read selected text and page content. Its side panel also runs pi and OpenCode&nbsp;2.</p>
     </section>
   </main>
 

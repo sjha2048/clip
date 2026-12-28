@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted. Steps 1–4 of the build order are built, behind a setting. Supersedes ADR 0004. Replaces the `pi --mode rpc` decision in ADR 0003 for the Mac app; the rest of ADR 0003 stands. The Chrome side panel is out of scope and keeps its terminal.
+Accepted. Steps 1–5 of the build order are built; a second agent is not. Supersedes ADR 0004. Replaces the `pi --mode rpc` decision in ADR 0003 for the Mac app; the rest of ADR 0003 stands. The Chrome side panel is out of scope and keeps its terminal.
 
 ## Context
 
@@ -37,7 +37,7 @@ After sending, the same window grows downwards. The prompt moves to the bottom:
 - **Look:** solid dark grey, rounded corners, monospace text. This replaces the sharp frosted style of ADR 0004.
 - **Buttons:** red hides, yellow shrinks to the prompt, green switches between normal and full height.
 - **Hiding never stops work.** A notification brings the session back, as today.
-- **Keys:** `⏎` send, `⇧⏎` new line, `Esc` hide, `⌘.` stop, `⌘N` new session, `⌘K` sessions, `⌘1`–`⌘3` answer an approval. Plain `⏎` never approves anything.
+- **Keys:** `⏎` send, `⇧⏎` new line, `Esc` hide, `⌘.` stop, `⌘N` new session, `⌘K` sessions, `⌘1`–`⌘4` answer an approval. Plain `⏎` never approves anything.
 
 Clip draws eight things: your message, the reply, a tool line, a diff, command output, an approval, a question and the status line. Anything it does not know becomes a plain tool line. Reads and searches are one line, diffs longer than about 20 lines start collapsed, and command output shows its last lines.
 
