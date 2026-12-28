@@ -42,7 +42,7 @@ function readWorkstreamFile(filePath: string): WorkstreamInfo | null {
   try {
     const raw = fs.readFileSync(filePath, "utf8");
     const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object" || typeof parsed.id !== "string") return null;
+    if (!parsed || typeof parsed.id !== "string" || !Array.isArray(parsed.artifacts)) return null;
     return parsed as WorkstreamInfo;
   } catch {
     return null;
@@ -87,8 +87,15 @@ export function linkArtifactToWorkstream(
   ensureDir(workstreamsDir(stateDir));
   const affected = new Set<string>([entry.key]);
 
-  // 1. Remove from any other workstream it currently belongs to.
+  // Read the target first, so that an unreadable one fails before anything changes on disk.
   const targetId = workstreamNameOrId ? slugifyWorkstream(workstreamNameOrId) : null;
+  const jsonPath = targetId ? workstreamJsonPath(stateDir, targetId) : null;
+  const existing = jsonPath ? readWorkstreamFile(jsonPath) : null;
+  if (jsonPath && !existing && fs.existsSync(jsonPath)) {
+    throw new Error(`Cannot read workstream file ${jsonPath}; fix or remove it, then link again`);
+  }
+
+  // 1. Remove from any other workstream it currently belongs to.
   for (const ws of listWorkstreams(stateDir)) {
     if (ws.id === targetId) continue;
     if (ws.artifacts.some((a) => sameItem(entry.key, a.key, a.url))) {
@@ -99,13 +106,11 @@ export function linkArtifactToWorkstream(
     }
   }
 
-  if (!targetId || !workstreamNameOrId) {
+  if (!targetId || !jsonPath || !workstreamNameOrId) {
     return { workstream: undefined, affectedKeys: Array.from(affected) };
   }
 
-  // 2. Load or create target workstream.
-  const jsonPath = workstreamJsonPath(stateDir, targetId);
-  const existing = readWorkstreamFile(jsonPath);
+  // 2. Update or create the target workstream.
   const name = existing?.name ?? workstreamNameOrId.trim();
   const memoryFile = ensureWorkstreamMarkdown(stateDir, targetId, name);
 

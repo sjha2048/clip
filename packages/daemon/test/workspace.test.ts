@@ -2,8 +2,9 @@ import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { keyToSessionId, type DurableTask, type SourceSnapshot } from "@clip/shared";
+import { keyToSessionId, NATIVE_HOST_NAME, type DurableTask, type SourceSnapshot } from "@clip/shared";
 import { artifactDirId } from "../src/identity.ts";
+import { uninstallHost } from "../src/install-host.ts";
 import { appendMemoryEntry, ensureArtifactMemory } from "../src/memory.ts";
 import { configPath, memoryMarkdownPath, prWorktreePath, workspaceDir } from "../src/paths.ts";
 import { setPinnedRepo } from "../src/pins.ts";
@@ -468,5 +469,26 @@ describe("prepareWorkspace", () => {
     expect(view).toContain("Use the cached index");
     expect(view).toContain("Side panel only note about cache headers");
     expect(workspace.context.text).toContain("Use the cached index");
+  });
+});
+
+describe("uninstalling the companion host", () => {
+  /** Explicit directories, so that the real home and browsers are never touched. */
+  function targets() {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "clip-uninstall-"));
+    tempDirs.push(root);
+    return { stateDir: path.join(root, "state"), dirs: [path.join(root, "browser")] };
+  }
+
+  test("does nothing when nothing is installed", () => {
+    expect(uninstallHost(targets())).toEqual({ removedManifestPaths: [], removedLauncher: false });
+  });
+
+  test("fails when a manifest cannot be removed", () => {
+    const opts = targets();
+    const manifest = path.join(opts.dirs[0]!, "NativeMessagingHosts", `${NATIVE_HOST_NAME}.json`);
+    fs.mkdirSync(manifest, { recursive: true });
+
+    expect(() => uninstallHost(opts)).toThrow(manifest);
   });
 });
