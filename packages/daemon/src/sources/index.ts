@@ -4,7 +4,6 @@ import type { SourceCaptureInput } from "./types.ts";
 
 export { formatCoverageLabel } from "./capture.ts";
 export { detectChanges } from "./changes.ts";
-export { suggestActions } from "./suggestions.ts";
 export type * from "./types.ts";
 
 export interface SourceInvocation {

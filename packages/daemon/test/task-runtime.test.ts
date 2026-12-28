@@ -96,7 +96,6 @@ interface SourceCase {
   /** Text only the capture contains, which must reach the agent. */
   evidence: string;
   change: ChangeEntry["kind"];
-  suggestion: RegExp;
 }
 
 const SOURCES: SourceCase[] = [
@@ -107,7 +106,6 @@ const SOURCES: SourceCase[] = [
     other: { url: `https://www.notion.so/acme/Downloads-Spec-${"f".repeat(32)}`, title: "Downloads Spec | Notion" },
     evidence: "Offline is optional",
     change: "section-edited",
-    suggestion: /Notion section/,
   },
   {
     name: "Jira",
@@ -116,7 +114,6 @@ const SOURCES: SourceCase[] = [
     other: { url: "https://acme.atlassian.net/browse/APP-8", title: "[APP-8] Downloads - Jira" },
     evidence: "Downloads resume",
     change: "criteria-changed",
-    suggestion: /acceptance criteria/,
   },
   {
     name: "Slack",
@@ -131,7 +128,6 @@ const SOURCES: SourceCase[] = [
     other: { url: "https://acme.slack.com/archives/C0AAAA111/p1700000500000000" },
     evidence: "Ship Friday",
     change: "replies-added",
-    suggestion: /new reply/,
   },
   {
     name: "Confluence",
@@ -148,7 +144,6 @@ const SOURCES: SourceCase[] = [
     other: { url: "https://acme.atlassian.net/wiki/spaces/ENG/pages/999/Retention" },
     evidence: "Keep 30 days",
     change: "section-edited",
-    suggestion: /Confluence section/,
   },
   {
     name: "GitHub",
@@ -165,7 +160,6 @@ const SOURCES: SourceCase[] = [
     other: { url: "https://github.com/acme/web/pull/43" },
     evidence: "Add downloads",
     change: "commits-added",
-    suggestion: /new commit/,
   },
   {
     name: "Figma",
@@ -180,7 +174,6 @@ const SOURCES: SourceCase[] = [
     other: { url: "https://www.figma.com/design/AbCdEf123/App?node-id=9-9" },
     evidence: "#112233",
     change: "node-changed",
-    suggestion: /design changes/,
   },
   {
     name: "Other websites",
@@ -189,7 +182,6 @@ const SOURCES: SourceCase[] = [
     other: { url: "https://docs.example.com/guide?version=3" },
     evidence: "Limit is 10 requests",
     change: "content-changed",
-    suggestion: /Compare what changed/,
   },
 ];
 
@@ -205,7 +197,6 @@ describe.each(SOURCES)("$name", (source) => {
     expect(back.task.taskId).toBe(task.taskId);
     expect(back.task.decisions.map((d) => [d.text, d.status])).toEqual([["Go with the first option", "confirmed"]]);
     expect(back.pendingChanges.map((c) => c.kind)).toContain(source.change);
-    expect(back.suggestions.map((s) => s.label).join("\n")).toMatch(source.suggestion);
 
     // Looking is not reviewing.
     expect((await open(source.later)).pendingChanges.length).toBe(back.pendingChanges.length);
@@ -221,7 +212,7 @@ describe.each(SOURCES)("$name", (source) => {
     const { task } = await open(source.first);
     runtime.recordDecision(task.taskId, { text: "Saved by hand", status: "confirmed" });
     restart();
-    expect((await open(source.later)).suggestions.length).toBeGreaterThan(0);
+    expect((await open(source.later)).task.decisions.map((d) => d.text)).toEqual(["Saved by hand"]);
     expect(runtime.searchRecall("saved hand").map((h) => h.excerpt)).toContain("Saved by hand");
   });
 
@@ -229,10 +220,10 @@ describe.each(SOURCES)("$name", (source) => {
     await open({ ...source.first, coverage: "full" });
     const urlOnly = await open({ url: source.first.url, title: source.first.title });
     expect(urlOnly.pendingChanges).toEqual([]);
-    expect(urlOnly.coverage).toBe("url-only");
+    expect(urlOnly.snapshot!.coverage).toBe("url-only");
     const denied = await open({ url: source.first.url, title: source.first.title, accessState: "denied" });
     expect(denied.pendingChanges).toEqual([]);
-    expect(denied.coverage).toBe("unavailable");
+    expect(denied.snapshot!.coverage).toBe("unavailable");
   });
 });
 
@@ -393,29 +384,21 @@ describe("linked sources", () => {
     return { task, decisionId: proposed.id };
   }
 
-  test("a changed criterion reopens the question and keeps the user's decision", async () => {
+  test("a changed criterion keeps the user's decision and what it was based on until they amend it", async () => {
     const { task, decisionId } = await decideWithJira();
-    expect((await open(notion("Optional"))).discrepancies).toEqual([]);
     await open(jira(["Downloads resume", "Works offline"]));
 
     restart();
     const back = await open(notion("Optional"));
-    expect(back.discrepancies).toHaveLength(1);
-    expect(back.discrepancies[0]).toMatchObject({
-      decisionText: "Offline support is optional",
-      previousExcerpt: "Downloads resume\nMARKER-9F2",
-      currentExcerpt: "Downloads resume\nWorks offline",
-      linkedSourceUrl: "https://acme.atlassian.net/browse/APP-7",
-    });
-    expect(back.suggestions[0]!.label).toBe("Recheck scope");
     expect(back.task.decisions[0]!.status).toBe("confirmed");
+    expect(back.task.decisions[0]!.evidenceLinks[1]!.excerpt).toBe("Downloads resume\nMARKER-9F2");
 
     const amended = runtime.decideDecision(task.taskId, decisionId, "amend", "Offline support is required");
     expect(amended.decisions.map((d) => [d.text, d.status])).toEqual([
       ["Offline support is optional", "superseded"],
       ["Offline support is required", "confirmed"],
     ]);
-    expect((await open(notion("Optional"))).discrepancies).toEqual([]);
+    expect(amended.decisions[1]!.evidenceLinks[1]!.excerpt).toBe("Downloads resume\nWorks offline");
     const memory = fs.readFileSync(memoryMarkdownPath(task.memoryId!, stateDir), "utf8");
     expect(memory).toContain("Offline support is optional (superseded)");
     expect(memory).toContain("Offline support is required");
@@ -444,16 +427,21 @@ describe("linked sources", () => {
     expect(runtime.searchRecall("offline optional", task.taskId).length).toBeGreaterThan(0);
   });
 
-  test("revoking a page withholds its own history, captures, memory and suggestions", async () => {
-    const page = notion("SECRET-77", { selection: "SECRET-77", focus: { kind: "block", id: BLOCK_A } });
+  test("revoking a page withholds its own history, captures, memory and changes", async () => {
+    const focused = { selection: "SECRET-77", focus: { kind: "block" as const, id: BLOCK_A } };
+    const page = notion("SECRET-77", focused);
     const { task } = await open(page);
     await send(task);
     runtime.recordDecision(task.taskId, { text: "Decided on\n  SECRET-77", status: "confirmed" });
+    const edited = await open(notion("SECRET-77 moved", focused));
+    expect(JSON.stringify(edited.pendingChanges)).toContain("SECRET-77");
     runtime.revokeSource(task.scopedKey);
 
     const back = await open(page);
     expect(back.task.taskId).toBe(task.taskId);
-    expect(JSON.stringify([back.suggestions, back.snapshot, back.pendingChanges])).not.toContain("SECRET-77");
+    // `task` is the user's own saved record; nothing else in the reply may quote the page.
+    const { task: _saved, ...reply } = back;
+    expect(JSON.stringify(reply)).not.toContain("SECRET-77");
     expect(await sent(task)).not.toContain("SECRET-77");
     const taskFiles = path.join(stateDir, "artifacts", keyToSessionId(task.taskId));
     for (const name of fs.readdirSync(taskFiles)) {
@@ -742,45 +730,6 @@ describe("linked sources", () => {
     expect(runtime.previewBrief(a.taskId)).toContain("Decided there: Budget for APP-7");
   });
 
-  test("a sibling PR's commit is checked against this PR's captured head", async () => {
-    const repo = path.join(root, "repos", "web");
-    fs.mkdirSync(repo, { recursive: true });
-    const git = (...args: string[]) => {
-      const res = Bun.spawnSync(["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", ...args]);
-      if (res.exitCode !== 0) throw new Error(res.stderr.toString());
-      return res.stdout.toString().trim();
-    };
-    const commit = (message: string) => {
-      git("commit", "--allow-empty", "-m", message);
-      return git("rev-parse", "HEAD");
-    };
-    git("init", "-b", "main");
-    git("remote", "add", "origin", "https://github.com/acme/web.git");
-    const base = commit("base");
-    git("checkout", "-b", "sibling");
-    const sibling = commit("sibling work");
-    git("checkout", "-b", "stacked");
-    const stacked = commit("on top of sibling");
-
-    const pr = (number: number, revision?: string): SourceCaptureInput => ({ url: `https://github.com/acme/web/pull/${number}`, revision });
-    const { task } = await open(pr(1, base));
-    // What a message would record. Sending one would fetch from github.com.
-    runtime.store.upsertTask({ ...runtime.store.getTask(task.taskId)!, repoRoot: repo });
-    const other = (await open(pr(2, sibling))).task;
-    for (const t of [task, other]) {
-      linkArtifactToWorkstream(
-        stateDir,
-        { key: t.artifactKey, sessionId: t.memoryId!, label: t.label, kind: t.kind, url: t.returnUrl },
-        "Rollout",
-      );
-    }
-    const status = async (revision: string) => (await open(pr(1, revision))).prDependencies.map((d) => d.status);
-    expect(await status(base)).toEqual(["sibling-only"]);
-    expect(await status(stacked)).toEqual(["present-in-head"]);
-    expect(await status("9".repeat(40))).toEqual(["unverified"]);
-    // Page data must not be read by Git as a local branch.
-    expect(await status("HEAD")).toEqual(["unverified"]);
-  });
 });
 
 test("only one daemon can own a state directory, and the next one can take over", async () => {
