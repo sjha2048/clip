@@ -119,7 +119,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         for draft in drafts.prefix(8) {
             let line = draft.approvals.first?.summary.split(whereSeparator: \.isNewline).first
             let text = line.map { "\(draft.task.label): \($0)" } ?? draft.task.label
-            menu.addItem(entry(text, opening: TaskReference(taskId: draft.task.taskId)))
+            let reference = TaskReference(taskId: draft.task.taskId, conversationId: draft.conversationId)
+            menu.addItem(entry(text, opening: reference))
         }
     }
 

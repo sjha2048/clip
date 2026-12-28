@@ -166,7 +166,9 @@ export interface ClipNotification {
   taskId: string;
   artifactKey: string;
   returnUrl?: string;
-  /** New ones are only "approval". Earlier versions stored the others too. */
+  /** Of the page's session that drafted something, when there is one. */
+  conversationId?: string;
+  /** New ones are "approval", or "failed" for a draft that was not sent. Earlier versions stored the others too. */
   kind: "needs_input" | "approval" | "completed" | "failed";
   title: string;
   body: string;
@@ -196,7 +198,8 @@ export interface InvocationResult {
 }
 
 export interface MenuStatus {
-  needsInput: Array<{ task: DurableTask; approvals: PendingApproval[] }>;
+  /** `conversationId` is the task's session that shows the drafts, when there is one. */
+  needsInput: Array<{ task: DurableTask; approvals: PendingApproval[]; conversationId?: string }>;
   notifications: ClipNotification[];
 }
 

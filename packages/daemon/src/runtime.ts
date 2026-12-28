@@ -18,12 +18,13 @@ import {
   type InvocationResult,
   type MemoryEntryInput,
   type MenuStatus,
+  type PendingApproval,
   type ObservedSourceState,
   type RecallResultItem,
   type ServerMessage,
   type SourceSnapshot,
 } from "@clip/shared";
-import { loadApprovals, taskApprovalKey } from "./approvals.ts";
+import { failInterrupted, loadApprovals, taskApprovalKey } from "./approvals.ts";
 import { buildBrief } from "./brief.ts";
 import { CompanionHub } from "./companion.ts";
 import { linkedKey, privateDirId, withoutProfile } from "./identity.ts";
@@ -94,7 +95,11 @@ export class TaskRuntime {
     // Drafts saved while no daemon was listening have not been announced yet.
     for (const id of listArtifactDirs(this.stateDir)) {
       const taskId = /^clip-task-(task-[0-9a-f]+)$/.exec(id)?.[1];
-      if (taskId) this.announceApprovals(taskApprovalKey(taskId));
+      if (!taskId) continue;
+      for (const draft of failInterrupted(this.stateDir, taskApprovalKey(taskId))) {
+        this.announceUnsent(taskId, draft, draft.error!);
+      }
+      this.announceApprovals(taskApprovalKey(taskId));
     }
   }
 
@@ -660,6 +665,13 @@ export class TaskRuntime {
 
   // ---- Notifications and menu ----
 
+  /** What the task's agents drafted and the user has not decided. Nothing for a removed page. */
+  pendingDrafts(taskId: string): PendingApproval[] {
+    const task = this.store.getTask(taskId);
+    if (!task || this.store.revocations()([task.scopedKey])) return [];
+    return loadApprovals(this.stateDir, taskApprovalKey(taskId)).filter((draft) => draft.status === "pending");
+  }
+
   /** Announce the drafts waiting for the user. Each one is announced once. */
   announceApprovals(key: string): void {
     for (const approval of loadApprovals(this.stateDir, key)) {
@@ -674,6 +686,7 @@ export class TaskRuntime {
       const notification: ClipNotification = {
         id,
         taskId: task.taskId,
+        conversationId: this.store.latestConversationId(task.taskId),
         artifactKey: task.artifactKey,
         returnUrl: task.returnUrl,
         kind: "approval",
@@ -686,6 +699,27 @@ export class TaskRuntime {
       this.store.upsertNotification(notification);
       this.broadcast({ type: "notification", notification });
     }
+  }
+
+  /** The user approved a draft and may be gone by the time it turns out that it was not sent. */
+  announceUnsent(taskId: string, draft: PendingApproval, reason: string): void {
+    const task = this.store.getTask(taskId);
+    if (!task) return;
+    const notification: ClipNotification = {
+      id: `notif-${draft.id}-unsent`,
+      taskId: task.taskId,
+      conversationId: this.store.latestConversationId(taskId),
+      artifactKey: task.artifactKey,
+      returnUrl: task.returnUrl,
+      kind: "failed",
+      title: `${task.label}: not sent`,
+      body: `${draft.summary}: ${reason}`,
+      read: false,
+      acted: false,
+      createdAt: Date.now(),
+    };
+    this.store.upsertNotification(notification);
+    this.broadcast({ type: "notification", notification });
   }
 
   private markActed(subject: string): void {
@@ -710,11 +744,17 @@ export class TaskRuntime {
   }
 
   getMenuStatus(): MenuStatus {
-    const status: MenuStatus = { needsInput: [], notifications: this.store.listApprovalNotifications(30) };
+    const revoked = this.store.revocations();
+    const notifications = this.store.listDraftNotifications(30).filter(({ taskId }) => {
+      const task = this.store.getTask(taskId);
+      return task && !revoked([task.scopedKey]);
+    });
+    const status: MenuStatus = { needsInput: [], notifications };
     for (const taskId of this.store.listTasksAwaitingApproval()) {
       const task = this.store.getTask(taskId);
-      const approvals = loadApprovals(this.stateDir, taskApprovalKey(taskId)).filter((a) => a.status === "pending");
-      if (task && approvals.length > 0) status.needsInput.push({ task, approvals });
+      const approvals = this.pendingDrafts(taskId);
+      if (!task || approvals.length === 0) continue;
+      status.needsInput.push({ task, approvals, conversationId: this.store.latestConversationId(taskId) });
     }
     return status;
   }

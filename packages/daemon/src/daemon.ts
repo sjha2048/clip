@@ -2,7 +2,7 @@ import fs from "node:fs";
 import type { Socket } from "bun";
 import { isClientMessage, type ClientMessage, type ServerMessage } from "@clip/shared";
 import { AcpClient } from "./acp.ts";
-import { loadApprovals } from "./approvals.ts";
+import { approvalTaskId, loadApprovals } from "./approvals.ts";
 import { resolveShellEnv } from "./config.ts";
 import { Conversations } from "./conversations.ts";
 import { refreshHostLauncher } from "./install-host.ts";
@@ -170,6 +170,12 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<StartD
   /** Report a failed request about one session. */
   const fail = (sink: ClientSink, key: string) => (err: unknown): void => {
     sink({ type: "error", key, message: err instanceof Error ? err.message : String(err) });
+  };
+
+  /** Show or drop the cards of a task's drafts. */
+  const publishDrafts = (key: string): void => {
+    const taskId = approvalTaskId(key);
+    if (taskId) conversations.publishTask(taskId);
   };
 
   const closeClient = (sink: ClientSink): void => {
@@ -363,12 +369,14 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<StartD
         break;
       case "notify_approvals":
         manager.broadcastApprovals(msg.key);
+        publishDrafts(msg.key);
         runtime.announceApprovals(msg.key);
         break;
       case "approval_decide":
         void manager
           .decideApproval(msg.key, msg.id, msg.decision)
           .then((approvals) => {
+            publishDrafts(msg.key);
             runtime.announceApprovals(msg.key);
             sink({ type: "approvals", key: msg.key, approvals });
           })

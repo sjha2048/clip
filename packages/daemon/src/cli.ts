@@ -705,6 +705,12 @@ export async function main(args: string[]): Promise<void> {
         }
         const prOwner = process.env.CLIP_PR_OWNER;
         const prRepo = process.env.CLIP_PR_REPO;
+        // In full: a short one may become ambiguous before the push is approved.
+        const head = Bun.spawnSync(["git", "-C", st.path, "rev-parse", "HEAD"]);
+        if (!head.success) {
+          console.error(`Could not read the commit to push: ${head.stderr.toString().trim()}`);
+          process.exit(1);
+        }
         const item = enqueueApproval(stateDir, {
           key: approvalKey,
           taskId,
@@ -716,7 +722,7 @@ export async function main(args: string[]): Promise<void> {
               : {}),
             worktreePath: st.path,
             branch: targetBranch,
-            commitSha: st.headSha,
+            commitSha: head.stdout.toString().trim(),
           },
         });
         await notifyDaemonApprovals(stateDir, approvalKey);

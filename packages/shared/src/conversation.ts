@@ -61,7 +61,13 @@ export type ConversationRequest =
    * A decision an agent proposed for the task, waiting for the user to save or discard it; `id` is
    * the decision's. No turn waits for it, so it does not change the status.
    */
-  | { id: string; kind: "decision"; text: string; rationale?: string };
+  | { id: string; kind: "decision"; text: string; rationale?: string }
+  /**
+   * Something an agent drafted with `clip draft`, sent only when the user approves it; `id` is the
+   * draft's. `text` is everything that will be posted, `note` says where. Does not change the status.
+   * Only the oldest undecided one is listed.
+   */
+  | { id: string; kind: "draft"; title: string; text: string; note?: string; action: "Post" | "Push" };
 
 export interface QuestionField {
   name: string;

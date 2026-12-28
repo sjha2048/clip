@@ -358,6 +358,19 @@ export class ClipStore {
       );
   }
 
+  /** The task's session to open: a running one, else the latest. */
+  latestConversationId(taskId: string): string | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT id FROM conversations
+         WHERE task_id = ?
+         ORDER BY CASE WHEN status IN ('starting', 'working', 'waiting') THEN 0 ELSE 1 END, last_active_at DESC
+         LIMIT 1`,
+      )
+      .get(taskId) as { id: string } | null;
+    return row?.id;
+  }
+
   /** Running or waiting conversations first, then latest activity. */
   listConversations(scopedKey: string): ConversationRow[] {
     const rows = this.db
@@ -470,11 +483,14 @@ export class ClipStore {
     return row ? (JSON.parse(row.data) as ClipNotification) : null;
   }
 
-  /** Earlier versions also stored run notifications, which have nothing left to open. */
-  listApprovalNotifications(limit: number): ClipNotification[] {
+  /**
+   * About drafts: those to approve and those that were not sent. Earlier versions also stored run
+   * notifications, which have nothing left to open.
+   */
+  listDraftNotifications(limit: number): ClipNotification[] {
     const rows = this.db
       .prepare(
-        "SELECT data FROM notifications WHERE json_extract(data, '$.kind') = 'approval' ORDER BY created_at DESC LIMIT ?",
+        "SELECT data FROM notifications WHERE json_extract(data, '$.kind') = 'approval' OR id LIKE '%-unsent' ORDER BY created_at DESC LIMIT ?",
       )
       .all(limit) as Array<{ data: string }>;
     return rows.map((r) => JSON.parse(r.data) as ClipNotification);

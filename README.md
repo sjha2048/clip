@@ -74,7 +74,7 @@ Run it again to update. See [Mac app](#mac-app) for what it does, the `.dmg` dow
 - **Live page context, no copy-paste.** Highlight lines in a diff or switch tabs and the agent immediately sees the active URL, visible page content, and your selection.
 - **Remembers across visits.** Every page keeps a plain, editable `memory.md` (decisions, dismissed review findings, open questions) and a summary of what changed on the page since you last opened it. Mac sessions get the same saved memory, workstream siblings, and confirmed decisions, and can save new ones with `clip memory add`; a new decision is saved once you confirm it in the window.
 - **Workstreams across tabs.** Link a Notion design doc, a Jira ticket, and multiple PRs across repos into one workstream so every tab knows about its siblings.
-- **PR author loop with approval gates.** Open **Threads** on any GitHub PR to see unresolved review comments, click **Address** to spin up a throwaway `git worktree` (leaving your primary checkout untouched), and approve drafted pushes and thread replies in the side panel before anything hits GitHub. Mac sessions on a PR run in a worktree of it too.
+- **PR author loop with approval gates.** Open **Threads** on any GitHub PR to see unresolved review comments, click **Address** to spin up a throwaway `git worktree` (leaving your primary checkout untouched), and approve drafted pushes and thread replies in the side panel before anything hits GitHub. Mac sessions on a PR run in a worktree of it too, and you approve their drafts in the window.
 - **Uses your own agent.** Clip runs the agent installed on your Mac, with the logins you already have. It has no account, API key, or model of its own.
 - **No hidden model calls.** Opening Clip, switching tabs, detecting changes and search all run on local rules.
 
@@ -152,7 +152,7 @@ Clip tells the agent when a capture is partial, and does not treat unseen conten
 
 In the Mac window, `omp` asks before running commands its own rules do not recognise, and you answer there. Clip adds no rules of its own.
 
-In the Chrome side panel, you approve pushes and GitHub replies that the agent drafted with `clip draft`. Drafts made in a Mac session cannot be approved in Clip yet. Clip cannot post to Slack, Jira, Notion or Confluence, so those stay text for you to copy.
+Pushes, GitHub replies and comments that the agent drafted with `clip draft` are sent only when you approve them, in the window or side panel of the page they were drafted on. The Mac window shows them one at a time, as a card with the full text. A push sends the commit that was drafted, not later ones. Clip cannot post to Slack, Jira, Notion or Confluence, so those stay text for you to copy.
 
 Clip tells the agent not to publish anything itself, but it does not sandbox it: an agent with its own credentials or tools can still act on its own. Use the agent's permission settings for work you do not trust.
 
@@ -193,7 +193,7 @@ clip link auth-redesign                        # link this page into a workstrea
 clip recall "backfill script"                  # search across all saved page memories
 clip pr threads                                # list unresolved PR review threads
 clip pr worktree status                        # inspect throwaway PR worktree
-clip draft push                                # queue a git push for approval in the side panel
+clip draft push                                # queue a git push for your approval
 clip draft reply --comment-id 123 --resolve --body "Fixed in abc1234."
 ```
 

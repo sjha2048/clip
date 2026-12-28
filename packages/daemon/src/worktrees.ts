@@ -815,9 +815,15 @@ export async function removePrWorktree(
 export async function pushWorktreeBranch(
   wtPath: string,
   targetBranch: string,
-  opts: { repo?: RepoRef; env?: Record<string, string> } = {},
+  /** `commitSha`: the commit the user approved; later ones stay local. Defaults to HEAD. */
+  opts: { repo?: RepoRef; commitSha?: string; env?: Record<string, string> } = {},
 ): Promise<string> {
   const env = opts.env ?? (process.env as Record<string, string>);
+  const source = opts.commitSha ?? "HEAD";
+  // Anything else in a refspec could force the push or delete the branch.
+  if (opts.commitSha !== undefined && !/^[0-9a-f]{7,64}$/i.test(source)) {
+    throw new Error(`Not a commit: "${source}"`);
+  }
   const branch = targetBranch.trim();
   if (!branch) throw new Error("Target push branch is required");
   return withWorktreeLock(wtPath, undefined, async () => {
@@ -830,13 +836,13 @@ export async function pushWorktreeBranch(
 
     // Never force-push from the approval runner. Do not apply the short network timeout: pushes
     // may run slow pre-push hooks.
-    const res = await runGit(wtPath, ["push", remote, `HEAD:refs/heads/${branch}`], env, {
+    const res = await runGit(wtPath, ["push", remote, `${source}:refs/heads/${branch}`], env, {
       network: true,
       timeout: false,
     });
     if (!res.ok) {
       throw new Error(`git push failed: ${res.stderr || res.stdout}`);
     }
-    return res.stderr || res.stdout || `Pushed HEAD to ${remote}/${branch}`;
+    return res.stderr || res.stdout || `Pushed ${source} to ${remote}/${branch}`;
   });
 }
