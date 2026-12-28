@@ -7,7 +7,7 @@ import {
 } from "@clip/shared";
 import { postPrComment, postPrThreadReply, resolvePrThread } from "./github.ts";
 import { artifactDirId } from "./identity.ts";
-import { approvalsPath, artifactDir, ensureDir } from "./paths.ts";
+import { approvalsPath, artifactDir, ensureDir, writeFileAtomic } from "./paths.ts";
 import { pushWorktreeBranch } from "./worktrees.ts";
 
 const approvalQueues = new Map<string, Promise<void>>();
@@ -26,15 +26,9 @@ async function withApprovalLock<T>(lockKey: string, action: () => Promise<T>): P
   }
 }
 
-function writeFileAtomic(filePath: string, content: string): void {
-  const tmp = `${filePath}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, content, { encoding: "utf8", mode: 0o600 });
-  fs.renameSync(tmp, filePath);
-}
-
 /**
- * Key that files a background task's approvals apart from the page's own, so that side panels on
- * the same page neither show nor decide them.
+ * Key that files a task session's drafts apart from the page's own, so that side panels on the
+ * same page neither show nor decide them.
  */
 export function taskApprovalKey(taskId: string): string {
   return `task:${taskId}`;
@@ -88,7 +82,7 @@ export type ApprovalExecutor = (
   env: Record<string, string>,
 ) => string | Promise<string>;
 
-export async function defaultApprovalExecutor(
+async function defaultApprovalExecutor(
   item: PendingApproval,
   env: Record<string, string>,
 ): Promise<string> {

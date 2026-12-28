@@ -2,15 +2,9 @@ import fs from "node:fs";
 import path from "node:path";
 import type { WorkstreamArtifactEntry, WorkstreamInfo } from "@clip/shared";
 import { sameItem } from "./identity.ts";
-import { ensureDir, workstreamsDir } from "./paths.ts";
+import { ensureDir, workstreamsDir, writeFileAtomic } from "./paths.ts";
 
-function writeFileAtomic(filePath: string, content: string): void {
-  const tmp = `${filePath}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, content, { encoding: "utf8", mode: 0o600 });
-  fs.renameSync(tmp, filePath);
-}
-
-export function slugifyWorkstream(name: string): string {
+function slugifyWorkstream(name: string): string {
   const slug = name
     .trim()
     .toLowerCase()

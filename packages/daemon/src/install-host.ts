@@ -97,19 +97,19 @@ function resolveDefaultBrowserDirs(): string[] {
   return Array.from(targets);
 }
 
-export interface InstallHostOptions {
+interface InstallHostOptions {
   stateDir?: string;
   dirs?: string[];
   extensionIds?: string[];
 }
 
-export interface InstallHostResult {
+interface InstallHostResult {
   launcherPath: string;
   cliPath: string;
   manifestPaths: string[];
 }
 
-export interface UninstallHostResult {
+interface UninstallHostResult {
   removedManifestPaths: string[];
   removedLauncher: boolean;
 }
@@ -154,9 +154,6 @@ export function refreshHostLauncher(stateDir: string): void {
 
 export function installHost(opts: InstallHostOptions = {}): InstallHostResult {
   const stateDir = getStateDir(opts.stateDir);
-  ensureDir(stateDir);
-  ensureDir(binDir(stateDir));
-
   const cliPath = ensureCliLauncher(stateDir);
   const launcher = writeHostLauncher(stateDir);
 
@@ -215,18 +212,4 @@ export function uninstallHost(opts: { stateDir?: string; dirs?: string[] } = {})
     }
   }
   return { removedManifestPaths, removedLauncher };
-}
-
-if (import.meta.main) {
-  const { dirs, extensionIds } = parseInstallHostArgs(process.argv.slice(2));
-  const result = installHost({ dirs, extensionIds });
-  console.log(`Installed launcher: ${result.launcherPath}`);
-  console.log(`Installed CLI:      ${result.cliPath}`);
-  if (result.manifestPaths.length === 0) {
-    console.log("No browser data directories found. Pass --dir <path> to specify a target.");
-  } else {
-    for (const manifestPath of result.manifestPaths) {
-      console.log(`Installed manifest: ${manifestPath}`);
-    }
-  }
 }

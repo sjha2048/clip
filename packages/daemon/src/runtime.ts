@@ -33,6 +33,7 @@ import {
   deleteCaptures,
   ensureArtifactMemory,
   filterMemory,
+  listArtifactDirs,
   markMemoryEntrySuperseded,
   memoryEntryIds,
   openItemDir,
@@ -40,13 +41,12 @@ import {
   writeMemoryView,
 } from "./memory.ts";
 import { artifactDir, memoryMarkdownPath, workspaceDir } from "./paths.ts";
-import { dirOwner, listArtifactDirs, recallView } from "./recall.ts";
+import { dirOwner, recallView } from "./recall.ts";
 import {
-  DeterministicSuggestionRanker,
-  getSourceAdapter,
+  detectChanges,
   resolveSourceInvocation,
+  suggestActions,
   type SourceCaptureInput,
-  type SuggestionRanker,
 } from "./sources/index.ts";
 import { ClipStore, decisionSources } from "./store.ts";
 import { getWorkstreamForArtifact } from "./workstreams.ts";
@@ -58,7 +58,6 @@ const SPLITS_BY_FOCUS: Partial<Record<Artifact["kind"], true>> = { notion: true,
 
 export interface TaskRuntimeOptions {
   stateDir: string;
-  suggestionRanker?: SuggestionRanker;
 }
 
 interface Binding {
@@ -91,14 +90,12 @@ export class TaskRuntime {
   readonly stateDir: string;
   readonly store: ClipStore;
   readonly companions = new CompanionHub();
-  private readonly ranker: SuggestionRanker;
   private readonly listeners = new Set<(msg: ServerMessage) => void>();
   private readonly snapshots = new Map<string, SourceSnapshot>();
 
   constructor(opts: TaskRuntimeOptions) {
     this.stateDir = opts.stateDir;
     this.store = new ClipStore(opts.stateDir);
-    this.ranker = opts.suggestionRanker ?? new DeterministicSuggestionRanker();
     // Drafts saved while no daemon was listening have not been announced yet.
     for (const id of listArtifactDirs(this.stateDir)) {
       const taskId = /^clip-task-(task-[0-9a-f]+)$/.exec(id)?.[1];
@@ -283,7 +280,7 @@ export class TaskRuntime {
         task.observedState = observed;
         this.store.setSourceText(task.taskId, { reviewed: snapshot.text, observed: snapshot.text });
       } else {
-        const changes = getSourceAdapter(task.kind).detectChanges(
+        const changes = detectChanges(
           task.reviewedState,
           observed,
           text.reviewed,
@@ -312,7 +309,8 @@ export class TaskRuntime {
     this.store.upsertTask(task);
   }
 
-  private snapshotOf(task: DurableTask): SourceSnapshot {
+  /** The page as last captured, or what the saved task says about it. */
+  snapshotOf(task: DurableTask): SourceSnapshot {
     return (
       this.snapshots.get(task.taskId) ?? {
         artifact: {
@@ -362,11 +360,8 @@ export class TaskRuntime {
       changes: usable.pendingChanges,
       discrepancies,
     };
-    const base = getSourceAdapter(task.kind).suggestActions(context);
-    const [suggestions, prDependencies] = await Promise.all([
-      this.ranker.rankSuggestions(context, base),
-      findPrDependencies(this.store, this.stateDir, task, revoked),
-    ]);
+    const suggestions = suggestActions(context);
+    const prDependencies = await findPrDependencies(this.store, this.stateDir, task, revoked);
 
     return {
       invocationId,
@@ -530,7 +525,7 @@ export class TaskRuntime {
           id: makeId("dec"),
           text: text!.trim(),
           status: "confirmed",
-          // The wording is now the user's own, but a rationale is still the run's.
+          // The wording is now the user's own, but a rationale is still the agent's.
           sources: decision.rationale ? decision.sources : undefined,
           evidenceLinks: decision.evidenceLinks.map((link) => ({ ...link })),
           createdAt: now,
@@ -742,12 +737,6 @@ export class TaskRuntime {
 
   getTaskDetail(taskId: string): { task: DurableTask } {
     return { task: this.requireTask(taskId) };
-  }
-
-  getTaskSnapshot(taskId: string): { task: DurableTask; snapshot: SourceSnapshot } | undefined {
-    const task = this.store.getTask(taskId);
-    if (!task) return undefined;
-    return { task, snapshot: this.snapshotOf(task) };
   }
 
   getMenuStatus(): MenuStatus {

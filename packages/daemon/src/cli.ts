@@ -6,13 +6,14 @@ import {
   type ClientMessage,
   type MemoryEntryInput,
   type ServerMessage,
+  type WorkstreamArtifactEntry,
 } from "@clip/shared";
 import { enqueueApproval, loadApprovals, taskApprovalKey } from "./approvals.ts";
 import { installHost, parseInstallHostArgs, uninstallHost } from "./install-host.ts";
 import { fetchPrThreads } from "./github.ts";
 import { artifactDirId, keyProfile, linkedKey, siblingKey } from "./identity.ts";
 import { recallView } from "./recall.ts";
-import { ClipStore } from "./store.ts";
+import { ClipStore, REVOKED_PAGE } from "./store.ts";
 import {
   appendMemoryEntry,
   ensureArtifactMemory,
@@ -134,17 +135,7 @@ async function askDaemon(stateDir: string, message: ClientMessage): Promise<Serv
 /** What the user has removed access to, read without the daemon. */
 function currentAccess(stateDir: string) {
   const store = new ClipStore(stateDir);
-  const hiddenIds = new Map<string, boolean>();
-  const { revoked } = store.access();
-  return {
-    revoked,
-    hidden(id: string): boolean {
-      let hidden = hiddenIds.get(id);
-      if (hidden === undefined) hiddenIds.set(id, (hidden = revoked(store.memoryEntrySources(id))));
-      return hidden;
-    },
-    [Symbol.dispose]: () => store.close(),
-  };
+  return { ...store.access(), [Symbol.dispose]: () => store.close() };
 }
 
 /** The words before the first flag. */
@@ -276,6 +267,14 @@ export async function main(args: string[]): Promise<void> {
   }
 
   const cur = resolveCurrentArtifact(stateDir);
+  const entry: WorkstreamArtifactEntry = {
+    key: cur.key,
+    sessionId: cur.sessionId,
+    label: cur.title || cur.key,
+    kind: cur.kind,
+    url: cur.url,
+    repoRoot: cur.repoRoot,
+  };
 
   switch (cmd) {
     case "status": {
@@ -324,9 +323,7 @@ export async function main(args: string[]): Promise<void> {
 
       const denyRevoked = () => {
         if (!access.revoked([cur.key])) return;
-        console.error(
-          "You removed Clip's access to this page. To use it again, run: clip restore <page-url>",
-        );
+        console.error(REVOKED_PAGE);
         process.exit(1);
       };
 
@@ -424,18 +421,7 @@ export async function main(args: string[]): Promise<void> {
         console.error("Usage: clip link <workstream-name>");
         process.exit(2);
       }
-      const { workstream } = linkArtifactToWorkstream(
-        stateDir,
-        {
-          key: cur.key,
-          sessionId: cur.sessionId,
-          label: cur.title || cur.key,
-          kind: cur.kind,
-          url: cur.url,
-          repoRoot: cur.repoRoot,
-        },
-        wsName,
-      );
+      const { workstream } = linkArtifactToWorkstream(stateDir, entry, wsName);
       if (workstream) {
         console.log(`Linked ${cur.key} to workstream "${workstream.name}" (${workstream.id})`);
       }
@@ -443,18 +429,7 @@ export async function main(args: string[]): Promise<void> {
     }
 
     case "unlink": {
-      linkArtifactToWorkstream(
-        stateDir,
-        {
-          key: cur.key,
-          sessionId: cur.sessionId,
-          label: cur.title || cur.key,
-          kind: cur.kind,
-          url: cur.url,
-          repoRoot: cur.repoRoot,
-        },
-        null,
-      );
+      linkArtifactToWorkstream(stateDir, entry, null);
       console.log(`Unlinked ${cur.key}`);
       return;
     }

@@ -17,7 +17,7 @@
     "prepublishOnly": "bun run build",
     "typecheck": "bun --bun tsc --noEmit",
     "start": "bun run src/daemon.ts",
-    "install-host": "bun run src/install-host.ts",
+    "install-host": "bun run src/cli.ts install-host",
     "test": "bun test"
   },
   "dependencies": {

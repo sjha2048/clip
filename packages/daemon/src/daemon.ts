@@ -2,6 +2,7 @@ import fs from "node:fs";
 import type { Socket } from "bun";
 import { isClientMessage, type ClientMessage, type ServerMessage } from "@clip/shared";
 import { AcpClient } from "./acp.ts";
+import { loadApprovals } from "./approvals.ts";
 import { resolveShellEnv } from "./config.ts";
 import { Conversations } from "./conversations.ts";
 import { refreshHostLauncher } from "./install-host.ts";
@@ -9,8 +10,10 @@ import { ModelStateController } from "./model-state.ts";
 import type { HarnessLaunchOverrides } from "./model-launch.ts";
 import { DaemonLock } from "./lock.ts";
 import { ensureDir, getStateDir, pidPath, socketPath } from "./paths.ts";
+import { listLocalRepos } from "./repo-match.ts";
 import { TaskRuntime } from "./runtime.ts";
 import { SessionManager, type ClientSink } from "./sessions.ts";
+import { listWorkstreams } from "./workstreams.ts";
 
 interface SocketState {
   buffer: string;
@@ -101,7 +104,6 @@ export type StartDaemonResult =
       stateDir: string;
       socketPath: string;
       pidPath: string;
-      manager: SessionManager;
       runtime: TaskRuntime;
       acp: AcpClient;
       stop: () => Promise<void>;
@@ -163,6 +165,11 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<StartD
     } catch (err) {
       sink({ type: "error", ...ids, message: err instanceof Error ? err.message : String(err) });
     }
+  };
+
+  /** Report a failed request about one session. */
+  const fail = (sink: ClientSink, key: string) => (err: unknown): void => {
+    sink({ type: "error", key, message: err instanceof Error ? err.message : String(err) });
   };
 
   const closeClient = (sink: ClientSink): void => {
@@ -273,13 +280,7 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<StartD
         runtime.companions.resolve(sink, msg.requestId, msg.capture);
         break;
       case "attach":
-        void manager.attach(sink, msg).catch((err) => {
-          sink({
-            type: "error",
-            key: msg.key,
-            message: err instanceof Error ? err.message : String(err),
-          });
-        });
+        void manager.attach(sink, msg).catch(fail(sink, msg.key));
         break;
       case "input": {
         const res = manager.input(msg.key, msg.data);
@@ -301,13 +302,7 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<StartD
         manager.kill(msg.key);
         break;
       case "restart":
-        void manager.restart(sink, msg).catch((err) => {
-          sink({
-            type: "error",
-            key: msg.key,
-            message: err instanceof Error ? err.message : String(err),
-          });
-        });
+        void manager.restart(sink, msg).catch(fail(sink, msg.key));
         break;
       case "list":
         sink({ type: "sessions", sessions: manager.list() });
@@ -331,30 +326,20 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<StartD
         });
         break;
       case "repos":
-        sink({ type: "repos", repos: manager.listRepos() });
+        sink({ type: "repos", repos: listLocalRepos(stateDir) });
         break;
       case "pin_repo":
-        void manager.pinRepo(sink, msg).catch((err) => {
-          sink({
-            type: "error",
-            key: msg.key,
-            message: err instanceof Error ? err.message : String(err),
-          });
-        });
+        void manager.pinRepo(sink, msg).catch(fail(sink, msg.key));
         break;
       case "workstreams":
-        sink({ type: "workstreams", workstreams: manager.listWorkstreams() });
+        sink({ type: "workstreams", workstreams: listWorkstreams(stateDir) });
         break;
       case "link_workstream":
         try {
           const workstreams = manager.linkWorkstream(msg.key, msg.workstream, msg.artifact);
           sink({ type: "workstreams", workstreams });
         } catch (err) {
-          sink({
-            type: "error",
-            key: msg.key,
-            message: err instanceof Error ? err.message : String(err),
-          });
+          fail(sink, msg.key)(err);
         }
         break;
       case "pr_threads":
@@ -363,34 +348,16 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<StartD
           .then((result) => {
             sink({ type: "pr_threads", key: msg.key, ...result });
           })
-          .catch((err) => {
-            sink({
-              type: "error",
-              key: msg.key,
-              message: err instanceof Error ? err.message : String(err),
-            });
-          });
+          .catch(fail(sink, msg.key));
         break;
       case "address_thread":
-        void manager.addressThread(sink, msg).catch((err) => {
-          sink({
-            type: "error",
-            key: msg.key,
-            message: err instanceof Error ? err.message : String(err),
-          });
-        });
+        void manager.addressThread(sink, msg).catch(fail(sink, msg.key));
         break;
       case "pr_worktree_remove":
-        void manager.removePrWorktree(sink, msg).catch((err) => {
-          sink({
-            type: "error",
-            key: msg.key,
-            message: err instanceof Error ? err.message : String(err),
-          });
-        });
+        void manager.removePrWorktree(sink, msg).catch(fail(sink, msg.key));
         break;
       case "approvals":
-        sink({ type: "approvals", key: msg.key, approvals: manager.listApprovals(msg.key) });
+        sink({ type: "approvals", key: msg.key, approvals: loadApprovals(stateDir, msg.key) });
         break;
       case "notify_approvals":
         manager.broadcastApprovals(msg.key);
@@ -403,13 +370,7 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<StartD
             runtime.announceApprovals(msg.key);
             sink({ type: "approvals", key: msg.key, approvals });
           })
-          .catch((err) => {
-            sink({
-              type: "error",
-              key: msg.key,
-              message: err instanceof Error ? err.message : String(err),
-            });
-          });
+          .catch(fail(sink, msg.key));
         break;
       case "ping":
         sink({ type: "pong" });
@@ -538,7 +499,6 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<StartD
     stateDir,
     socketPath: sock,
     pidPath: pidFile,
-    manager,
     runtime,
     acp,
     stop,

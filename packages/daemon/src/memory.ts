@@ -12,9 +12,11 @@ import {
   memoryViewPath,
   prevContextSnapshotPath,
   workstreamsDir,
+  writeFileAtomic,
 } from "./paths.ts";
+import { hashText } from "./sources/capture.ts";
 
-export interface ArtifactState {
+interface ArtifactState {
   key: string;
   sessionId: string;
   label: string;
@@ -39,21 +41,6 @@ const SECTION_HEADINGS: Record<MemorySection, string> = {
   questions: "## Open Questions",
   notes: "## Notes",
 };
-
-function writeFileAtomic(filePath: string, content: string): void {
-  const tmp = `${filePath}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, content, { encoding: "utf8", mode: 0o600 });
-  fs.renameSync(tmp, filePath);
-}
-
-function hashText(input: string): string {
-  let h = 0x811c9dc5;
-  for (let i = 0; i < input.length; i++) {
-    h ^= input.charCodeAt(i);
-    h = Math.imul(h, 0x01000193);
-  }
-  return (h >>> 0).toString(16).padStart(8, "0");
-}
 
 function formatAge(ms: number): string {
   const sec = Math.max(0, Math.floor(ms / 1000));
@@ -103,7 +90,7 @@ export function ensureArtifactMemory(
 
 export function readArtifactState(stateDir: string, sessionId: string): ArtifactState | null {
   try {
-    const raw = fs.readFileSync(artifactStatePath(stateDir ? sessionId : sessionId, stateDir), "utf8");
+    const raw = fs.readFileSync(artifactStatePath(sessionId, stateDir), "utf8");
     const parsed = JSON.parse(raw);
     return parsed && typeof parsed === "object" ? (parsed as ArtifactState) : null;
   } catch {
@@ -166,11 +153,10 @@ export function terminalId(stateDir: string, id: string): string {
   return legacyId;
 }
 
-export interface VisitRecordResult {
+interface VisitRecordResult {
   memoryFile: string;
   deltaFile?: string;
   state: ArtifactState;
-  changed: boolean;
 }
 
 export function recordVisitAndComputeDelta(
@@ -200,7 +186,6 @@ export function recordVisitAndComputeDelta(
   const text = input.context?.text?.trim() || undefined;
   const contentHash = text ? hashText(text) : undefined;
 
-  let changed = false;
   let deltaFile: string | undefined;
 
   if (prevState) {
@@ -248,7 +233,6 @@ export function recordVisitAndComputeDelta(
     }
 
     if (changes.length > 0) {
-      changed = true;
       const lines: string[] = [
         `# Delta since last visit (${formatAge(now - prevState.lastSeenAt)})`,
         "",
@@ -297,7 +281,7 @@ export function recordVisitAndComputeDelta(
     writeFileAtomic(prevSnapshotPath, text);
   }
 
-  return { memoryFile, deltaFile, state: nextState, changed };
+  return { memoryFile, deltaFile, state: nextState };
 }
 
 export function appendMemoryEntry(
@@ -394,13 +378,24 @@ export function deleteCaptures(stateDir: string, id: string): void {
   }
 }
 
-export interface RecallHit {
+interface RecallHit {
   /** IDs of the saved entries this text may belong to. */
   entryIds: string[];
   source: string;
   file: string;
   line: number;
   text: string;
+}
+
+export function listArtifactDirs(stateDir: string): string[] {
+  try {
+    return fs
+      .readdirSync(path.join(stateDir, "artifacts"), { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name);
+  } catch {
+    return []; // Nothing has been saved yet.
+  }
 }
 
 export function recallAcrossState(
@@ -419,19 +414,13 @@ export function recallAcrossState(
 
   const candidates: Array<{ source: string; file: string }> = [];
 
-  const artifactsRoot = path.join(stateDir, "artifacts");
-  try {
-    for (const entry of fs.readdirSync(artifactsRoot, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue;
-      for (const name of ["memory.md", "context.md"]) {
-        const f = path.join(artifactsRoot, entry.name, name);
-        if (fs.existsSync(f)) {
-          candidates.push({ source: `${entry.name}/${name}`, file: f });
-        }
+  for (const id of listArtifactDirs(stateDir)) {
+    for (const name of ["memory.md", "context.md"]) {
+      const f = path.join(artifactDir(id, stateDir), name);
+      if (fs.existsSync(f)) {
+        candidates.push({ source: `${id}/${name}`, file: f });
       }
     }
-  } catch {
-    // No artifacts dir yet.
   }
 
   const wsRoot = workstreamsDir(stateDir);

@@ -72,14 +72,7 @@ function toConversationRow(row: ConversationDbRow): ConversationRow {
   };
 }
 
-export interface FactualEventRecord {
-  id: number;
-  taskId: string;
-  kind: string;
-  summary: string;
-  payload?: Record<string, unknown>;
-  createdAt: number;
-}
+export const REVOKED_PAGE = "You removed Clip's access to this page. To use it again, run: clip restore <page-url>";
 
 /** Everything a decision's wording may draw on. */
 export function decisionSources(decision: DecisionRecord): string[] {
@@ -88,16 +81,13 @@ export function decisionSources(decision: DecisionRecord): string[] {
 
 export class ClipStore {
   private readonly db: Database;
-  readonly dbPath: string;
-  readonly stateDir: string;
 
   constructor(stateDir: string) {
-    this.stateDir = stateDir;
     ensureDir(stateDir);
-    this.dbPath = path.join(stateDir, "clip.db");
-    this.db = new Database(this.dbPath, { create: true });
+    const dbPath = path.join(stateDir, "clip.db");
+    this.db = new Database(dbPath, { create: true });
     try {
-      fs.chmodSync(this.dbPath, 0o600);
+      fs.chmodSync(dbPath, 0o600);
     } catch {
       // Ignore chmod errors on non-POSIX filesystems.
     }
@@ -404,23 +394,14 @@ export class ClipStore {
   }
 
   reconcileInterruptedConversations(): ConversationRow[] {
-    const rows = this.db
-      .prepare(
-        `SELECT ${CONVERSATION_COLUMNS} FROM conversations
-         WHERE status IN ('starting', 'working', 'waiting')
-         ORDER BY last_active_at DESC`,
-      )
-      .all() as ConversationDbRow[];
-    const reconciled: ConversationRow[] = [];
-    for (const row of rows) {
-      const conversation = toConversationRow(row);
+    const interrupted = this.listActiveConversations();
+    for (const conversation of interrupted) {
       conversation.status = "failed";
       conversation.error = "Clip restarted while this was running.";
       conversation.turnStartedAt = undefined;
       this.upsertConversation(conversation);
-      reconciled.push(conversation);
     }
-    return reconciled;
+    return interrupted;
   }
 
   /** The latest conversations that are not running, on every page. */
@@ -505,12 +486,12 @@ export class ClipStore {
    * Returns the tasks whose memory or transcript may hold content from the source. Access is
    * removed for the item in every browser profile, including ones that open it later.
    */
-  revokeSource(sourceKey: string, reason?: string): DurableTask[] {
+  revokeSource(sourceKey: string): DurableTask[] {
     const key = withoutProfile(sourceKey);
     return this.db.transaction(() => {
       this.db
-        .prepare("INSERT OR REPLACE INTO revoked_sources (source_key, revoked_at, reason) VALUES (?, ?, ?)")
-        .run(key, Date.now(), reason ?? null);
+        .prepare("INSERT OR REPLACE INTO revoked_sources (source_key, revoked_at) VALUES (?, ?)")
+        .run(key, Date.now());
       const touched = this.tasksTouching(key);
       for (const task of touched) {
         task.sessionTainted = true;
@@ -601,29 +582,6 @@ export class ClipStore {
          VALUES (?, ?, ?, ?, ?)`,
       )
       .run(taskId, kind, summary, payload ? JSON.stringify(payload) : null, Date.now());
-  }
-
-  listEvents(taskId: string, limit = 50): FactualEventRecord[] {
-    const rows = this.db
-      .prepare(
-        "SELECT id, task_id, kind, summary, payload, created_at FROM factual_events WHERE task_id = ? ORDER BY id DESC LIMIT ?",
-      )
-      .all(taskId, limit) as Array<{
-      id: number;
-      task_id: string;
-      kind: string;
-      summary: string;
-      payload: string | null;
-      created_at: number;
-    }>;
-    return rows.map((r) => ({
-      id: r.id,
-      taskId: r.task_id,
-      kind: r.kind,
-      summary: r.summary,
-      payload: r.payload ? (JSON.parse(r.payload) as Record<string, unknown>) : undefined,
-      createdAt: r.created_at,
-    }));
   }
 
   // ---- FTS5 Offline Recall ----

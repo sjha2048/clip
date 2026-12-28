@@ -1,5 +1,3 @@
-import fs from "node:fs";
-import path from "node:path";
 import { keyProfile, linkedKey, withoutProfile } from "./identity.ts";
 import { filterMemory, readArtifactState } from "./memory.ts";
 
@@ -9,17 +7,6 @@ export function dirOwner(stateDir: string, id: string): string | undefined {
   if (!state) return undefined;
   // Data from earlier versions names the site only in its URL.
   return state.url && state.key === withoutProfile(state.key) ? linkedKey(state.url) : state.key;
-}
-
-export function listArtifactDirs(stateDir: string): string[] {
-  try {
-    return fs
-      .readdirSync(path.join(stateDir, "artifacts"), { withFileTypes: true })
-      .filter((entry) => entry.isDirectory())
-      .map((entry) => entry.name);
-  } catch {
-    return []; // Nothing has been saved yet.
-  }
 }
 
 /** What access removal currently hides. */

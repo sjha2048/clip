@@ -1,6 +1,6 @@
 import type { PrThread, RepoRef } from "@clip/shared";
 
-export interface PrMetadata {
+interface PrMetadata {
   title: string;
   state: string;
   headRefName: string;
@@ -8,7 +8,7 @@ export interface PrMetadata {
   baseRefName: string;
 }
 
-export interface PrThreadsResponse {
+interface PrThreadsResponse {
   pr: PrMetadata;
   threads: PrThread[];
 }

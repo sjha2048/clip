@@ -261,15 +261,13 @@ async function isBranchCheckedOutElsewhere(
 ): Promise<boolean> {
   const list = await runGit(repoRoot, ["worktree", "list", "--porcelain"], env, { signal });
   if (!list.ok) return false;
-  const resolvedTarget = fs.existsSync(targetPath)
-    ? fs.realpathSync(targetPath)
-    : path.resolve(targetPath);
+  const resolvedTarget = realPath(targetPath);
 
   let currentWt: string | null = null;
   for (const line of list.stdout.split(/\r?\n/)) {
     if (line.startsWith("worktree ")) {
       const p = line.slice("worktree ".length).trim();
-      currentWt = fs.existsSync(p) ? fs.realpathSync(p) : path.resolve(p);
+      currentWt = realPath(p);
     } else if (line.startsWith("branch ")) {
       const ref = line.slice("branch ".length).trim();
       if (ref === `refs/heads/${branch}` && currentWt && currentWt !== resolvedTarget) {
@@ -280,19 +278,18 @@ async function isBranchCheckedOutElsewhere(
   return false;
 }
 
-export interface EnsureWorktreeOptions {
+interface EnsureWorktreeOptions {
   stateDir: string;
   sessionId: string;
   repoRoot: string;
   prNumber: number;
   headRef?: string;
-  remote?: string;
   repo?: RepoRef;
   env?: Record<string, string>;
   signal?: AbortSignal;
 }
 
-export interface ResolveWorktreeIdOptions {
+interface ResolveWorktreeIdOptions {
   stateDir: string;
   sessionId: string;
   repoRoot: string;
@@ -305,8 +302,6 @@ export interface ResolveWorktreeIdOptions {
 export interface EnsurePrWorktreeResult extends WorktreeInfo {
   /** Remote branch whose tip matches the PR head, when one exists on the remote. */
   headRef?: string;
-  /** True when the PR head could not be fetched and an existing worktree or the primary checkout was used. */
-  stale?: boolean;
   /** True when no worktree could be created and the primary checkout was opened instead. */
   fallback?: boolean;
   /** Warning for the agent when the worktree is not at the fetched PR head. */
@@ -397,16 +392,6 @@ async function matchingRemoteName(
     return names.values().next().value;
   };
   return pick(exact) ?? pick(loose);
-}
-
-async function resolveRemoteName(
-  repoRoot: string,
-  opts: { remote?: string; repo?: RepoRef; env: Record<string, string> },
-  signal?: AbortSignal,
-): Promise<string> {
-  const explicit = opts.remote?.trim();
-  if (explicit) return explicit;
-  return (await matchingRemoteName(repoRoot, opts.repo, opts.env, signal)) ?? "origin";
 }
 
 async function fetchPrHead(
@@ -620,11 +605,7 @@ export async function ensurePrWorktree(opts: EnsureWorktreeOptions): Promise<Ens
 
   return ensureForWorktree(wtPath, signal, async (opSignal) => {
     throwIfAborted(opSignal);
-    const remote = await resolveRemoteName(
-      opts.repoRoot,
-      { remote: opts.remote, repo: opts.repo, env },
-      opSignal,
-    );
+    const remote = (await matchingRemoteName(opts.repoRoot, opts.repo, env, opSignal)) ?? "origin";
     const existing = await getWorktreeStatus(wtPath, env, opSignal);
     const fetched = await fetchPrHead(opts.repoRoot, remote, opts.prNumber, env, opSignal);
     const primaryFallback = async (note: string): Promise<EnsurePrWorktreeResult> => {
@@ -634,7 +615,7 @@ export async function ensurePrWorktree(opts: EnsureWorktreeOptions): Promise<Ens
           `Could not prepare PR #${opts.prNumber} (${note}) and could not read the primary checkout at ${opts.repoRoot}`,
         );
       }
-      return { ...primary, fallback: true, stale: true, note };
+      return { ...primary, fallback: true, note };
     };
 
     if (!fetched.ok) {
@@ -650,7 +631,6 @@ export async function ensurePrWorktree(opts: EnsureWorktreeOptions): Promise<Ens
       return {
         ...existing,
         ...(headRef ? { headRef } : {}),
-        stale: true,
         note: `Could not fetch PR #${opts.prNumber} head from ${remote}; using the existing worktree, which may be stale.`,
       };
     }
@@ -799,7 +779,7 @@ export async function ensurePrWorktree(opts: EnsureWorktreeOptions): Promise<Ens
 export async function removePrWorktree(
   repoRoot: string,
   wtPath: string,
-  opts: { force?: boolean; env?: Record<string, string>; signal?: AbortSignal } = {},
+  opts: { force?: boolean; env?: Record<string, string> } = {},
 ): Promise<void> {
   const env = opts.env ?? (process.env as Record<string, string>);
   const active = activeEnsures.get(path.resolve(wtPath));
@@ -813,8 +793,7 @@ export async function removePrWorktree(
       () => undefined,
     );
   }
-  const removal = withWorktreeLock(wtPath, opts.signal, async () => {
-    throwIfAborted(opts.signal);
+  const removal = withWorktreeLock(wtPath, undefined, async () => {
     if (!fs.existsSync(wtPath)) {
       fs.rmSync(fetchedHeadPath(wtPath), { force: true });
       return;
@@ -823,7 +802,7 @@ export async function removePrWorktree(
     const args = opts.force
       ? ["worktree", "remove", "--force", wtPath]
       : ["worktree", "remove", wtPath];
-    const res = await runGit(repoRoot, args, env, { signal: opts.signal });
+    const res = await runGit(repoRoot, args, env);
     if (!res.ok) {
       throw new Error(`git worktree remove failed: ${res.stderr || res.stdout}`);
     }
@@ -836,23 +815,13 @@ export async function removePrWorktree(
 export async function pushWorktreeBranch(
   wtPath: string,
   targetBranch: string,
-  opts: {
-    remote?: string;
-    repo?: RepoRef;
-    env?: Record<string, string>;
-    signal?: AbortSignal;
-  } = {},
+  opts: { repo?: RepoRef; env?: Record<string, string> } = {},
 ): Promise<string> {
   const env = opts.env ?? (process.env as Record<string, string>);
   const branch = targetBranch.trim();
   if (!branch) throw new Error("Target push branch is required");
-  return withWorktreeLock(wtPath, opts.signal, async () => {
-    throwIfAborted(opts.signal);
-    const remote = await resolveRemoteName(
-      wtPath,
-      { remote: opts.remote, repo: opts.repo, env },
-      opts.signal,
-    );
+  return withWorktreeLock(wtPath, undefined, async () => {
+    const remote = (await matchingRemoteName(wtPath, opts.repo, env)) ?? "origin";
     if (isFallbackPrBranch(branch)) {
       throw new Error(
         `Refusing to push local fallback branch "${branch}" to ${remote}; no branch on ${remote} matches the PR head.`,
@@ -864,7 +833,6 @@ export async function pushWorktreeBranch(
     const res = await runGit(wtPath, ["push", remote, `HEAD:refs/heads/${branch}`], env, {
       network: true,
       timeout: false,
-      signal: opts.signal,
     });
     if (!res.ok) {
       throw new Error(`git push failed: ${res.stderr || res.stdout}`);

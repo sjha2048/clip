@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { ensureDir, pinsPath } from "./paths.ts";
+import { ensureDir, pinsPath, writeFileAtomic } from "./paths.ts";
 
 export function loadPins(stateDir: string): Record<string, string> {
   try {
@@ -21,10 +21,7 @@ export function loadPins(stateDir: string): Record<string, string> {
 
 function savePins(stateDir: string, pins: Record<string, string>): void {
   ensureDir(stateDir);
-  const target = pinsPath(stateDir);
-  const tmp = `${target}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(pins, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
-  fs.renameSync(tmp, target);
+  writeFileAtomic(pinsPath(stateDir), JSON.stringify(pins, null, 2) + "\n");
 }
 
 /** Give an item the checkout pinned under the key an earlier version used for it. */
@@ -44,18 +41,13 @@ export function getPinnedRepo(stateDir: string, key: string): string | undefined
   return undefined;
 }
 
-export function setPinnedRepo(
-  stateDir: string,
-  key: string,
-  repoRoot: string | null,
-): string | undefined {
+export function setPinnedRepo(stateDir: string, key: string, repoRoot: string | null): void {
   const pins = loadPins(stateDir);
-  let resolved: string | undefined;
 
   if (repoRoot === null) {
     delete pins[key];
   } else {
-    resolved = path.resolve(repoRoot);
+    const resolved = path.resolve(repoRoot);
     if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
       throw new Error(`Repository directory does not exist: ${resolved}`);
     }
@@ -63,5 +55,4 @@ export function setPinnedRepo(
   }
 
   savePins(stateDir, pins);
-  return resolved;
 }

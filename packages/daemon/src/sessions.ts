@@ -5,7 +5,6 @@ import {
   MAX_OUT_CHUNK_BYTES,
   type Artifact,
   type HarnessDescriptor,
-  type LocalRepoDescriptor,
   type PageContext,
   type PendingApproval,
   type PrThread,
@@ -36,11 +35,12 @@ import { recordVisitAndComputeDelta, terminalId, writeMemoryView } from "./memor
 import { binDir, ensureDir, prWorktreePath, workspaceDir } from "./paths.ts";
 import { getPinnedRepo, setPinnedRepo } from "./pins.ts";
 import type { Access } from "./recall.ts";
-import { listLocalRepos, matchLocalRepo } from "./repo-match.ts";
+import { matchLocalRepo } from "./repo-match.ts";
+import { REVOKED_PAGE } from "./store.ts";
 import {
   getWorkstreamForArtifact,
   linkArtifactToWorkstream,
-  listWorkstreams as listWorkstreamsStore,
+  listWorkstreams,
 } from "./workstreams.ts";
 import { ensurePrWorktree, getWorktreeStatus, removePrWorktree } from "./worktrees.ts";
 
@@ -161,11 +161,25 @@ function safeSend(sink: ClientSink, msg: ServerMessage): void {
   }
 }
 
+/** Send to every client attached to the session. */
+function broadcast(session: ManagedSession, msg: ServerMessage): void {
+  for (const subscriber of session.sinks) {
+    safeSend(subscriber, msg);
+  }
+}
+
+/** Send terminal output to every client attached to the session. */
+function broadcastOut(session: ManagedSession, text: string): void {
+  for (const piece of chunkUtf8(text, MAX_OUT_CHUNK_BYTES)) {
+    broadcast(session, { type: "out", key: session.key, data: piece });
+  }
+}
+
 /**
  * Split a UTF-16 string into chunks whose UTF-8 byte length is <= maxBytes,
  * never splitting a UTF-16 surrogate pair.
  */
-export function chunkUtf8(str: string, maxBytes: number): string[] {
+function chunkUtf8(str: string, maxBytes: number): string[] {
   if (str.length === 0) return [];
   const chunks: string[] = [];
   let start = 0;
@@ -250,14 +264,6 @@ export class SessionManager {
     return { harnesses: installed, defaultHarness };
   }
 
-  listRepos(): LocalRepoDescriptor[] {
-    return listLocalRepos(this.stateDir);
-  }
-
-  listWorkstreams(): WorkstreamInfo[] {
-    return listWorkstreamsStore(this.stateDir);
-  }
-
   linkWorkstream(
     key: string,
     workstreamName: string | null,
@@ -297,7 +303,7 @@ export class SessionManager {
       live.contextFile = contextFile;
     }
 
-    return listWorkstreamsStore(this.stateDir);
+    return listWorkstreams(this.stateDir);
   }
 
   /** An item's workstream without entries the user removed access to. */
@@ -415,18 +421,11 @@ export class SessionManager {
     return { threads: res.threads, worktree };
   }
 
-  listApprovals(key: string): PendingApproval[] {
-    return loadApprovals(this.stateDir, key);
-  }
-
   broadcastApprovals(key: string): void {
     const approvals = loadApprovals(this.stateDir, key);
     const session = this.sessions.get(key);
     if (!session || session.disposed) return;
-    const msg: ServerMessage = { type: "approvals", key, approvals };
-    for (const subscriber of session.sinks) {
-      safeSend(subscriber, msg);
-    }
+    broadcast(session, { type: "approvals", key, approvals });
   }
 
   async decideApproval(
@@ -638,7 +637,7 @@ export class SessionManager {
     const rows = clampRows(opts.rows);
     const access = this.access();
     if (access.revoked([key])) {
-      throw new Error("You removed Clip's access to this page. To use it again, run: clip restore <page-url>");
+      throw new Error(REVOKED_PAGE);
     }
     const existing = this.sessions.get(key);
     if (this.currentEpoch(key) !== epoch) return false;
@@ -671,16 +670,7 @@ export class SessionManager {
         existing.contextFile = contextFile;
       }
 
-      if (existing.cols !== cols || existing.rows !== rows) {
-        existing.cols = cols;
-        existing.rows = rows;
-        try {
-          existing.proc.terminal?.resize(cols, rows);
-        } catch {
-          // PTY may have closed concurrently.
-        }
-        existing.headless.resize(cols, rows);
-      }
+      this.resize(key, cols, rows);
 
       const drain = Promise.withResolvers<void>();
       existing.headless.write("", drain.resolve);
@@ -735,7 +725,7 @@ export class SessionManager {
       this.shellEnv ?? resolveShellEnv(),
     );
     if (this.access().revoked([key])) {
-      throw new Error("You removed Clip's access to this page. To use it again, run: clip restore <page-url>");
+      throw new Error(REVOKED_PAGE);
     }
     const cwd = opts.cwd
       ? path.resolve(opts.cwd)
@@ -811,7 +801,7 @@ export class SessionManager {
       };
     }
     if (this.access().revoked([key])) {
-      throw new Error("You removed Clip's access to this page. To use it again, run: clip restore <page-url>");
+      throw new Error(REVOKED_PAGE);
     }
     if (this.currentEpoch(key) !== epoch) return false;
     const clipBin = binDir(this.stateDir);
@@ -915,12 +905,7 @@ export class SessionManager {
           if (text.length === 0) return;
           trackDecPrivateModes(session, text);
           session.headless.write(text);
-          for (const piece of chunkUtf8(text, MAX_OUT_CHUNK_BYTES)) {
-            const msg: ServerMessage = { type: "out", key, data: piece };
-            for (const subscriber of session.sinks) {
-              safeSend(subscriber, msg);
-            }
-          }
+          broadcastOut(session, text);
         },
       },
     });
@@ -949,12 +934,7 @@ export class SessionManager {
           const tail = session.decoder.decode();
           if (tail.length > 0) {
             session.headless.write(tail);
-            for (const piece of chunkUtf8(tail, MAX_OUT_CHUNK_BYTES)) {
-              const msg: ServerMessage = { type: "out", key, data: piece };
-              for (const subscriber of session.sinks) {
-                safeSend(subscriber, msg);
-              }
-            }
+            broadcastOut(session, tail);
           }
         }
         session.alive = false;
@@ -966,10 +946,7 @@ export class SessionManager {
           // Ignore close errors.
         }
         if (!session.disposed) {
-          const exitMsg: ServerMessage = { type: "exit", key, code };
-          for (const subscriber of session.sinks) {
-            safeSend(subscriber, exitMsg);
-          }
+          broadcast(session, { type: "exit", key, code });
         }
       })
       .catch(() => {
