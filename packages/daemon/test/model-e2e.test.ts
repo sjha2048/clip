@@ -2,7 +2,6 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
-import { ensureHarnessPlugins } from "../src/harness/plugins.ts";
 import { buildRestrictedHarnessCommand, clearOpenCodePreflightCache } from "../src/model-launch.ts";
 import { clearModelListCache } from "../src/model-policy.ts";
 import { clearGuardProbeCache } from "../src/model-guard.ts";
@@ -302,15 +301,12 @@ describe("real harness launch path with fake providers", () => {
       cwd: project,
       existingHarness: "omp",
       sessionIds: { omp: "11111111-1111-4111-8111-111111111111" },
-      initialPrompt: "Say ok",
     });
     expect(built.selector).toBe("approved-a/a-model");
-    // The guard comes first, then Clip's own extension, and nothing else is loaded.
+    // The guard is loaded and nothing else is.
     expect(built.command).toContain("--no-extensions");
-    expect(extensionArgs(built.command)).toEqual([
-      built.prepared.guardPath!,
-      ensureHarnessPlugins(stateDir).ompExtensionPath,
-    ]);
+    expect(extensionArgs(built.command)).toEqual([built.prepared.guardPath!]);
+    built.command.push("--", "Say ok");
     const result = await runCommand(built, project);
     expect(result.code).toBe(0);
     expect(chatModelRequests(approved.provider).length).toBeGreaterThan(0);
@@ -337,15 +333,12 @@ describe("real harness launch path with fake providers", () => {
       cwd: project,
       existingHarness: "pi",
       sessionIds: { pi: "clip-e2e-pi" },
-      initialPrompt: "Say ok",
     });
     expect(built.selector).toBe("approved-a/a-model");
-    // The guard comes first, then Clip's own extension, and nothing else is loaded.
+    // The guard is loaded and nothing else is.
     expect(built.command).toContain("--no-extensions");
-    expect(extensionArgs(built.command)).toEqual([
-      built.prepared.guardPath!,
-      ensureHarnessPlugins(stateDir).piExtensionPath,
-    ]);
+    expect(extensionArgs(built.command)).toEqual([built.prepared.guardPath!]);
+    built.command.push("--", "Say ok");
     const result = await runCommand(built, project);
     expect(result.code).toBe(0);
     expect(chatModelRequests(approved.provider).length).toBeGreaterThan(0);
@@ -379,8 +372,8 @@ describe("real harness launch path with fake providers", () => {
       cwd: project,
       existingHarness: "pi",
       sessionIds: { pi: "clip-e2e-ext" },
-      initialPrompt: "Say ok",
     });
+    built.command.push("--", "Say ok");
     expect(built.prepared.extensions.loaded).toContain(path.join(extDir, "good.ts"));
     expect(built.prepared.extensions.dropped.map((d) => d.path)).toContain(path.join(extDir, "spawner.ts"));
     expect(built.prepared.extensions.dropped.find((d) => d.path.endsWith("spawner.ts"))?.reason).toContain("allowedExtensions");
@@ -440,12 +433,13 @@ describe("real harness launch path with fake providers", () => {
       cwd: project,
       existingHarness: "opencode",
       sessionIds: { opencode: "ses_e2e_opencode_000000000000" },
-      initialPrompt: "Say ok",
     });
     expect(built.selector).toBe("approved-a/a-model");
     expect(built.env.OPENCODE_CONFIG_CONTENT).toContain("approved-a/a-model");
-    expect(built.env.OPENCODE_CONFIG).toBe(ensureHarnessPlugins(stateDir).opencodeConfigPath);
+    expect(built.env.OPENCODE_CONFIG).toBeUndefined();
     expect(built.command.filter((arg) => arg === "--standalone")).toHaveLength(1);
+    // The project directory stays last.
+    built.command.splice(-1, 0, "--prompt", "Say ok");
     const child = Bun.spawn(built.command, {
       cwd: project,
       env: built.env,
@@ -570,8 +564,8 @@ describe("real harness launch path with fake providers", () => {
       cwd: project,
       existingHarness: "omp",
       sessionIds: { omp: "88888888-8888-4888-8888-888888888888" },
-      initialPrompt: "Say ok",
     });
+    built.command.push("--", "Say ok");
     expect(built.prepared.extensions.loaded).toContain(path.join(extDir, "good.js"));
     expect(built.prepared.extensions.dropped.map((d) => d.path)).toContain(path.join(extDir, "spawner.js"));
     expect(built.prepared.extensions.dropped.find((d) => d.path.endsWith("spawner.js"))?.reason).toContain("allowedExtensions");
@@ -605,7 +599,7 @@ describe("real harness launch path with fake providers", () => {
           omp: harness === "omp" ? "99999999-9999-4999-8999-999999999999" : undefined,
           pi: harness === "pi" ? "clip-rpc-policy" : undefined,
         },
-        baseArgs: ["--mode", "rpc"],
+        userArgs: ["--mode", "rpc"],
       });
       const child = Bun.spawn(built.command, {
         cwd: project,

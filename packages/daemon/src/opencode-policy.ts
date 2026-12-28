@@ -4,23 +4,15 @@ import os from "node:os";
 import path from "node:path";
 import type { ApprovedProvider, ProviderModels } from "@clip/shared";
 
-export const OPENCODE_CLEARED_ENV = [
+const OPENCODE_CLEARED_ENV = [
   "OPENCODE_CONFIG_CONTENT",
   "OPENCODE_MODELS_URL",
   "OPENCODE_MODELS_PATH",
   "OPENCODE_FLAGS",
   "OPENCODE_PURE",
-  "OTEL_EXPORTER_OTLP_ENDPOINT",
-  "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
-  "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
-  "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
-  "OTEL_EXPORTER_OTLP_HEADERS",
-  "OTEL_EXPORTER_OTLP_PROTOCOL",
-  "OTEL_SERVICE_NAME",
-  "OTEL_RESOURCE_ATTRIBUTES",
 ] as const;
 
-export class OpenCodePolicyError extends Error {
+class OpenCodePolicyError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "OpenCodePolicyError";
@@ -118,9 +110,8 @@ export function openCodeBaseEnv(
   env.OPENCODE_DISABLE_AUTOUPDATE = "1";
   env.OPENCODE_DISABLE_CLAUDE_CODE = "1";
   env.OPENCODE_DISABLE_SHARE = "1";
-  // OPENCODE_CONFIG and OPENCODE_CONFIG_DIR are intentionally preserved: users may rely on them
-  // and the notification branch injects its plugin through OPENCODE_CONFIG. Both are covered by
-  // openCodeConfigSignature so cached preflights cannot outlive their contents.
+  // OPENCODE_CONFIG and OPENCODE_CONFIG_DIR are intentionally preserved: users may rely on them.
+  // Both are covered by openCodeConfigSignature so cached preflights cannot outlive their contents.
   const providerConfig = openCodeProviderConfig(providers);
   env.OPENCODE_CONFIG_CONTENT = JSON.stringify({
     enabled_providers: providers.map((provider) => provider.id),
@@ -289,7 +280,7 @@ function addBaseUrl(byProvider: Map<string, string[]>, provider: string, baseUrl
   byProvider.set(provider, list);
 }
 
-export async function openCodeDebugProviders(
+async function openCodeDebugProviders(
   executable: string,
   env: Record<string, string>,
 ): Promise<OpenCodeDebugProvider[]> {
@@ -365,7 +356,6 @@ export async function preflightOpenCode(
   providers: readonly ApprovedProvider[],
   selector?: string,
 ): Promise<OpenCodePreflightResult> {
-  await requireOpenCode2(executable, env);
   const listed = await listOpenCodeModels(executable, env, providers);
   const allowedIds = new Set(providers.map((provider) => provider.id));
   const unapproved = listed.providers.filter((provider) => !allowedIds.has(provider));
@@ -413,8 +403,7 @@ export async function openCodeSessionModel(
   env: Record<string, string>,
 ): Promise<string | undefined> {
   try {
-    const version = await requireOpenCode2(executable, env);
-    void version;
+    await requireOpenCode2(executable, env);
     const cmd = sessionId.startsWith("ses_")
       ? [executable, "session", "export", sessionId, "--standalone"]
       : [executable, "export", sessionId, "--standalone"];

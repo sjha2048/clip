@@ -6,7 +6,6 @@ import {
   DEFAULT_APPROVED_PROVIDERS,
   ModelPolicyError,
   baseUrlAllowed,
-  chooseConfiguredHarness,
   hostMatches,
   installedHarnesses,
   normalizeApprovedProviders,
@@ -18,7 +17,7 @@ import {
   validateHarnessConfigForPolicy,
 } from "../src/model-policy.ts";
 import { discoverGlobalExtensions } from "../src/model-launch.ts";
-import { guardSource, verifyGuard, writeGuard } from "../src/model-guard.ts";
+import { verifyGuard, writeGuard } from "../src/model-guard.ts";
 import { buildRestrictedHarnessCommand, clearOpenCodePreflightCache } from "../src/model-launch.ts";
 import { clearModelListCache } from "../src/model-policy.ts";
 import { loadAllowedExtensions } from "../src/config.ts";
@@ -97,19 +96,25 @@ describe("approved provider policy", () => {
     }
   });
 
-  test("installed harness order is opencode, omp, pi and saved choice wins", () => {
+  test("installed harness order is opencode, omp, pi and saved choice wins", async () => {
     const home = tempDir();
     const bin = path.join(home, "bin");
     for (const name of ["opencode", "omp", "pi"]) writeExecutable(path.join(bin, name), "#!/bin/sh\nexit 0\n");
     const env = { HOME: home, PATH: `${bin}${path.delimiter}/usr/bin:/bin` };
     expect(installedHarnesses(env).map((h) => h.id)).toEqual(["opencode", "omp", "pi"]);
     const stateDir = tempDir();
+    const select = () =>
+      resolveModelSelection({
+        stateDir,
+        env,
+        listModels: async (_h, providers) => providers.map((p) => ({ provider: p.id, models: ["m"] })),
+      });
     writeConfig(stateDir, {});
-    expect(chooseConfiguredHarness(stateDir, env)).toEqual({ harness: "opencode" });
+    expect((await select()).harness).toBe("opencode");
     writeConfig(stateDir, { harness: "pi" });
-    expect(chooseConfiguredHarness(stateDir, env)).toEqual({ harness: "pi" });
+    expect((await select()).harness).toBe("pi");
     writeConfig(stateDir, { harness: "not-built-in" });
-    expect(() => chooseConfiguredHarness(stateDir, env)).toThrow(/custom harness/i);
+    await expect(select()).rejects.toThrow(/custom harness/i);
   });
 });
 
@@ -545,20 +550,6 @@ describe("global extension discovery", () => {
 });
 
 describe("guard source and fail-closed probe", () => {
-  test("guard source embeds provider ids and host checks", () => {
-    const source = guardSource({
-      harness: "pi",
-      providers: [
-        { id: "github-copilot", hosts: ["api.githubcopilot.com"] },
-        { id: "approved-a", hosts: ["gateway.example.test"] },
-      ],
-    });
-    expect(source).toContain("modelBaseUrlAllowed");
-    expect(source).toContain("github-copilot");
-    expect(source).toContain("gateway.example.test");
-    expect(source).toContain("REQUIRED_METHODS");
-  });
-
   test("failed guard probes are not cached", async () => {
     const stateDir = tempDir();
     const home = tempDir();
@@ -723,13 +714,11 @@ describe("restricted command assembly", () => {
       ...baseOpts,
       userArgs: ["--print"],
       promptFile: "/tmp/clip-system.md",
-      initialPrompt: "hello",
     });
     const command = built.command;
-    expect(command.slice(-2)).toEqual(["--", "hello"]);
     expect(command.indexOf("--no-extensions")).toBeGreaterThan(-1);
     expect(command.indexOf("--model")).toBeGreaterThan(command.indexOf("--no-extensions"));
     expect(command.indexOf("--print")).toBeGreaterThan(command.indexOf("--model"));
-    expect(command.indexOf("--print")).toBeLessThan(command.length - 2);
+    expect(command.at(-1)).toBe("--print");
   });
 });

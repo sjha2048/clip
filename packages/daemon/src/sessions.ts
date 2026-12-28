@@ -799,7 +799,6 @@ export class SessionManager {
         existingHarness,
         sessionIds,
         promptFile,
-        contextFile,
         userArgs,
       });
       built = {

@@ -2,14 +2,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { ApprovedProvider, DroppedExtension } from "@clip/shared";
-import { loadAllowedExtensions, readConfigFile } from "./config.ts";
+import { loadAllowedExtensions } from "./config.ts";
 import {
-  DEFAULT_APPROVED_PROVIDERS,
-  HARNESS_PICK_ORDER,
   ModelPolicyError,
   harnessExecutable,
-  listModels,
-  readApprovedProviders,
   resolveModelSelection,
   restrictedHarnessEnv,
   sanitizeProviderEnv,
@@ -17,8 +13,7 @@ import {
   type ModelPolicyOptions,
   type ModelSelection,
 } from "./model-policy.ts";
-import { guardHash, requireVerifiedGuard, writeGuard, type GuardHarness } from "./model-guard.ts";
-import { ensureHarnessPlugins } from "./harness/plugins.ts";
+import { requireVerifiedGuard, writeGuard, type GuardHarness } from "./model-guard.ts";
 import { OMP_KNOWN_UNMANAGED_PROVIDERS, ompConfiguredProviderIds } from "./omp-config.ts";
 import {
   openCodeConfigSignature,
@@ -41,9 +36,6 @@ export interface PreparedModelLaunch {
   extensions: ExtensionDiscovery;
   guardPath?: string;
   guardHash?: string;
-  opencodeConfig?: string;
-  /** Clip's lifecycle extension passed to OMP or Pi alongside the guard. */
-  lifecycleExtension?: string;
 }
 
 export type HarnessLaunchOverrides = Partial<
@@ -53,14 +45,11 @@ export type HarnessLaunchOverrides = Partial<
 export interface PrepareModelLaunchOptions extends ModelPolicyOptions {
   /** Existing session harness: keeps the harness instead of using the saved choice. */
   existingHarness?: string;
-  existingSessionId?: string;
   /** Candidate session ids for each harness, used to read an existing session's last model. */
   sessionIds?: Record<string, string | undefined>;
   cwd?: string;
   /** Executable used for the guard probe; defaults to resolving the harness on PATH. */
   executableOverride?: string;
-  /** Overrides global extension discovery, for tests. */
-  extensionsOverride?: ExtensionDiscovery;
   /** Overrides the guard probe, for adapter-level tests. */
   verifyGuardOverride?: (opts: Parameters<typeof requireVerifiedGuard>[0]) => Promise<{
     ok?: boolean;
@@ -68,8 +57,6 @@ export interface PrepareModelLaunchOptions extends ModelPolicyOptions {
     hash?: string;
     error?: string;
   }>;
-  /** Replaces the generated guard source before probing, for broken-guard tests. */
-  guardSourceOverride?: string;
   /**
    * Explicit programmatic bypass for legacy unit tests that use shell-script stand-in
    * harnesses. Never read from config or environment; production paths leave it unset.
@@ -379,15 +366,6 @@ function writeOmpPolicy(
   return file;
 }
 
-function unique(values: readonly string[]): string[] {
-  return [...new Set(values)];
-}
-
-function guardExtensionsArgs(guardPath: string, lifecycleExtension: string, globals: string[]): string[] {
-  // The guard is listed first, then Clip's lifecycle extension, then allowlisted user extensions.
-  return ["-e", guardPath, "-e", lifecycleExtension, ...globals.flatMap((entry) => ["-e", entry])];
-}
-
 interface OpenCodePreflightEntry {
   expiresAt: number;
   ok: boolean;
@@ -459,31 +437,20 @@ export async function prepareModelLaunch(opts: PrepareModelLaunchOptions): Promi
     env: baseEnv,
     harnesses: opts.harnesses,
     listModels: opts.listModels,
-    ...(opts.executableOverride ? { executableOverride: opts.executableOverride } : {}),
-    ...(opts.commandPrefix ? { commandPrefix: opts.commandPrefix } : {}),
     existing:
-      opts.existingHarness || opts.existingSessionId || opts.sessionIds
+      opts.existingHarness || opts.sessionIds
         ? {
             ...(opts.existingHarness ? { harness: opts.existingHarness } : {}),
-            ...(opts.existingSessionId ? { sessionId: opts.existingSessionId } : {}),
             ...(opts.sessionIds ? { sessionIds: opts.sessionIds } : {}),
-            cwd: opts.cwd,
           }
         : undefined,
-    forceList: false,
   });
   const harness = selection.harness;
   const launchBaseEnv = sanitizeProviderEnv(baseEnv, selection.approvedProviders);
-  const explicitProgram =
-    opts.executableOverride ?? (opts.commandPrefix?.length === 1 ? opts.commandPrefix[0] : undefined);
   if (harness === "opencode") {
-    const executable = explicitProgram ?? harnessExecutable("opencode", launchBaseEnv);
+    const executable = opts.executableOverride ?? harnessExecutable("opencode", launchBaseEnv);
     if (!executable) throw new ModelPolicyError("OpenCode is not installed.");
-    const plugins = ensureHarnessPlugins(opts.stateDir);
     const env = openCodeLaunchEnv(launchBaseEnv, selection.approvedProviders, selection.selector);
-    if (!env.OPENCODE_CONFIG || env.OPENCODE_CONFIG.trim().length === 0) {
-      env.OPENCODE_CONFIG = plugins.opencodeConfigPath;
-    }
     await openCodePreflightCached(executable, env, selection.approvedProviders, selection.selector);
     return {
       selection,
@@ -497,14 +464,9 @@ export async function prepareModelLaunch(opts: PrepareModelLaunchOptions): Promi
     throw new ModelPolicyError(`Harness "${harness}" is not supported by the model guard.`);
   }
   const guardHarness = harness as GuardHarness;
-  const extensions =
-    opts.extensionsOverride ??
-    discoverGlobalExtensions(harness, baseEnv, loadAllowedExtensions(opts.stateDir));
-  const plugins = ensureHarnessPlugins(opts.stateDir);
-  const lifecycleExtension =
-    harness === "omp" ? plugins.ompExtensionPath : plugins.piExtensionPath;
+  const extensions = discoverGlobalExtensions(harness, baseEnv, loadAllowedExtensions(opts.stateDir));
   const guard = writeGuard(opts.stateDir, { harness: guardHarness, providers: selection.approvedProviders });
-  const executable = explicitProgram ?? harnessExecutable(harness, launchBaseEnv);
+  const executable = opts.executableOverride ?? harnessExecutable(harness, launchBaseEnv);
   if (!executable) throw new ModelPolicyError(`${harness} is not installed.`);
   const env: Record<string, string> = { ...launchBaseEnv };
   if (harness === "pi") {
@@ -518,10 +480,8 @@ export async function prepareModelLaunch(opts: PrepareModelLaunchOptions): Promi
     executable,
     env,
     globalExtensions: extensions.loaded,
-    lifecycleExtension,
     expectSelector: selection.selector,
     ...(ompOverlay ? { ompConfigPath: ompOverlay } : {}),
-    ...(opts.guardSourceOverride ? { sourceOverride: opts.guardSourceOverride } : {}),
   };
   const verified: { ok?: boolean; path?: string; hash?: string; error?: string } = opts.verifyGuardOverride
     ? await opts.verifyGuardOverride(probeOpts)
@@ -532,13 +492,15 @@ export async function prepareModelLaunch(opts: PrepareModelLaunchOptions): Promi
 
   let args: string[];
   const guardPath = verified.path ?? guard.path;
+  // The guard is listed first, then allowlisted user extensions.
+  const extensionFlags = [guardPath, ...extensions.loaded].flatMap((entry) => ["-e", entry]);
   if (harness === "omp") {
     const overlay = ompOverlay ?? writeOmpPolicy(opts.stateDir, selection, selection.approvedProviders, launchBaseEnv);
     args = [
       "--config",
       overlay,
       "--no-extensions",
-      ...guardExtensionsArgs(guardPath, lifecycleExtension, extensions.loaded),
+      ...extensionFlags,
       "--offline",
       "--no-judge",
       "--no-spotlight",
@@ -546,10 +508,10 @@ export async function prepareModelLaunch(opts: PrepareModelLaunchOptions): Promi
       selection.selector,
     ];
   } else {
-    const patterns = unique(selection.approvedProviders.map((provider) => `${provider.id}/*`)).join(",");
+    const patterns = selection.approvedProviders.map((provider) => `${provider.id}/*`).join(",");
     args = [
       "--no-extensions",
-      ...guardExtensionsArgs(guardPath, lifecycleExtension, extensions.loaded),
+      ...extensionFlags,
       "--no-approve",
       "--model",
       selection.selector,
@@ -564,41 +526,13 @@ export async function prepareModelLaunch(opts: PrepareModelLaunchOptions): Promi
     extensions,
     guardPath,
     guardHash: verified.hash ?? guard.hash,
-    lifecycleExtension,
   };
 }
-
-/** Additional guard env for adapters that construct env separately. */
-export function applyPreparedEnv(base: Record<string, string | undefined>, prepared: PreparedModelLaunch): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const [key, value] of Object.entries(base)) if (value !== undefined) out[key] = value;
-  for (const key of [
-    "PI_CONFIG_FILES",
-    "OMP_PROFILE",
-    "PI_PROFILE",
-    "PI_SMOL_MODEL",
-    "PI_SLOW_MODEL",
-    "PI_PLAN_MODEL",
-    "PI_CODING_AGENT_DIR",
-  ]) {
-    delete out[key];
-  }
-  return { ...out, ...prepared.env };
-}
-
 
 export interface BuildHarnessCommandOptions extends PrepareModelLaunchOptions {
   /** Session ids per harness; the selected harness's entry is used for --session-id/--session. */
   sessionIds: Record<string, string | undefined>;
   promptFile?: string;
-  contextFile?: string;
-  initialPrompt?: string;
-  /** Argv prefix for adapters with an explicit executable (e.g. [node, script]). */
-  commandPrefix?: string[];
-  /** Harness-specific flags inserted before session flags (e.g. --mode rpc, --standalone). */
-  baseArgs?: string[];
-  /** Overrides the generated --session-id/--session pair (e.g. --session <path>). */
-  sessionArgs?: string[];
   /** User harnessArgs from config.json (already validated for forbidden flags). */
   userArgs?: string[];
 }
@@ -613,103 +547,37 @@ export interface PreparedHarnessCommand {
   env: Record<string, string>;
 }
 
-/** Build the full restricted command line for OMP or Pi. */
+/** Build the full restricted command line for OpenCode, OMP or Pi. */
 export async function buildRestrictedHarnessCommand(
   opts: BuildHarnessCommandOptions,
 ): Promise<PreparedHarnessCommand> {
-  if (opts.testOnlyUnrestricted) {
-    const harness = opts.existingHarness ?? "pi";
-    const sessionId = opts.sessionIds[harness] ?? opts.sessionIds["pi"] ?? opts.sessionIds["omp"] ?? "";
-    const binary = opts.commandPrefix?.[0] ?? opts.executableOverride ?? harness;
-    const prefix = opts.commandPrefix ? [...opts.commandPrefix] : [binary];
-    const sessionArgs =
-      opts.sessionArgs ??
-      (harness === "opencode" ? ["--session", sessionId] : ["--session-id", sessionId]);
-    const systemArgs = opts.promptFile ? ["--append-system-prompt", opts.promptFile] : [];
-    const appendedPrompt = opts.initialPrompt ? ["--", opts.initialPrompt] : [];
-    const selection: ModelSelection = {
-      harness,
-      provider: "",
-      model: "",
-      selector: "",
-      approvedProviders: [],
-      installedHarnesses: [],
-      saved: {},
-      models: [],
-    };
-    return {
-      prepared: {
-        selection,
-        harness,
-        args: [],
-        env: { ...(opts.env ?? {}) },
-        extensions: { loaded: [], dropped: [] },
-      },
-      harnessId: harness,
-      provider: "",
-      model: "",
-      selector: "",
-      command: [...prefix, ...(opts.baseArgs ?? []), ...sessionArgs, ...systemArgs, ...(opts.userArgs ?? []), ...appendedPrompt],
-      env: { ...(opts.env ?? {}) },
-    };
-  }
   validateHarnessArgs(opts.userArgs);
   const prepared = await prepareModelLaunch(opts);
   const harness = prepared.harness;
   const sessionId: string = opts.sessionIds[harness] ?? "";
   if (!sessionId) throw new ModelPolicyError(`No session id was provided for ${harness}.`);
-  const binary = opts.commandPrefix?.[0] ?? opts.executableOverride ?? harnessExecutable(harness, prepared.env);
+  const binary = opts.executableOverride ?? harnessExecutable(harness, prepared.env);
   if (!binary) throw new ModelPolicyError(`${harness} is not installed.`);
-  const prefix = opts.commandPrefix ? [...opts.commandPrefix] : [binary];
-  const appendedPrompt = harness === "omp" || harness === "pi" ? (opts.initialPrompt ? ["--", opts.initialPrompt] : []) : [];
-  const sessionArgs =
-    opts.sessionArgs ??
-    (harness === "omp" || harness === "pi"
-      ? ["--session-id", sessionId]
-      : ["--session", sessionId]);
   if (harness === "opencode") {
-    const openCodeBinary = opts.commandPrefix?.[0] ?? opts.executableOverride ?? harnessExecutable("opencode", prepared.env);
-    if (!openCodeBinary) throw new ModelPolicyError("OpenCode is not installed.");
-    const binaryParts: string[] = opts.commandPrefix ? [...opts.commandPrefix] : [openCodeBinary];
-    const prompt: string | undefined = opts.initialPrompt?.trim()
-      ? opts.contextFile
-        ? `${opts.initialPrompt.trim()}\n\n(Page context: ${opts.contextFile})`
-        : opts.initialPrompt.trim()
-      : undefined;
     if (!opts.cwd) throw new ModelPolicyError("A working directory is required for OpenCode.");
-    const openCodeCommand: string[] = [...binaryParts, "--standalone", "--session", sessionId];
-    if (prompt !== undefined) openCodeCommand.push("--prompt", prompt);
-    openCodeCommand.push(opts.cwd);
     return {
       prepared,
       harnessId: harness,
       provider: prepared.selection.provider,
       model: prepared.selection.model,
       selector: prepared.selection.selector,
-      command: openCodeCommand,
+      command: [binary, "--standalone", "--session", sessionId, opts.cwd],
       env: prepared.env,
     };
   }
   const systemArgs = opts.promptFile ? ["--append-system-prompt", opts.promptFile] : [];
-  const userArgs = opts.userArgs ?? [];
-  if (harness === "omp" || harness === "pi") {
-    return {
-      prepared,
-      harnessId: harness,
-      provider: prepared.selection.provider,
-      model: prepared.selection.model,
-      selector: prepared.selection.selector,
-      command: [
-        ...prefix,
-        ...(opts.baseArgs ?? []),
-        ...sessionArgs,
-        ...systemArgs,
-        ...prepared.args,
-        ...userArgs,
-        ...appendedPrompt,
-      ],
-      env: prepared.env,
-    };
-  }
-  throw new ModelPolicyError(`Harness "${harness}" is not supported.`);
+  return {
+    prepared,
+    harnessId: harness,
+    provider: prepared.selection.provider,
+    model: prepared.selection.model,
+    selector: prepared.selection.selector,
+    command: [binary, "--session-id", sessionId, ...systemArgs, ...prepared.args, ...(opts.userArgs ?? [])],
+    env: prepared.env,
+  };
 }
