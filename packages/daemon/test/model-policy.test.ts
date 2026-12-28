@@ -5,8 +5,6 @@ import { afterEach, describe, expect, test } from "bun:test";
 import {
   DEFAULT_APPROVED_PROVIDERS,
   ModelPolicyError,
-  baseUrlAllowed,
-  hostMatches,
   installedHarnesses,
   normalizeApprovedProviders,
   readApprovedProviders,
@@ -16,6 +14,7 @@ import {
   validateHarnessArgs,
   validateHarnessConfigForPolicy,
 } from "../src/model-policy.ts";
+import { baseUrlAllowed, hostMatches } from "../src/provider-hosts.ts";
 import { discoverGlobalExtensions } from "../src/model-launch.ts";
 import { verifyGuard, writeGuard } from "../src/model-guard.ts";
 import { buildRestrictedHarnessCommand, clearOpenCodePreflightCache } from "../src/model-launch.ts";

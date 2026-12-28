@@ -1,5 +1,4 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import {
   type ApprovedProvider,
@@ -18,8 +17,10 @@ import {
   listOpenCodeModels,
   openCodeConfigSignature,
   openCodeSessionModel,
+  runText,
 } from "./opencode-policy.ts";
 import { writeOmpListingConfig } from "./omp-config.ts";
+import { envHome, isFile, statSignature } from "./paths.ts";
 
 /** Copilot is the only built-in approved provider. Everything else must be configured. */
 export const DEFAULT_APPROVED_PROVIDERS: readonly ApprovedProvider[] = [
@@ -100,16 +101,6 @@ export interface SessionModelHint {
   sessionIds?: Record<string, string | undefined>;
 }
 
-function envHome(env?: Record<string, string>): string {
-  return env?.HOME && env.HOME.length > 0 ? env.HOME : os.homedir();
-}
-
-function cleanEnv(env?: Record<string, string>): Record<string, string> {
-  const out: Record<string, string> = {};
-  if (env) for (const [key, value] of Object.entries(env)) out[key] = value;
-  return out;
-}
-
 function normalizeHost(raw: string): string | undefined {
   const trimmed = raw.trim().toLowerCase().replace(/\.$/, "");
   if (trimmed.length === 0) return undefined;
@@ -174,30 +165,6 @@ export function readApprovedProviders(stateDir: string): {
   return { providers: parsed.providers };
 }
 
-export function hostMatches(host: string, pattern: string): boolean {
-  const normalizedHost = host.trim().toLowerCase().replace(/\.$/, "");
-  const normalizedPattern = pattern.trim().toLowerCase().replace(/\.$/, "");
-  if (!normalizedHost || !normalizedPattern) return false;
-  if (normalizedPattern === "*") return true;
-  if (normalizedPattern.startsWith("*.")) {
-    const suffix = normalizedPattern.slice(1);
-    return normalizedHost.endsWith(suffix) && normalizedHost.length > suffix.length;
-  }
-  return normalizedHost === normalizedPattern;
-}
-
-/** The channel a model uses is a hostname; a model without one cannot be checked and is refused. */
-export function baseUrlAllowed(baseUrl: string | undefined, provider: ApprovedProvider): boolean {
-  if (!baseUrl || typeof baseUrl !== "string") return false;
-  let host: string;
-  try {
-    host = new URL(baseUrl).hostname.toLowerCase();
-  } catch {
-    return false;
-  }
-  return provider.hosts.some((pattern) => hostMatches(host, pattern));
-}
-
 function providerAllowedById(providerId: string, providers: readonly ApprovedProvider[]): boolean {
   return providers.some((provider) => provider.id === providerId);
 }
@@ -244,7 +211,7 @@ export function harnessExecutable(harness: string, env?: Record<string, string>)
 }
 
 /** Environment used both for model listing and for launching a restricted harness. */
-export function restrictedHarnessEnv(env: Record<string, string>): Record<string, string> {
+export function restrictedHarnessEnv(env?: Record<string, string>): Record<string, string> {
   const next = { ...env };
   for (const key of CLEARED_HARNESS_ENV) delete next[key];
   return next;
@@ -302,14 +269,6 @@ function sessionRoot(harness: string, env?: Record<string, string>): string | nu
   return null;
 }
 
-function fileExistsAt(file: string): boolean {
-  try {
-    return fs.statSync(file).isFile();
-  } catch {
-    return false;
-  }
-}
-
 function findSessionFiles(dir: string, sessionId: string, depth = 0): string[] {
   if (depth > 4) return [];
   let entries: fs.Dirent[];
@@ -343,7 +302,7 @@ export function readLastSessionModel(
   if (!sessionId) return undefined;
   let files: string[] = [];
   if (path.isAbsolute(sessionId)) {
-    if (fileExistsAt(sessionId)) files = [sessionId];
+    if (isFile(sessionId)) files = [sessionId];
   } else {
     if (!SESSION_ID_RE.test(sessionId)) return undefined;
     const root = sessionRoot(harness, env);
@@ -406,6 +365,7 @@ interface CacheEntry {
 
 const modelCache = new Map<string, CacheEntry>();
 const MODEL_CACHE_TTL_MS = 60_000;
+const LIST_TIMEOUT_MS = 8_000;
 
 export function clearModelListCache(): void {
   modelCache.clear();
@@ -424,16 +384,7 @@ function configSignature(harness: string, env: Record<string, string>): string {
       path.join(home, ".pi", "agent", "auth.json"),
     );
   }
-  return files
-    .map((file) => {
-      try {
-        const st = fs.statSync(file);
-        return `${file}:${st.size}:${st.mtimeMs}`;
-      } catch {
-        return `${file}:missing`;
-      }
-    })
-    .join("|");
+  return files.map(statSignature).join("|");
 }
 
 function cacheKey(
@@ -491,27 +442,6 @@ function parsePiModels(raw: string, providers: readonly ApprovedProvider[]): Pro
   return providers.map((provider) => ({ provider: provider.id, models: byProvider.get(provider.id) ?? [] }));
 }
 
-async function runListCommand(
-  argv: string[],
-  env: Record<string, string>,
-  timeoutMs = 8_000,
-): Promise<{ code: number; stdout: string; stderr: string }> {
-  const child = Bun.spawn(argv, {
-    stdin: "ignore",
-    stdout: "pipe",
-    stderr: "pipe",
-    env,
-    timeout: timeoutMs,
-    killSignal: "SIGKILL",
-  });
-  const [stdout, stderr, code] = await Promise.all([
-    new Response(child.stdout).text(),
-    new Response(child.stderr).text(),
-    child.exited,
-  ]);
-  return { code, stdout, stderr };
-}
-
 async function listHarnessModelsUncached(
   harness: string,
   providers: readonly ApprovedProvider[],
@@ -541,7 +471,7 @@ async function listHarnessModelsUncached(
   try {
     if (harness === "omp") {
       const listingConfig = stateDir ? writeOmpListingConfig(stateDir, providers, env) : undefined;
-      const res = await runListCommand(
+      const res = await runText(
         [
           executable,
           "--offline",
@@ -552,6 +482,7 @@ async function listHarnessModelsUncached(
           "--no-extensions",
         ],
         env,
+        LIST_TIMEOUT_MS,
       );
       if (res.code !== 0) {
         const error = `omp models failed (exit ${res.code})${res.stderr.trim() ? `: ${res.stderr.trim().slice(-300)}` : ""}`;
@@ -561,7 +492,7 @@ async function listHarnessModelsUncached(
     }
     if (harness === "pi") {
       const listEnv = { ...env, PI_OFFLINE: "1", PI_SKIP_VERSION_CHECK: "1" };
-      const res = await runListCommand([executable, "--no-extensions", "--list-models"], listEnv);
+      const res = await runText([executable, "--no-extensions", "--list-models"], listEnv, LIST_TIMEOUT_MS);
       if (res.code !== 0) {
         const error = `pi --list-models failed (exit ${res.code})${res.stderr.trim() ? `: ${res.stderr.trim().slice(-300)}` : ""}`;
         return providers.map((p) => ({ provider: p.id, models: [], error }));
@@ -825,7 +756,7 @@ function assertHarnessCanRun(harness: string): void {
 export async function resolveModelSelection(
   opts: ModelPolicyOptions & { existing?: SessionModelHint },
 ): Promise<ModelSelection> {
-  const env = restrictedHarnessEnv(cleanEnv(opts.env));
+  const env = restrictedHarnessEnv(opts.env);
   validateHarnessConfigForPolicy(opts.stateDir);
   const approved = readApprovedProviders(opts.stateDir);
   if (approved.error) throw new ModelPolicyError(approved.error);
@@ -833,8 +764,8 @@ export async function resolveModelSelection(
   if (providers.length === 0) {
     throw new ModelPolicyError("No approved model providers are configured in config.json.");
   }
-  const savedHarness = readSavedHarnessChoice(opts.stateDir);
-  const savedModel = readSavedModelChoice(opts.stateDir);
+  const saved = savedChoice(opts.stateDir);
+  const { harness: savedHarness, model: savedModel } = saved;
   const installed = opts.harnesses ?? installedHarnesses(env);
   if (installed.length === 0) throw new ModelPolicyError("No supported harness is installed.");
   const harnessPick = resolveHarness(opts, savedHarness, opts.existing?.harness, installed);
@@ -847,6 +778,18 @@ export async function resolveModelSelection(
   const models = await lister(harness, providers);
   const modelsForErrors = models.filter((entry) => entry.error);
   const hasAny = models.some((entry) => entry.models.length > 0);
+  /** `provider` must be an entry of `providers`; no other provider may be selected. */
+  const select = (provider: ApprovedProvider, model: string): ModelSelection => ({
+    harness,
+    provider: provider.id,
+    model,
+    selector: `${provider.id}/${model}`,
+    approvedProviders: providers,
+    installedHarnesses: installed,
+    saved,
+    models,
+    ...(reasons.length > 0 ? { reason: reasons.join(" ") } : {}),
+  });
 
   const savedParsed = parseSelector(savedModel);
   const existingSessionId = opts.existing?.sessionIds?.[harness];
@@ -864,19 +807,7 @@ export async function resolveModelSelection(
   // An existing session keeps its approved model even before considering the saved choice.
   if (existingSelector && existingParsed) {
     const existingProvider = providers.find((p) => p.id === existingParsed.provider);
-    if (existingProvider) {
-      return {
-        harness,
-        provider: existingProvider.id,
-        model: existingParsed.model,
-        selector: `${existingProvider.id}/${existingParsed.model}`,
-        approvedProviders: providers,
-        installedHarnesses: installed,
-        saved: { ...(savedHarness ? { harness: savedHarness } : {}), ...(savedModel ? { model: savedModel } : {}) },
-        models,
-        ...(reasons.length > 0 ? { reason: reasons.join(" ") } : {}),
-      };
-    }
+    if (existingProvider) return select(existingProvider, existingParsed.model);
     reasons.push(`Existing session model "${existingSelector}" uses an unapproved provider; using the saved choice.`);
   }
 
@@ -902,17 +833,7 @@ export async function resolveModelSelection(
             model = fallbackModel;
           }
         }
-        return {
-          harness,
-          provider: savedProvider.id,
-          model,
-          selector: `${savedProvider.id}/${model}`,
-          approvedProviders: providers,
-          installedHarnesses: installed,
-          saved: { ...(savedHarness ? { harness: savedHarness } : {}), ...(savedModel ? { model: savedModel } : {}) },
-          models,
-          ...(reasons.length > 0 ? { reason: reasons.join(" ") } : {}),
-        };
+        return select(savedProvider, model);
       }
       reasons.push(`Saved provider "${savedProvider.id}" is unavailable; using the next approved provider.`);
       // Prefer providers after the saved one, then wrap around to earlier approved entries.
@@ -921,17 +842,7 @@ export async function resolveModelSelection(
         const model = pickModelForProvider(candidate, models);
         if (model) {
           reasons.push(`Using ${candidate.id}/${model}.`);
-          return {
-            harness,
-            provider: candidate.id,
-            model,
-            selector: `${candidate.id}/${model}`,
-            approvedProviders: providers,
-            installedHarnesses: installed,
-            saved: { ...(savedHarness ? { harness: savedHarness } : {}), ...(savedModel ? { model: savedModel } : {}) },
-            models,
-            reason: reasons.join(" "),
-          };
+          return select(candidate, model);
         }
       }
       throw new ModelPolicyError(
@@ -943,18 +854,7 @@ export async function resolveModelSelection(
 
   for (const provider of providers) {
     const model = pickModelForProvider(provider, models);
-    if (!model) continue;
-    return {
-      harness,
-      provider: provider.id,
-      model,
-      selector: `${provider.id}/${model}`,
-      approvedProviders: providers,
-      installedHarnesses: installed,
-      saved: { ...(savedHarness ? { harness: savedHarness } : {}), ...(savedModel ? { model: savedModel } : {}) },
-      models,
-      ...(reasons.length > 0 ? { reason: reasons.join(" ") } : {}),
-    };
+    if (model) return select(provider, model);
   }
   throw new ModelPolicyError(`No approved model provider is available for ${harness}.`);
 }
@@ -977,7 +877,7 @@ function savedChoice(stateDir: string): { harness?: string; model?: string } {
 }
 
 export async function buildModelState(stateDir: string, opts: ModelStateOptions = {}): Promise<ModelState> {
-  const env = restrictedHarnessEnv(cleanEnv(opts.env));
+  const env = restrictedHarnessEnv(opts.env);
   const approved = readApprovedProviders(stateDir);
   const providers = approved.providers;
   const installed = opts.harnesses ?? installedHarnesses(env);
@@ -1033,7 +933,7 @@ export async function buildModelState(stateDir: string, opts: ModelStateOptions 
 
 /** Synchronous state with empty model lists, held until a refresh succeeds. */
 export function peekModelState(stateDir: string, opts: { env?: Record<string, string> } = {}): ModelState {
-  const env = restrictedHarnessEnv(cleanEnv(opts.env));
+  const env = restrictedHarnessEnv(opts.env);
   const approved = readApprovedProviders(stateDir);
   const providers = approved.providers;
   const installed = installedHarnesses(env);
