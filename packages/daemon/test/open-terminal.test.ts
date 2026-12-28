@@ -160,7 +160,7 @@ describe("openInTerminal", () => {
     expect(output.env.STANDIN_OUT).toBe(outFile);
   });
 
-  test("uses the agent's resume arguments, not its ACP args, under zsh", async () => {
+  test("uses the agent's resume arguments, not its ACP args", async () => {
     const root = makeTempDir();
     const stateDir = path.join(root, "state");
     const standIn = writeStandIn(path.join(root, "bin"));
@@ -170,7 +170,8 @@ describe("openInTerminal", () => {
       { id: "fake", command: standIn, args: ["acp"], resume: ["--resume", "{sessionId}"] },
       { sessionId: "44444444-4444-4444-8444-444444444444", env: { STANDIN_OUT: outFile } },
     );
-    const { open, started } = shellOpen(root, "/bin/zsh");
+    // The default shell on a Mac; Linux CI does not have it.
+    const { open, started } = shellOpen(root, fs.existsSync("/bin/zsh") ? "/bin/zsh" : "/bin/sh");
 
     await openInTerminal(stateDir, session, { shellEnv: { PATH: process.env.PATH! }, open });
 
