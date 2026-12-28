@@ -170,6 +170,30 @@ export function fetchPrThreads(
   };
 }
 
+export function fetchPrHeadSha(
+  repo: RepoRef,
+  prNumber: number,
+  env: Record<string, string> = process.env as Record<string, string>,
+): string {
+  const res = runGh(
+    [
+      "api",
+      ...hostArgs(repo.host),
+      `repos/${repo.owner}/${repo.repo}/pulls/${prNumber}`,
+      "--jq",
+      ".head.sha",
+    ],
+    env,
+  );
+  if (!res.ok || !res.stdout) {
+    const reason = res.stderr || res.stdout || "gh returned no commit";
+    throw new Error(
+      `Could not resolve the head commit of ${repo.owner}/${repo.repo}#${prNumber}: ${reason}`,
+    );
+  }
+  return res.stdout;
+}
+
 export function postPrThreadReply(
   repo: RepoRef,
   prNumber: number,
@@ -235,7 +259,13 @@ export function postPrComment(
   } = {},
 ): string {
   const env = opts.env ?? (process.env as Record<string, string>);
-  if (opts.path && opts.line && opts.commitSha) {
+  if (opts.path || opts.line !== undefined) {
+    // A comment aimed at a line is never posted as a general one.
+    if (!opts.path || !opts.line || !opts.commitSha) {
+      throw new Error(
+        "Nothing was sent: this inline comment draft lacks a file, line or commit. Draft it again with `clip draft comment`.",
+      );
+    }
     const res = runGh(
       [
         "api",

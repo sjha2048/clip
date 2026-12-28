@@ -1045,3 +1045,168 @@ describe("author loop: plain git worktrees and approval gates", () => {
     }
   });
 });
+
+describe("author loop: PR comment drafts", () => {
+  const key = "gh:acme/web-app#42";
+  const headSha = "0123456789abcdef0123456789abcdef01234567";
+
+  /** A state dir, a `gh` that logs its calls, and the CLI bound to PR 42. */
+  function setupComments(opts: { lookupFails?: boolean } = {}) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "clip-comment-"));
+    const stateDir = path.join(root, "state");
+    const binDir = path.join(root, "bin");
+    const ghLog = path.join(root, "gh.log");
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.mkdirSync(binDir, { recursive: true });
+    const lookup = opts.lookupFails
+      ? "echo 'HTTP 404: Not Found' >&2; exit 1"
+      : `echo ${headSha}`;
+    fs.writeFileSync(
+      path.join(binDir, "gh"),
+      [
+        "#!/bin/sh",
+        `printf '%s\\n' "$*" >> ${JSON.stringify(ghLog)}`,
+        'case "$*" in',
+        "  *'-X POST'*) echo '{}' ;;",
+        `  *) ${lookup} ;;`,
+        "esac",
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+    const env = {
+      ...process.env,
+      PATH: `${binDir}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+      CLIP_STATE_DIR: stateDir,
+      CLIP_ARTIFACT_KEY: key,
+      CLIP_TASK_ID: "",
+      CLIP_PR_HOST: "github.com",
+      CLIP_PR_OWNER: "acme",
+      CLIP_PR_REPO: "web-app",
+      CLIP_PR_NUMBER: "42",
+    };
+    const cliBin = ensureCliLauncher(stateDir);
+    return {
+      root,
+      stateDir,
+      env,
+      draft(args: string[]) {
+        const res = Bun.spawnSync([cliBin, "draft", "comment", ...args], {
+          cwd: root,
+          env,
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        return { exitCode: res.exitCode, stderr: new TextDecoder().decode(res.stderr) };
+      },
+      async approveOnly() {
+        const [item] = loadApprovals(stateDir, key);
+        const [decided] = await decideApproval(stateDir, key, item!.id, "approve", { env });
+        return decided!;
+      },
+      ghCalls(): string[] {
+        return fs.existsSync(ghLog) ? fs.readFileSync(ghLog, "utf8").trim().split("\n") : [];
+      },
+    };
+  }
+
+  test("pins an inline comment to the PR head at drafting and posts it there", async () => {
+    const t = setupComments();
+    try {
+      const res = t.draft(["--path", "app.ts", "--line", "7", "--body", "Off by one"]);
+      expect(res.exitCode).toBe(0);
+      expect(t.ghCalls()).toEqual(["api repos/acme/web-app/pulls/42 --jq .head.sha"]);
+      expect(loadApprovals(t.stateDir, key)[0]!.payload.commitSha).toBe(headSha);
+
+      expect((await t.approveOnly()).status).toBe("approved");
+      const post = t.ghCalls()[1]!;
+      expect(post).toContain("repos/acme/web-app/pulls/42/comments");
+      expect(post).toContain(`commit_id=${headSha}`);
+      expect(post).toContain("path=app.ts");
+      expect(post).toContain("line=7");
+    } finally {
+      fs.rmSync(t.root, { recursive: true, force: true });
+    }
+  });
+
+  test("uses an explicit --commit without looking up the head", async () => {
+    const t = setupComments();
+    try {
+      const res = t.draft(["--path", "app.ts", "--line", "7", "--commit", "abc1234", "--body", "x"]);
+      expect(res.exitCode).toBe(0);
+      expect(t.ghCalls()).toEqual([]);
+
+      expect((await t.approveOnly()).status).toBe("approved");
+      expect(t.ghCalls()).toHaveLength(1);
+      expect(t.ghCalls()[0]).toContain("commit_id=abc1234");
+    } finally {
+      fs.rmSync(t.root, { recursive: true, force: true });
+    }
+  });
+
+  test("queues nothing when the PR head cannot be resolved", () => {
+    const t = setupComments({ lookupFails: true });
+    try {
+      const res = t.draft(["--path", "app.ts", "--line", "7", "--body", "x"]);
+      expect(res.exitCode).toBe(1);
+      expect(res.stderr).toContain("HTTP 404: Not Found");
+      expect(loadApprovals(t.stateDir, key)).toEqual([]);
+    } finally {
+      fs.rmSync(t.root, { recursive: true, force: true });
+    }
+  });
+
+  test("refuses an incomplete or malformed location", () => {
+    const t = setupComments();
+    try {
+      for (const location of [
+        ["--path", "app.ts"],
+        ["--line", "7"],
+        ["--path", "app.ts", "--line", "12abc"],
+        ["--path", "app.ts", "--line", "0"],
+        ["--path", "app.ts", "--line", "-3"],
+        ["--commit", "abc1234"],
+      ]) {
+        const res = t.draft([...location, "--body", "x"]);
+        expect({ location, exitCode: res.exitCode }).toEqual({ location, exitCode: 2 });
+        expect(res.stderr).toContain("Usage: clip draft comment");
+      }
+      expect(loadApprovals(t.stateDir, key)).toEqual([]);
+      expect(t.ghCalls()).toEqual([]);
+    } finally {
+      fs.rmSync(t.root, { recursive: true, force: true });
+    }
+  }, 15_000);
+
+  test("fails a stored inline draft without a commit instead of posting it", async () => {
+    const t = setupComments();
+    try {
+      enqueueApproval(t.stateDir, {
+        key,
+        kind: "pr-comment",
+        summary: "Comment on app.ts:7",
+        payload: { owner: "acme", repo: "web-app", prNumber: 42, path: "app.ts", line: 7, body: "x" },
+      });
+      const decided = await t.approveOnly();
+      expect(decided.status).toBe("failed");
+      expect(decided.error).toContain("Draft it again");
+      expect(t.ghCalls()).toEqual([]);
+    } finally {
+      fs.rmSync(t.root, { recursive: true, force: true });
+    }
+  });
+
+  test("posts a comment with no location on the PR itself", async () => {
+    const t = setupComments();
+    try {
+      expect(t.draft(["--body", "Looks good"]).exitCode).toBe(0);
+      expect(t.ghCalls()).toEqual([]);
+
+      expect((await t.approveOnly()).status).toBe("approved");
+      expect(t.ghCalls()).toHaveLength(1);
+      expect(t.ghCalls()[0]).toContain("repos/acme/web-app/issues/42/comments");
+    } finally {
+      fs.rmSync(t.root, { recursive: true, force: true });
+    }
+  });
+});
