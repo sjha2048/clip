@@ -30,7 +30,7 @@ import {
 } from "./open-terminal.ts";
 import type { TaskRuntime } from "./runtime.ts";
 import type { ClientSink } from "./sessions.ts";
-import type { ClipStore, ConversationRow } from "./store.ts";
+import { REVOKED_PAGE, type ClipStore, type ConversationRow } from "./store.ts";
 import { Transcript, wrapContext } from "./transcript.ts";
 import { prepareWorkspace, type Workspace } from "./workspace.ts";
 
@@ -45,7 +45,6 @@ const ACTIVE: Partial<Record<ConversationStatus, true>> = { starting: true, work
 const RUNNING_ELSEWHERE = "Another session on this page is still running";
 const IN_TERMINAL = "This session is open in your terminal.";
 const REMOVED = "Clip's access to this page was removed.";
-const REVOKED_PAGE = "You removed Clip's access to this page. To use it again, run: clip restore <page-url>";
 
 export type ConversationMessage = Extract<ClientMessage, { type: `conversation_${string}` }>;
 
@@ -256,7 +255,7 @@ export class Conversations {
     if (this.store.revocations()([task.scopedKey])) throw new Error(REVOKED_PAGE);
     if (snapshot && !snapshot.artifact?.key) throw new Error("The captured page is incomplete. Open Clip again on it.");
 
-    this.opts.runtime.acceptSnapshot(task, snapshot ?? this.opts.runtime.getTaskSnapshot(taskId)!.snapshot);
+    this.opts.runtime.acceptSnapshot(task, snapshot ?? this.opts.runtime.snapshotOf(task));
     task.objective ??= prompt.slice(0, 240);
     this.store.upsertTask(task);
     for (const other of this.live.values()) {
@@ -529,8 +528,7 @@ export class Conversations {
     const { runtime, stateDir, shellEnv } = this.opts;
     const task = this.store.getTask(row.taskId);
     if (!task) throw new Error("The page of this session is no longer known to Clip. Open Clip again on it.");
-    const capture =
-      snapshot ?? runtime.capturedSnapshot(task.taskId) ?? runtime.getTaskSnapshot(task.taskId)!.snapshot;
+    const capture = snapshot ?? runtime.snapshotOf(task);
     const keepContext = !(capture.text || capture.selection || capture.structured);
     const workspace = await prepareWorkspace({
       stateDir,

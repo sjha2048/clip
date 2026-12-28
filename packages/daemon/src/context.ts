@@ -1,4 +1,3 @@
-import fs from "node:fs";
 import type { Artifact, PageContext, WorkstreamInfo } from "@clip/shared";
 import { workstreamSiblings } from "./identity.ts";
 import {
@@ -8,11 +7,12 @@ import {
   ensureDir,
   memoryViewPath,
   promptFilePath,
+  writeFileAtomic,
 } from "./paths.ts";
 
 const MAX_CONTEXT_TEXT_CHARS = 48 * 1024;
 
-export interface ArtifactContextInput {
+interface ArtifactContextInput {
   key: string;
   artifact?: Artifact;
   context?: PageContext;
@@ -22,15 +22,9 @@ export interface ArtifactContextInput {
   workstream?: WorkstreamInfo;
 }
 
-export interface ArtifactContextFiles {
+interface ArtifactContextFiles {
   contextFile: string;
   promptFile: string;
-}
-
-function writeFileAtomic(filePath: string, content: string): void {
-  const tmpPath = `${filePath}.${process.pid}.tmp`;
-  fs.writeFileSync(tmpPath, content, { encoding: "utf8", mode: 0o600 });
-  fs.renameSync(tmpPath, filePath);
 }
 
 function buildContextMarkdown(input: ArtifactContextInput): string {

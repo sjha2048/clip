@@ -222,14 +222,21 @@ describe("conversations", () => {
     );
     old.close();
 
+    const events = (): unknown[] => {
+      const db = new Database(path.join(oldDir, "clip.db"));
+      const rows = db.query("SELECT summary FROM factual_events WHERE task_id = ?").all("task-old");
+      db.close();
+      return rows;
+    };
+
     const reopened = new ClipStore(oldDir);
-    expect(reopened.listEvents("task-old").map((event) => event.summary)).toEqual(["before upgrade"]);
+    expect(events()).toEqual([{ summary: "before upgrade" }]);
     reopened.upsertConversation(conversation({ id: "conv-old", scopedKey: "github:pr:5" }));
     reopened.close();
 
     const again = new ClipStore(oldDir);
     expect(again.getConversation("conv-old")?.scopedKey).toBe("github:pr:5");
-    expect(again.listEvents("task-old")[0]?.summary).toBe("before upgrade");
+    expect(events()).toEqual([{ summary: "before upgrade" }]);
     again.close();
   });
 });

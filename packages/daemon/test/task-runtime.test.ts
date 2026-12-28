@@ -40,7 +40,7 @@ const open = async (page: SourceCaptureInput) => runtime.invoke("inv", page);
 /** What a message on this task gives the agent, built the way a conversation builds it. */
 async function send(task: DurableTask, capture?: SourceSnapshot): Promise<Workspace> {
   const stored = runtime.store.getTask(task.taskId)!;
-  const snapshot = capture ?? runtime.getTaskSnapshot(task.taskId)!.snapshot;
+  const snapshot = capture ?? runtime.snapshotOf(stored);
   runtime.acceptSnapshot(stored, snapshot);
   stored.objective ??= "Go on";
   runtime.store.upsertTask(stored);

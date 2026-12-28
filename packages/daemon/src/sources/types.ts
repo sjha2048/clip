@@ -1,14 +1,11 @@
 import type {
-  ActionSuggestion,
   Artifact,
   ArtifactFocus,
-  ArtifactKind,
   CaptureCoverage,
   ChangeEntry,
   CrossSourceDiscrepancy,
   DurableTask,
   IdentityScope,
-  ObservedSourceState,
   SourceAccessState,
   SourceLink,
   SourceSnapshot,
@@ -89,26 +86,4 @@ export interface SuggestionContext {
   /** Defaults to `task.pendingChanges`. */
   changes?: ChangeEntry[];
   discrepancies?: CrossSourceDiscrepancy[];
-}
-
-export interface SourceAdapter {
-  kinds: ArtifactKind[];
-  resolveIdentity(input: SourceResolveInput): Artifact;
-  buildSnapshot(input: SourceCaptureInput): SourceSnapshot;
-  detectChanges(
-    reviewed: ObservedSourceState | undefined,
-    observed: ObservedSourceState,
-    previousText?: string,
-    currentText?: string,
-  ): ChangeEntry[];
-  suggestActions(ctx: SuggestionContext): ActionSuggestion[];
-  returnTarget(task: DurableTask): string | undefined;
-}
-
-/** Extension point for reordering suggestions. */
-export interface SuggestionRanker {
-  rankSuggestions(
-    ctx: SuggestionContext,
-    baseSuggestions: ActionSuggestion[],
-  ): Promise<ActionSuggestion[]> | ActionSuggestion[];
 }

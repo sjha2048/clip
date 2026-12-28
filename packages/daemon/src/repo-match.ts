@@ -170,7 +170,7 @@ function resolveGitConfigPath(dir: string): { configFile: string; isPrimary: boo
   return null;
 }
 
-export function readRepoRemotes(
+function readRepoRemotes(
   dir: string,
   sshAliases: Record<string, string> = {},
 ): { remotes: RepoRef[]; isPrimary: boolean } | null {
@@ -286,7 +286,7 @@ function repoMatches(a: RepoRef, b: RepoRef): boolean {
   );
 }
 
-export interface MatchLocalRepoOptions {
+interface MatchLocalRepoOptions {
   roots?: string[];
   overrides?: Record<string, string>;
   noCache?: boolean;
@@ -328,15 +328,12 @@ export function matchLocalRepo(
   return matches[0]!.dir;
 }
 
-export function listLocalRepos(
-  stateDir: string,
-  opts: { roots?: string[]; noCache?: boolean } = {},
-): LocalRepoDescriptor[] {
+export function listLocalRepos(stateDir: string): LocalRepoDescriptor[] {
   const cfg = loadRepoConfig(stateDir);
-  const roots = opts.roots ?? cfg.repoRoots ?? getDefaultRoots();
+  const roots = cfg.repoRoots ?? getDefaultRoots();
   if (roots.length === 0) return [];
 
-  const discovered = scanRoots(roots, opts.noCache === true);
+  const discovered = scanRoots(roots, false);
   const byPath = new Map<string, LocalRepoDescriptor>();
 
   for (const repo of discovered) {

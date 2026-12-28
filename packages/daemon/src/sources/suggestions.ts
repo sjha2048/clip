@@ -2,7 +2,7 @@ import type { ActionSuggestion, ArtifactKind, ChangeEntry } from "@clip/shared";
 import { hashText } from "./capture.ts";
 import type { StructuredFields, SuggestionContext } from "./types.ts";
 
-export const MAX_SUGGESTIONS = 3;
+const MAX_SUGGESTIONS = 3;
 
 const FAILING = /^(?:fail|failed|failure|error|timed_out|cancelled|action_required|startup_failure)$/;
 

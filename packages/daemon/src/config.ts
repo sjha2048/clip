@@ -1,11 +1,9 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { DEFAULT_HARNESS, DEFAULT_REPO_ROOTS, HARNESS_PRESETS } from "@clip/shared";
+import { DEFAULT_HARNESS, HARNESS_PRESETS } from "@clip/shared";
 import type { AcpAgent } from "./acp.ts";
 import { configPath, ensureDir } from "./paths.ts";
-
-export { DEFAULT_REPO_ROOTS };
 
 export interface RepoMatchConfig {
   repoRoots?: string[];

@@ -132,3 +132,10 @@ export function approvalsPath(sessionId: string, stateDir: string = getStateDir(
 export function ensureDir(dir: string): void {
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
 }
+
+/** Replace a file's content so that readers never see a partial write. */
+export function writeFileAtomic(filePath: string, content: string): void {
+  const tmp = `${filePath}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, content, { encoding: "utf8", mode: 0o600 });
+  fs.renameSync(tmp, filePath);
+}

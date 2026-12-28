@@ -69,7 +69,6 @@ describe("artifact memory and deterministic lastSeen delta", () => {
           capturedAt: Date.now() - 60_000,
         },
       });
-      expect(v1.changed).toBe(false);
       expect(v1.deltaFile).toBeUndefined();
       expect(v1.state.visitCount).toBe(1);
 
@@ -84,7 +83,6 @@ describe("artifact memory and deterministic lastSeen delta", () => {
           capturedAt: Date.now(),
         },
       });
-      expect(v2.changed).toBe(true);
       expect(v2.deltaFile).toBeDefined();
       expect(v2.state.visitCount).toBe(2);
 

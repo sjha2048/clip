@@ -18,7 +18,7 @@ function appendLog(stateDir: string, message: string): void {
   }
 }
 
-export async function ensureDaemon(stateDir: string = getStateDir()): Promise<string> {
+async function ensureDaemon(stateDir: string = getStateDir()): Promise<string> {
   ensureDir(stateDir);
   const sock = socketPath(stateDir);
 

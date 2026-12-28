@@ -10,13 +10,13 @@ const MAX_RESULT_CHARS = 600;
 /** How a run of an earlier version can have ended. One still open at the upgrade never will. */
 const ENDED: Record<string, true> = { completed: true, failed: true, cancelled: true, unknown: true };
 
-export interface TaskBrief {
+interface TaskBrief {
   text: string;
   /** Scoped keys of other sources the harness may learn about from this brief. */
   sources: string[];
 }
 
-export interface BriefInput {
+interface BriefInput {
   store: ClipStore;
   stateDir: string;
   task: DurableTask;

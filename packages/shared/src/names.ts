@@ -70,5 +70,3 @@ export const DEFAULT_HARNESS = {
   command: "omp",
   args: ["--session-id", "{sessionUuid}", "--append-system-prompt", "{promptFile}"],
 } as const;
-
-export const DEFAULT_REPO_ROOTS = ["~/Desktop", "~/code", "~/work"] as const;

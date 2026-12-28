@@ -30,7 +30,7 @@ export function hashText(input: string): string {
   return (h >>> 0).toString(16).padStart(8, "0");
 }
 
-export function resolveIdentity(input: SourceResolveInput) {
+function resolveIdentity(input: SourceResolveInput) {
   return parseScopedArtifact(input.url, input.title, {
     scope: input.scope,
     focus: input.focus,
@@ -101,7 +101,7 @@ function toNode(value: unknown): NodeField | undefined {
   return node.id || node.name || node.type || properties ? node : undefined;
 }
 
-export function normalizeStructured(raw: Record<string, unknown> | undefined): StructuredFields {
+function normalizeStructured(raw: Record<string, unknown> | undefined): StructuredFields {
   if (!raw) return {};
   const fields: StructuredFields = {
     sections: list(raw.sections, toSection),
