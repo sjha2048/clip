@@ -347,6 +347,12 @@ export class TaskRuntime {
     };
   }
 
+  /** The decisions the user has yet to confirm, of those that may be quoted. */
+  proposedDecisions(taskId: string): DecisionRecord[] {
+    const task = this.store.getTask(taskId);
+    return task ? this.withoutRevoked(task).decisions.filter((d) => d.status === "proposed") : [];
+  }
+
   private async describe(invocationId: string, { task, snapshot, choice }: Binding): Promise<InvocationResult> {
     const revoked = this.store.revocations();
     const siblingTasks = this.store.findTasksByScopedKey(task.scopedKey).filter((t) => t.taskId !== task.taskId);

@@ -114,7 +114,8 @@ struct QuestionField: Decodable, Sendable {
     let initial: JSONValue?
 }
 
-/// An open approval (`title`, `command`, `options`) or question (`message`, `fields`).
+/// An open approval (`title`, `command`, `options`), question (`message`, `fields`) or proposed
+/// decision (`text`, `rationale`).
 struct ConversationRequest: Decodable, Sendable {
     let id: String
     let kind: String
@@ -123,6 +124,8 @@ struct ConversationRequest: Decodable, Sendable {
     let options: [ApprovalOption]?
     let message: String?
     let fields: [QuestionField]?
+    let text: String?
+    let rationale: String?
 
     var isApproval: Bool { kind == "approval" }
 }

@@ -456,6 +456,15 @@ struct RenderStates {
                     ],
                 ])
             }),
+            ("26-decision", { scene in
+                scene.open("idle", reads() + [reply("p1", "I kept the cache capped and proposed that as a decision.")], [
+                    "requests": [[
+                        "id": "dec-1", "kind": "decision",
+                        "text": "Keep the offline cache capped at 500 MB and evict the least recently opened files first.",
+                        "rationale": "Phones in the field run out of space, and re-downloading a recent file costs the user more than an old one.",
+                    ]],
+                ])
+            }),
         ]
     }
 

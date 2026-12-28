@@ -144,17 +144,18 @@ final class OptionsCard: CardView {
     private var buttons: [OptionButton] = []
     private let stacked: Bool
 
-    /// `numbered` shows ⌘1…⌘9; `stacked` puts one answer on each line.
+    /// `numbered` shows ⌘1…⌘9; `stacked` puts one answer on each line. `prose` wraps the detail between
+    /// words; a command wraps anywhere.
     init(
         heading: String, detail: String?, note: String?, options: [String], numbered: Bool, stacked: Bool,
-        onPick: @escaping (Int) -> Void
+        prose: Bool = false, onPick: @escaping (Int) -> Void
     ) {
         self.stacked = stacked
         super.init(frame: .zero)
         self.heading.stringValue = heading
         self.detail.stringValue = detail ?? ""
         self.detail.isSelectable = true
-        self.detail.lineBreakMode = .byCharWrapping
+        self.detail.lineBreakMode = prose ? .byWordWrapping : .byCharWrapping
         self.note.stringValue = note ?? ""
         addSubview(self.heading)
         if detail != nil { addSubview(self.detail) }
