@@ -32,7 +32,7 @@ curl -fsSL https://useclip.straystream.com/install.sh | bash
 Run it again to update. See [Mac app](#mac-app) for what it does, the `.dmg` download and first steps.
 
 <p align="center">
-  <a href="https://useclip.straystream.com"><img src="docs/assets/window-conversation.webp" alt="The Clip window on a pull request: a prompt, an edit with its diff, and a command waiting for approval" width="712" /></a>
+  <a href="https://useclip.straystream.com"><img src="docs/assets/clip-review.webp" alt="The Clip window over a pull request: a one-line review request, then omp’s findings with file and line" width="712" /></a>
   <br />
   <sub>Press <code>⌥Space</code> on a pull request, type a prompt, and <code>omp</code> works in a worktree of that branch.</sub>
 </p>

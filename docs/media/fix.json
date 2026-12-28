@@ -1,32 +1,32 @@
 {
-  "duration": 24.7,
+  "duration": 22.9,
   "steps": [
     {
-      "t": 0.0,
-      "label": "⌥Space reopens the same session"
+      "t": 0.87,
+      "label": "⌥Space: the earlier session is listed"
     },
     {
-      "t": 2.63,
+      "t": 2.93,
       "label": "Ask for the fix"
     },
     {
-      "t": 8.3,
+      "t": 8.77,
       "label": "omp edits the PR worktree"
     },
     {
-      "t": 15.97,
-      "label": "It builds the app to check"
+      "t": 13.63,
+      "label": "⌘1 allows the typecheck"
     },
     {
-      "t": 19.7,
-      "label": "Your main checkout is untouched"
+      "t": 16.93,
+      "label": "The diff, and a clean main checkout"
     }
   ],
   "source": {
     "url": "https://github.com/sjha2048/clip/pull/11/files",
     "model": "anthropic/claude-sonnet-5-6",
-    "realSeconds": 36
+    "realSeconds": 30
   },
-  "overlayAt": 0.97,
-  "prompt": "Fix 1. Build the Mac app to check it, then show the diff and git status of my main checkout. No commit, no push. Keep it short."
+  "overlayAt": 2.23,
+  "prompt": "Fix 1. Show the git diff, typecheck it, then show git status of my main checkout. No commit or push. Keep it short."
 }
