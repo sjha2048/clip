@@ -28,7 +28,7 @@ export const DEFAULT_APPROVED_PROVIDERS: readonly ApprovedProvider[] = [
 ];
 
 /** Automatic pick order when no harness has been saved: the first installed one wins. */
-const HARNESS_PICK_ORDER = ["opencode", "omp", "pi"] as const;
+const HARNESS_PICK_ORDER = ["omp", "pi", "opencode"] as const;
 type SupportedHarnessId = (typeof HARNESS_PICK_ORDER)[number];
 
 const HARNESS_LABELS: Record<SupportedHarnessId, string> = {
@@ -510,13 +510,12 @@ export async function listModels(
   harness: string,
   providers: readonly ApprovedProvider[],
   env: Record<string, string>,
-  opts: { force?: boolean; stateDir?: string } = {},
+  opts: { stateDir?: string } = {},
 ): Promise<ProviderModels[]> {
   const key = cacheKey(harness, providers, env);
   const existing = modelCache.get(key);
-  if (opts.force) modelCache.delete(key);
-  else if (existing && existing.value && existing.expiresAt > Date.now()) return existing.value;
-  else if (existing?.loading) return existing.loading;
+  if (existing && existing.value && existing.expiresAt > Date.now()) return existing.value;
+  if (existing?.loading) return existing.loading;
   const entry: CacheEntry = { expiresAt: 0 };
   const loading = listHarnessModelsUncached(harness, providers, env, opts.stateDir).then((value) => {
     entry.value = value;

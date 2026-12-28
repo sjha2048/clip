@@ -95,12 +95,12 @@ describe("approved provider policy", () => {
     }
   });
 
-  test("installed harness order is opencode, omp, pi and saved choice wins", async () => {
+  test("installed harness order is omp, pi, opencode and saved choice wins", async () => {
     const home = tempDir();
     const bin = path.join(home, "bin");
     for (const name of ["opencode", "omp", "pi"]) writeExecutable(path.join(bin, name), "#!/bin/sh\nexit 0\n");
     const env = { HOME: home, PATH: `${bin}${path.delimiter}/usr/bin:/bin` };
-    expect(installedHarnesses(env).map((h) => h.id)).toEqual(["opencode", "omp", "pi"]);
+    expect(installedHarnesses(env).map((h) => h.id)).toEqual(["omp", "pi", "opencode"]);
     const stateDir = tempDir();
     const select = () =>
       resolveModelSelection({
@@ -109,9 +109,9 @@ describe("approved provider policy", () => {
         listModels: async (_h, providers) => providers.map((p) => ({ provider: p.id, models: ["m"] })),
       });
     writeConfig(stateDir, {});
+    expect((await select()).harness).toBe("omp");
+    writeConfig(stateDir, { harness: "opencode" });
     expect((await select()).harness).toBe("opencode");
-    writeConfig(stateDir, { harness: "pi" });
-    expect((await select()).harness).toBe("pi");
     writeConfig(stateDir, { harness: "not-built-in" });
     await expect(select()).rejects.toThrow(/custom harness/i);
   });
