@@ -298,13 +298,7 @@ export function appendMemoryEntry(
   const stamp = new Date().toISOString().slice(0, 10);
   const bullet = `- [${stamp}] ${cleaned}${id ? ` <!-- ${id} -->` : ""}`;
 
-  let content = "";
-  try {
-    content = fs.readFileSync(memoryFile, "utf8");
-  } catch {
-    content = `# Memory\n\n${heading}\n\n`;
-  }
-
+  const content = fs.readFileSync(memoryFile, "utf8");
   const lines = content.split(/\r?\n/);
   const headingIdx = lines.findIndex((l) => l.trim().toLowerCase() === heading.toLowerCase());
 

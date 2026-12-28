@@ -31,16 +31,17 @@ export async function capturePageContext(
   const unread = { url: tab.url, title: tab.title ?? "", capturedAt: Date.now() };
   if (!(await isSiteAllowed(tab.url))) return unread;
 
-  try {
-    const results = await chrome.scripting.executeScript({
-      target: { tabId: tab.id },
-      func: collectPage,
-    });
-    const raw = results?.[0]?.result;
-    if (raw) return toPageContext(parsePage(raw), Date.now());
-  } catch {
+  const results = await chrome.scripting
+    .executeScript({ target: { tabId: tab.id }, func: collectPage })
     // Restricted page (Chrome Web Store, PDF viewer, corporate policy, etc.).
-  }
+    .catch(() => undefined);
+  const raw = results?.[0]?.result;
+  if (!raw) return unread;
 
-  return unread;
+  try {
+    return toPageContext(parsePage(raw), Date.now());
+  } catch (err) {
+    console.warn("clip: could not read the page", err);
+    return unread;
+  }
 }

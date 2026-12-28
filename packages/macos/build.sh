@@ -32,9 +32,7 @@ if $dev; then
   plutil -replace CFBundleIdentifier -string dev.clip.app.dev "$staging/Contents/Info.plist"
   plutil -insert ClipDev -bool true "$staging/Contents/Info.plist"
 fi
-if [ -f Resources/AppIcon.icns ]; then
-  cp Resources/AppIcon.icns "$staging/Contents/Resources/AppIcon.icns"
-fi
+cp Resources/AppIcon.icns "$staging/Contents/Resources/AppIcon.icns"
 
 /usr/bin/swiftc -O -swift-version 6 -target arm64-apple-macosx14.0 \
   -framework AppKit -framework Carbon -framework UserNotifications \

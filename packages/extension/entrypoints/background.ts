@@ -141,7 +141,10 @@ const companion = new NativeClient({
     if (message.type !== "capture_request") return;
     const { requestId } = message;
     void captureRequestedPage(message.url)
-      .catch(() => undefined)
+      .catch((err) => {
+        console.warn("clip: could not capture the requested page", err);
+        return undefined;
+      })
       .then((capture) => companion.send({ type: "capture_result", requestId, capture }));
   },
   onDisconnect: handleCompanionDisconnect,

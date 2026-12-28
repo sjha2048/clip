@@ -10,6 +10,7 @@ import {
   recallAcrossState,
   recordVisitAndComputeDelta,
 } from "../src/memory.ts";
+import { workstreamsDir } from "../src/paths.ts";
 import {
   getWorkstreamForArtifact,
   linkArtifactToWorkstream,
@@ -44,6 +45,19 @@ describe("artifact memory and deterministic lastSeen delta", () => {
       expect(content.indexOf("Keep v1 endpoint backward compatible")).toBeLessThan(
         content.indexOf("## Dismissed Findings"),
       );
+    } finally {
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+
+  test("appending to an unreadable memory.md fails without writing anything", () => {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "clip-mem-unreadable-"));
+    try {
+      const memFile = path.join(stateDir, "memory.md");
+      fs.mkdirSync(memFile);
+
+      expect(() => appendMemoryEntry(memFile, "notes", "Keep me")).toThrow("EISDIR");
+      expect(fs.readdirSync(stateDir)).toEqual(["memory.md"]);
     } finally {
       fs.rmSync(stateDir, { recursive: true, force: true });
     }
@@ -147,6 +161,37 @@ describe("workstreams and clip CLI", () => {
       expect(prompt).toContain('Linked workstream: "Auth Redesign"');
       expect(prompt).toContain("gh:acme/web-app#42");
       expect(prompt).toContain("repo=/tmp/web-app");
+    } finally {
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+
+  test("linking into an unreadable workstream fails and changes nothing", () => {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "clip-ws-corrupt-"));
+    try {
+      const entry = {
+        key: "jira:PROJ-1",
+        sessionId: keyToSessionId("jira:PROJ-1"),
+        label: "PROJ-1",
+        kind: "jira" as const,
+      };
+      linkArtifactToWorkstream(stateDir, entry, "Old");
+      const oldFile = path.join(workstreamsDir(stateDir), "old.json");
+      const oldBytes = fs.readFileSync(oldFile, "utf8");
+      const newFile = path.join(workstreamsDir(stateDir), "new.json");
+
+      for (const corrupt of ['{"id":"new","artifacts":[', '{"id":"new"}']) {
+        fs.writeFileSync(newFile, corrupt);
+
+        expect(() => linkArtifactToWorkstream(stateDir, entry, "New")).toThrow(newFile);
+        expect(fs.readFileSync(newFile, "utf8")).toBe(corrupt);
+        expect(fs.readFileSync(oldFile, "utf8")).toBe(oldBytes);
+        expect(fs.existsSync(path.join(workstreamsDir(stateDir), "new.md"))).toBe(false);
+      }
+
+      fs.rmSync(newFile);
+      linkArtifactToWorkstream(stateDir, entry, "New");
+      expect(getWorkstreamForArtifact(stateDir, entry.key)?.id).toBe("new");
     } finally {
       fs.rmSync(stateDir, { recursive: true, force: true });
     }

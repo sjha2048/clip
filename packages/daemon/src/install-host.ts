@@ -188,13 +188,9 @@ export function uninstallHost(opts: { stateDir?: string; dirs?: string[] } = {})
   const stateDir = getStateDir(opts.stateDir);
   const launcher = hostLauncherPath(stateDir);
   let removedLauncher = false;
-  try {
-    if (fs.existsSync(launcher)) {
-      fs.unlinkSync(launcher);
-      removedLauncher = true;
-    }
-  } catch {
-    // Ignore launcher removal error.
+  if (fs.existsSync(launcher)) {
+    fs.unlinkSync(launcher);
+    removedLauncher = true;
   }
 
   const browserDirs =
@@ -202,13 +198,9 @@ export function uninstallHost(opts: { stateDir?: string; dirs?: string[] } = {})
   const removedManifestPaths: string[] = [];
   for (const browserDir of browserDirs) {
     const manifestPath = path.join(browserDir, "NativeMessagingHosts", `${NATIVE_HOST_NAME}.json`);
-    try {
-      if (fs.existsSync(manifestPath)) {
-        fs.unlinkSync(manifestPath);
-        removedManifestPaths.push(manifestPath);
-      }
-    } catch {
-      // Ignore missing/unremovable manifest.
+    if (fs.existsSync(manifestPath)) {
+      fs.unlinkSync(manifestPath);
+      removedManifestPaths.push(manifestPath);
     }
   }
   return { removedManifestPaths, removedLauncher };
