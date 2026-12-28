@@ -20,7 +20,7 @@ import {
 } from "@clip/shared";
 import type { AcpClient, AcpEvent, AcpOpenOptions, AcpSession } from "./acp.ts";
 import { loadAcpAgent } from "./config.ts";
-import { taskIdToUuid } from "./harness/pty-adapters.ts";
+import { taskIdToUuid } from "./identity.ts";
 import {
   hasTerminalRecord,
   isOpenInTerminal,
@@ -904,7 +904,8 @@ export class Conversations {
   /** The row a task's overlay session would have, if it has one that may be shown. */
   private earlierRow(task: DurableTask): ConversationRow | undefined {
     const { harnessId, ptySessionKey, harnessCwd, sessionTainted, taskId, scopedKey } = task;
-    // Revocation gives a task a session key too, so the folder tells whether a terminal ever ran.
+    // Earlier versions also gave a task a session key when access was removed, so the folder
+    // tells whether a terminal ever ran.
     if (harnessId !== AGENT || !ptySessionKey || !harnessCwd || sessionTainted) return undefined;
     const sources = this.store.knowledgeOf(task);
     sources.delete(scopedKey);

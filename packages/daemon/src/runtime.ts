@@ -1,6 +1,6 @@
 /**
- * Durable tasks and their runs. `submitPrompt` is the only method that starts or prompts a
- * harness; everything else works from stored state and what the browser companion captured.
+ * Durable tasks: what the browser companion captured, their memory and decisions, and the
+ * notifications about drafts waiting for the user. Nothing here starts an agent.
  */
 
 import crypto from "node:crypto";
@@ -8,7 +8,6 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   keyToSessionId,
-  parseArtifact,
   parseScopedArtifact,
   type Artifact,
   type BindingCandidate,
@@ -16,34 +15,18 @@ import {
   type DecisionRecord,
   type DurableTask,
   type EvidenceLink,
-  type HarnessDescriptor,
   type InvocationResult,
   type MemoryEntryInput,
   type MenuStatus,
   type ObservedSourceState,
   type RecallResultItem,
-  type RunEvent,
   type ServerMessage,
   type SourceSnapshot,
-  type TaskRun,
-  type TaskRunStatus,
-  type WorktreeInfo,
 } from "@clip/shared";
 import { loadApprovals, taskApprovalKey } from "./approvals.ts";
 import { buildBrief } from "./brief.ts";
 import { CompanionHub } from "./companion.ts";
-import { resolveShellEnv } from "./config.ts";
-import { writeArtifactContext } from "./context.ts";
-import { chooseConfiguredHarness, installedHarnesses } from "./model-policy.ts";
-import {
-  createHarnessAdapters,
-  DeliveryUncertainError,
-  MAX_OUTPUT_CHARS,
-  type HarnessAdapter,
-  type HarnessStreamEvent,
-  type PiRpcAdapterOptions,
-} from "./harness/index.ts";
-import { artifactDirId, linkedKey, privateDirId, withoutProfile } from "./identity.ts";
+import { linkedKey, privateDirId, withoutProfile } from "./identity.ts";
 import { findDiscrepancies, findPrDependencies, linkedKeys, materialVersion } from "./links.ts";
 import {
   appendMemoryEntry,
@@ -53,22 +36,11 @@ import {
   markMemoryEntrySuperseded,
   memoryEntryIds,
   openItemDir,
-  readArtifactState,
   recallAcrossState,
   writeMemoryView,
 } from "./memory.ts";
-import {
-  artifactDir,
-  binDir,
-  ensureDir,
-  memoryMarkdownPath,
-  memoryViewPath,
-  prWorktreePath,
-  workspaceDir,
-} from "./paths.ts";
-import { loadPins } from "./pins.ts";
+import { artifactDir, memoryMarkdownPath, workspaceDir } from "./paths.ts";
 import { dirOwner, listArtifactDirs, recallView } from "./recall.ts";
-import { matchLocalRepo } from "./repo-match.ts";
 import {
   DeterministicSuggestionRanker,
   getSourceAdapter,
@@ -78,77 +50,15 @@ import {
 } from "./sources/index.ts";
 import { ClipStore, decisionSources } from "./store.ts";
 import { getWorkstreamForArtifact } from "./workstreams.ts";
-import { getWorktreeStatus } from "./worktrees.ts";
 
-const FLUSH_INTERVAL_MS = 200;
-const MENU_LIMIT = 15;
-const MAX_RUN_EVENTS = 300;
-const BROADCAST_EVENTS = 20;
 const MAX_SNAPSHOTS = 50;
-
-function isRunnableExecutable(file: string, env: Record<string, string>): boolean {
-  let candidate = file;
-  if (!path.isAbsolute(candidate)) {
-    const found = (env.PATH ?? "")
-      .split(path.delimiter)
-      .filter((dir) => path.isAbsolute(dir))
-      .map((dir) => path.join(dir, candidate))
-      .find((entry) => {
-        try {
-          return fs.statSync(entry).isFile();
-        } catch {
-          return false;
-        }
-      });
-    if (!found) return false;
-    candidate = found;
-  }
-  try {
-    if (!fs.statSync(candidate).isFile()) return false;
-    fs.accessSync(candidate, fs.constants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 /** Sources where separate passages are separate questions. Elsewhere the whole item is one task. */
 const SPLITS_BY_FOCUS: Partial<Record<Artifact["kind"], true>> = { notion: true, confluence: true, page: true };
 
-const TERMINAL: Partial<Record<TaskRunStatus, true>> = {
-  completed: true,
-  failed: true,
-  cancelled: true,
-  unknown: true,
-};
-
 export interface TaskRuntimeOptions {
   stateDir: string;
-  harnessAdapters?: Map<string, HarnessAdapter>;
-  /** Adapters for runs in "pty" mode. */
-  terminalAdapters?: Map<string, HarnessAdapter>;
-  defaultMode?: TaskRun["mode"];
-  piOptions?: PiRpcAdapterOptions;
   suggestionRanker?: SuggestionRanker;
-  /** Explicit environment, for tests and the daemon's resolved login shell env. */
-  shellEnv?: Record<string, string>;
-}
-
-export interface PtyBinding {
-  brief: string;
-  memoryFile: string;
-  env: Record<string, string>;
-  sessionKey: string;
-}
-
-export interface SubmitInput {
-  submissionId: string;
-  taskId: string;
-  prompt: string;
-  continueTaskId?: string;
-  harness?: string;
-  mode?: "rpc" | "pty";
-  snapshot?: SourceSnapshot;
 }
 
 interface Binding {
@@ -160,15 +70,6 @@ interface Binding {
 
 function makeId(prefix: string): string {
   return `${prefix}-${crypto.randomBytes(6).toString("hex")}`;
-}
-
-function pushEvent(run: TaskRun, type: RunEvent["type"], message?: string, data?: Record<string, unknown>): void {
-  if (run.events.length >= MAX_RUN_EVENTS) {
-    // Tool activity is only shown live, so it goes first. The first event is the original prompt.
-    const oldest = run.events.findIndex((e) => e.type === "tool");
-    run.events.splice(oldest === -1 ? 1 : oldest, 1);
-  }
-  run.events.push({ seq: (run.events.at(-1)?.seq ?? 0) + 1, type, message, data, timestamp: Date.now() });
 }
 
 /** Take fields the baseline never had. A first observation is not a change. */
@@ -190,58 +91,19 @@ export class TaskRuntime {
   readonly stateDir: string;
   readonly store: ClipStore;
   readonly companions = new CompanionHub();
-  private readonly adapters: Record<TaskRun["mode"], Map<string, HarnessAdapter>>;
-  private readonly defaultMode: TaskRun["mode"];
   private readonly ranker: SuggestionRanker;
-  private readonly shellEnv?: Record<string, string>;
   private readonly listeners = new Set<(msg: ServerMessage) => void>();
   private readonly snapshots = new Map<string, SourceSnapshot>();
-  /** Runs with a process. These objects are authoritative until the run ends. */
-  private readonly live = new Map<string, TaskRun>();
-  private readonly starts = new Set<Promise<void>>();
-  private readonly pendingSubmissions = new Map<string, Promise<TaskRun>>();
-  private readonly taskStartQueues = new Map<string, Promise<void>>();
-  private readonly flushTimers = new Map<string, Timer>();
-  private readonly unsubscribers: Array<() => void>;
 
   constructor(opts: TaskRuntimeOptions) {
     this.stateDir = opts.stateDir;
     this.store = new ClipStore(opts.stateDir);
-    this.adapters = {
-      rpc: opts.harnessAdapters ?? createHarnessAdapters(opts.piOptions),
-      pty: opts.terminalAdapters ?? new Map(),
-    };
-    this.defaultMode = opts.defaultMode ?? "rpc";
     this.ranker = opts.suggestionRanker ?? new DeterministicSuggestionRanker();
-    this.shellEnv = opts.shellEnv;
-    const adapters = [...this.adapters.rpc.values(), ...this.adapters.pty.values()];
-    this.unsubscribers = adapters.map((adapter) => adapter.onEvent((event) => this.handleHarnessEvent(event)));
-
-    for (const run of this.store.reconcileInterruptedRuns()) {
-      const task = this.store.getTask(run.taskId);
-      if (task) this.notify(task, `${run.runId}-unknown`, "failed", `${task.label}: outcome unknown`, run.error!, run);
-    }
     // Drafts saved while no daemon was listening have not been announced yet.
     for (const id of listArtifactDirs(this.stateDir)) {
       const taskId = /^clip-task-(task-[0-9a-f]+)$/.exec(id)?.[1];
       if (taskId) this.announceApprovals(taskApprovalKey(taskId));
     }
-  }
-
-  private availableHarnesses(env: Record<string, string>): HarnessDescriptor[] {
-    const installed = installedHarnesses(env);
-    const seen = new Set(installed.map((harness) => harness.id));
-    for (const adapters of [this.adapters.rpc, this.adapters.pty]) {
-      for (const [id, adapter] of adapters) {
-        if (seen.has(id)) continue;
-        const located = adapter.locate({ env });
-        const executable = located.executablePath;
-        if (!located.available || !executable || !isRunnableExecutable(executable, env)) continue;
-        seen.add(id);
-        installed.push({ id, label: located.label });
-      }
-    }
-    return installed;
   }
 
   subscribe(listener: (msg: ServerMessage) => void): () => void {
@@ -251,14 +113,7 @@ export class TaskRuntime {
     };
   }
 
-  /** Runs still working are left open in the store, so the next start reports them as unknown. */
-  async shutdown(): Promise<void> {
-    for (const unsubscribe of this.unsubscribers) unsubscribe();
-    for (const timer of this.flushTimers.values()) clearTimeout(timer);
-    this.flushTimers.clear();
-    for (const run of this.live.values()) this.store.upsertRun(run);
-    await Promise.all(Array.from(this.adapters.rpc.values(), (adapter) => adapter.shutdownAll()));
-    await Promise.all(this.starts);
+  shutdown(): void {
     this.store.close();
   }
 
@@ -354,7 +209,7 @@ export class TaskRuntime {
     if (!splits) {
       task = own[0];
     } else if (!focus?.id) {
-      task = own.find((t) => t.activeRunId) ?? own.find((t) => !t.focus?.id) ?? own[0];
+      task = own.find((t) => !t.focus?.id) ?? own[0];
     } else {
       // An unused page-level task can take the first focus; any other task keeps its own subject.
       task =
@@ -506,15 +361,12 @@ export class TaskRuntime {
       task: usable,
       changes: usable.pendingChanges,
       discrepancies,
-      siblingTasks,
     };
     const base = getSourceAdapter(task.kind).suggestActions(context);
     const [suggestions, prDependencies] = await Promise.all([
       this.ranker.rankSuggestions(context, base),
       findPrDependencies(this.store, this.stateDir, task, revoked),
     ]);
-    const harness = this.adapters[this.defaultMode].get(task.harnessId ?? "pi")?.locate();
-    const latestRun = task.activeRunId ?? task.runIds.at(-1);
 
     return {
       invocationId,
@@ -522,15 +374,12 @@ export class TaskRuntime {
       ambiguityReason: choice?.reason,
       candidates: choice?.candidates,
       task,
-      activeRun: latestRun ? this.findRun(latestRun) : undefined,
       siblingTasks,
       snapshot,
       pendingChanges: usable.pendingChanges,
       suggestions,
       discrepancies,
       prDependencies,
-      harnessReady: harness?.available ?? false,
-      harnessHint: harness ? harness.reason : "No supported agent is configured.",
       coverage: snapshot.coverage,
       coverageLabel: snapshot.coverageNote ?? "",
     };
@@ -562,10 +411,9 @@ export class TaskRuntime {
 
   // ---- Memory ----
 
-  recordMemory(taskId: string, entry: MemoryEntryInput, runId?: string): DurableTask {
+  recordMemory(taskId: string, entry: MemoryEntryInput): DurableTask {
     const task = this.requireTask(taskId);
-    const run = runId ? this.requireRun(taskId, runId) : undefined;
-    const sources = run ? run.exposedSources : (task.exposedSources ?? []);
+    const sources = task.exposedSources ?? [];
     const now = Date.now();
     task.updatedAt = now;
     switch (entry.kind) {
@@ -578,7 +426,6 @@ export class TaskRuntime {
           summary: entry.text,
           reason: entry.reason,
           retryCondition: entry.retryCondition,
-          runId: run?.runId,
           sources,
           timestamp: now,
         });
@@ -588,13 +435,12 @@ export class TaskRuntime {
           id: makeId("q"),
           question: entry.text,
           status: "open",
-          runId: run?.runId,
           sources,
           createdAt: now,
         });
         break;
       case "note":
-        this.addMemoryEntry(task, entry.section, entry.text, makeId("note"), [task.scopedKey, ...(sources ?? [])]);
+        this.addMemoryEntry(task, entry.section, entry.text, makeId("note"), [task.scopedKey, ...sources]);
         break;
     }
     this.store.upsertTask(task);
@@ -720,7 +566,10 @@ export class TaskRuntime {
   revokeSource(sourceKey: string): void {
     for (const task of this.store.revokeSource(sourceKey)) {
       this.snapshots.delete(task.taskId);
-      fs.rmSync(artifactDir(keyToSessionId(task.taskId), this.stateDir), { recursive: true, force: true });
+      const id = keyToSessionId(task.taskId);
+      fs.rmSync(artifactDir(id, this.stateDir), { recursive: true, force: true });
+      // The terminal overlay of earlier versions wrote the page into the task's folder.
+      fs.rmSync(path.join(workspaceDir(id, this.stateDir), "context.md"), { force: true });
     }
     this.refreshViews();
   }
@@ -767,555 +616,17 @@ export class TaskRuntime {
     return hits;
   }
 
-  /** Note what a running agent has just been shown, so revoking any of it reaches this session. */
+  /** Note what an agent has just been shown, so revoking any of it reaches this task. */
   private recordExposure(task: DurableTask, sources: string[]): void {
     const seen = new Set([...(task.exposedSources ?? []), ...sources]);
     seen.delete(task.scopedKey);
     task.exposedSources = [...seen];
     this.store.upsertTask(task);
-    const run = task.activeRunId ? this.live.get(task.activeRunId) : undefined;
-    if (!run) return;
-    run.exposedSources = task.exposedSources;
-    this.store.upsertRun(run);
   }
-
-  // ---- Runs ----
 
   previewBrief(taskId: string): string {
     const task = this.requireTask(taskId);
     return buildBrief({ store: this.store, stateDir: this.stateDir, task, snapshot: this.snapshotOf(task) }).text;
-  }
-
-  /** Brief, filtered memory view, and environment for a Mac PTY session on a known task. */
-  ptyBinding(taskId: string): PtyBinding | undefined {
-    const task = this.store.getTask(taskId);
-    if (!task) return undefined;
-    const access = this.store.access();
-    const ownRevoked = access.revoked([task.scopedKey]);
-    const brief = buildBrief({
-      store: this.store,
-      stateDir: this.stateDir,
-      task,
-      snapshot: this.snapshotOf(task),
-    });
-
-    const memoryId = task.memoryId ?? privateDirId(task.scopedKey);
-    let memory = "";
-    if (!ownRevoked) {
-      const memoryPath = ensureArtifactMemory(this.stateDir, memoryId, task.artifactKey, task.label);
-      const taskMemory = fs.readFileSync(memoryPath, "utf8");
-      memory = filterMemory(taskMemory, access.hidden);
-      const sideId = artifactDirId(task.scopedKey);
-      const sidePath = memoryMarkdownPath(sideId, this.stateDir);
-      if (sideId !== memoryId && fs.existsSync(sidePath)) {
-        const side = filterMemory(fs.readFileSync(sidePath, "utf8"), access.hidden);
-        const present = new Set(taskMemory.split("\n").filter((line) => line.startsWith("- ")));
-        const extra = side
-          .split("\n")
-          .filter((line) => line.startsWith("- ") && !present.has(line));
-        if (extra.length > 0) {
-          memory = `${memory.trimEnd()}\n\n## Side panel memory\n\n${extra.join("\n")}\n`;
-        }
-      }
-    }
-
-    const runDir = keyToSessionId(task.taskId);
-    ensureDir(artifactDir(runDir, this.stateDir));
-    const memoryFile = memoryViewPath(runDir, this.stateDir);
-    fs.writeFileSync(memoryFile, memory, { mode: 0o600 });
-
-    const workstream = ownRevoked ? undefined : getWorkstreamForArtifact(this.stateDir, task.scopedKey);
-    const env: Record<string, string> = {
-      CLIP_ARTIFACT_KEY: task.scopedKey,
-      CLIP_ARTIFACT_ID: memoryId,
-      CLIP_ARTIFACT_KIND: task.kind,
-      CLIP_MEMORY_FILE: memoryFile,
-    };
-    if (workstream) {
-      env.CLIP_WORKSTREAM = workstream.id;
-      env.CLIP_WORKSTREAM_FILE = workstream.memoryFile;
-    }
-
-    const sources = new Set(brief.sources);
-    for (const id of memoryEntryIds(memory)) {
-      for (const source of this.store.memoryEntrySources(id)) sources.add(source);
-    }
-    this.recordExposure(task, [...sources]);
-
-    return {
-      brief: brief.text,
-      memoryFile,
-      env,
-      sessionKey: task.ptySessionKey ?? taskId,
-    };
-  }
-
-  /**
-   * Accept a prompt. Resolves once it is stored, before the harness has started; a harness that
-   * then fails to start ends the run as failed. The same submission is never dispatched twice.
-   */
-  async submitPrompt(input: SubmitInput): Promise<TaskRun> {
-    const pending = this.pendingSubmissions.get(input.submissionId);
-    if (pending) return pending;
-
-    const priorId = this.store.getRunIdBySubmission(input.submissionId);
-    const prior = priorId ? this.findRun(priorId) : undefined;
-    if (prior) {
-      // Only a prompt the agent never accepted can be sent again.
-      if (prior.status !== "failed" || prior.acknowledged) return prior;
-      this.store.forgetSubmission(input.submissionId);
-    }
-
-    const prompt = input.prompt.trim();
-    if (!prompt) throw new Error("Type a prompt first.");
-    const task = this.requireTask(input.continueTaskId ?? input.taskId);
-    const active = task.activeRunId ? this.live.get(task.activeRunId) : undefined;
-    const mode = active?.mode ?? input.mode ?? this.defaultMode;
-    let harnessId = active?.harnessId ?? input.harness ?? task.harnessId;
-    if (!harnessId) {
-      const env = this.shellEnv ?? resolveShellEnv();
-      const adapters = this.adapters[mode];
-      const installed = this.availableHarnesses(env);
-      const chosen = chooseConfiguredHarness(this.stateDir, env, installed);
-      if (chosen.harness && adapters.has(chosen.harness)) {
-        harnessId = chosen.harness;
-      } else {
-        const fallback = installed.find((h) => adapters.has(h.id));
-        if (fallback) {
-          harnessId = fallback.id;
-        } else {
-          const configured = adapters.keys().next().value;
-          if (!configured) {
-            throw new Error(
-              chosen.harness
-                ? `"${chosen.harness}" is not supported for ${mode} background runs.`
-                : "No supported harness is installed.",
-            );
-          }
-          harnessId = configured;
-        }
-      }
-    }
-    const adapter = this.adapters[mode].get(harnessId);
-    if (!adapter) throw new Error(`"${harnessId}" is not supported for ${mode} background runs.`);
-    if (active) return this.followUp(task, active, adapter, input.submissionId, prompt);
-
-    const reservation = Promise.withResolvers<TaskRun>();
-    // Joined callers still receive this rejection; the handler prevents Bun from reporting it
-    // as unhandled when the original caller is the only one awaiting the submission.
-    void reservation.promise.catch(() => {});
-    this.pendingSubmissions.set(input.submissionId, reservation.promise);
-    let handingOff = false;
-    try {
-      const outcome = await this.startNewRunSerialized(input, task.taskId, prompt);
-      if (outcome.kind === "run") {
-        reservation.resolve(outcome.run);
-        return outcome.run;
-      }
-      // Let the follow-up recurse under the same submission id if the run ended before reading it.
-      handingOff = true;
-      if (this.pendingSubmissions.get(input.submissionId) === reservation.promise) {
-        this.pendingSubmissions.delete(input.submissionId);
-      }
-      const follow = this.followUp(
-        outcome.task,
-        outcome.run,
-        outcome.adapter,
-        input.submissionId,
-        prompt,
-      );
-      reservation.resolve(follow);
-      return await follow;
-    } catch (error) {
-      if (!handingOff) reservation.reject(error);
-      throw error;
-    } finally {
-      if (
-        !handingOff &&
-        this.pendingSubmissions.get(input.submissionId) === reservation.promise
-      ) {
-        this.pendingSubmissions.delete(input.submissionId);
-      }
-    }
-  }
-
-  private async withTaskStartLock<T>(taskId: string, action: () => Promise<T>): Promise<T> {
-    const prev = this.taskStartQueues.get(taskId) ?? Promise.resolve();
-    const gate = Promise.withResolvers<void>();
-    const tail = prev.then(() => gate.promise);
-    this.taskStartQueues.set(taskId, tail);
-    try {
-      await prev;
-      return await action();
-    } finally {
-      gate.resolve();
-      if (this.taskStartQueues.get(taskId) === tail) this.taskStartQueues.delete(taskId);
-    }
-  }
-
-  private async startNewRunSerialized(
-    input: SubmitInput,
-    taskId: string,
-    prompt: string,
-  ): Promise<
-    | { kind: "run"; run: TaskRun }
-    | { kind: "followUp"; task: DurableTask; run: TaskRun; adapter: HarnessAdapter }
-  > {
-    return this.withTaskStartLock(taskId, async () => {
-      const priorId = this.store.getRunIdBySubmission(input.submissionId);
-      const prior = priorId ? this.findRun(priorId) : undefined;
-      if (prior && (prior.status !== "failed" || prior.acknowledged)) {
-        return { kind: "run", run: prior };
-      }
-      if (prior) this.store.forgetSubmission(input.submissionId);
-
-      const task = this.requireTask(taskId);
-      const active = task.activeRunId ? this.live.get(task.activeRunId) : undefined;
-      const mode = active?.mode ?? input.mode ?? this.defaultMode;
-      const harnessId = active?.harnessId ?? input.harness ?? task.harnessId ?? "pi";
-      const adapter = this.adapters[mode].get(harnessId);
-      if (!adapter) throw new Error(`"${harnessId}" is not a supported agent.`);
-      if (active) return { kind: "followUp", task, run: active, adapter };
-
-      const located = adapter.locate();
-      if (!located.available) throw new Error(located.reason);
-      const access = this.store.access();
-      const revoked = access.revoked([task.scopedKey]);
-      let snapshot: SourceSnapshot;
-      if (revoked) {
-        // Nothing that names the page: titles and addresses can hold its content.
-        snapshot = {
-          artifact: { key: task.artifactKey, kind: task.kind, label: task.kind },
-          coverage: "unavailable",
-          accessState: "revoked",
-          capturedAt: Date.now(),
-        };
-      } else {
-        // The snapshot from invocation time wins: the user may have changed tabs since.
-        snapshot = input.snapshot && !input.continueTaskId ? input.snapshot : this.snapshotOf(task);
-        this.acceptSnapshot(task, snapshot);
-      }
-      const { cwd, repoRoot, worktree } = await this.resolveWorkingDirectory(task);
-      const brief = buildBrief({ store: this.store, stateDir: this.stateDir, task, snapshot, checkout: worktree });
-      const resumes = task.harnessSessionId && !task.sessionTainted;
-    const sessionId = resumes
-      ? task.harnessSessionId!
-      : keyToSessionId(`${task.taskId}-${crypto.randomBytes(3).toString("hex")}`);
-    const memory = revoked ? "" : filterMemory(fs.readFileSync(this.memoryFile(task), "utf8"), access.hidden);
-    // A resumed transcript still holds everything its earlier runs were shown.
-    const exposed = new Set([...(resumes ? (task.exposedSources ?? []) : []), ...brief.sources]);
-    for (const id of memoryEntryIds(memory)) {
-      for (const source of this.store.memoryEntrySources(id)) exposed.add(source);
-    }
-    exposed.delete(task.scopedKey);
-    const exposedSources = [...exposed];
-
-    const runDir = keyToSessionId(task.taskId);
-    ensureDir(artifactDir(runDir, this.stateDir));
-    const memoryFile = memoryViewPath(runDir, this.stateDir);
-    fs.writeFileSync(memoryFile, memory, { mode: 0o600 });
-    const { contextFile, promptFile } = writeArtifactContext(this.stateDir, runDir, {
-      key: task.artifactKey,
-      artifact: snapshot.artifact,
-      context: {
-        url: snapshot.url ?? "",
-        title: snapshot.title ?? snapshot.artifact.label,
-        selection: snapshot.selection,
-        text: snapshot.text,
-        capturedAt: snapshot.capturedAt,
-      },
-      repoRoot,
-      memoryFile,
-      background: true,
-    });
-
-    const now = Date.now();
-    const run: TaskRun = {
-      runId: makeId("run"),
-      taskId: task.taskId,
-      artifactKey: task.artifactKey,
-      harnessId: adapter.id,
-      mode,
-      status: "starting",
-      prompt,
-      submissionId: input.submissionId,
-      acknowledged: false,
-      sessionRef: sessionId,
-      cwd,
-      exposedSources,
-      outputText: "",
-      events: [],
-      createdAt: now,
-    };
-    pushEvent(run, "submitted", prompt);
-
-    task.harnessId = adapter.id;
-    task.harnessSessionId = sessionId;
-    task.harnessCwd = cwd;
-    task.sessionTainted = false;
-    task.exposedSources = exposedSources;
-    task.repoRoot = repoRoot;
-    task.branch = worktree?.branch;
-    task.headSha = worktree?.headSha;
-    task.objective ??= prompt.slice(0, 240);
-    task.activeRunId = run.runId;
-    task.runIds.push(run.runId);
-    task.updatedAt = now;
-
-    this.store.transaction(() => {
-      this.store.recordSubmission(input.submissionId, run);
-      this.store.upsertTask(task);
-      this.store.recordEvent(task.taskId, "prompt_submitted", prompt, undefined, run.runId);
-    });
-    this.live.set(run.runId, run);
-
-      const env = this.runEnv(task, run, snapshot, { contextFile, memoryFile, repoRoot, worktree });
-      const started = this.start(adapter, run, `${brief.text}\n\n---\n\nThe user's request:\n${prompt}`, promptFile, env);
-      this.starts.add(started);
-      void started.finally(() => this.starts.delete(started));
-      return { kind: "run", run };
-    });
-  }
-
-  private async start(
-    adapter: HarnessAdapter,
-    run: TaskRun,
-    prompt: string,
-    systemPromptFile: string,
-    env: Record<string, string>,
-  ): Promise<void> {
-    try {
-      const ack = await adapter.startOrResume({
-        stateDir: this.stateDir,
-        taskId: run.taskId,
-        runId: run.runId,
-        submissionId: run.submissionId,
-        cwd: run.cwd,
-        sessionId: run.sessionRef,
-        prompt,
-        systemPromptFile,
-        env,
-        mode: run.mode,
-      });
-      run.acknowledged = true;
-      run.commandId = ack.commandId;
-      run.startedAt = Date.now();
-      if (run.status === "starting") run.status = "running";
-      pushEvent(run, "acknowledged", ack.state);
-      if (ack.sessionRef) this.setSessionRef(run, ack.sessionRef);
-      this.flush(run);
-    } catch (error) {
-      this.fail(run, (error as Error).message, error instanceof DeliveryUncertainError);
-    }
-  }
-
-  private fail(run: TaskRun, error: string, deliveryUncertain = false): void {
-    if (deliveryUncertain && !run.acknowledged) {
-      this.finish(run, "unknown", `The agent stopped before confirming this prompt and may have acted on it. ${error}`);
-    } else {
-      this.finish(run, "failed", error);
-    }
-  }
-
-  private async followUp(
-    task: DurableTask,
-    run: TaskRun,
-    adapter: HarnessAdapter,
-    submissionId: string,
-    prompt: string,
-  ): Promise<TaskRun> {
-    if (task.sessionTainted) {
-      throw new Error("This run has seen a source you removed access to. Cancel it, then ask again to start clean.");
-    }
-    pushEvent(run, "submitted", prompt, { followUp: true });
-    this.store.recordSubmission(submissionId, run);
-    let unread: boolean;
-    try {
-      const ack = await adapter.sendOrSteer(run.runId, prompt);
-      pushEvent(run, "acknowledged", ack.state, { followUp: true });
-      this.flush(run);
-      unread = ack.state === "unread";
-    } catch (error) {
-      if (error instanceof DeliveryUncertainError) {
-        throw new Error(`This may or may not have reached the agent, so it will not be sent again. ${error.message}`);
-      }
-      this.store.forgetSubmission(submissionId);
-      throw error;
-    }
-    if (!unread) return run;
-
-    // The run ended before reading this, so it becomes a new run under today's access rules.
-    this.store.forgetSubmission(submissionId);
-    if (run.status === "cancelled") throw new Error("The run was cancelled before it read this message.");
-    return this.submitPrompt({ submissionId, taskId: task.taskId, continueTaskId: task.taskId, prompt });
-  }
-
-  async answerRequest(taskId: string, runId: string, requestId: string, answer: string): Promise<TaskRun> {
-    const run = this.requireRun(taskId, runId);
-    const request = [run.pendingRequest, ...(run.queuedRequests ?? [])].find((r) => r?.requestId === requestId);
-    if (!request) throw new Error("That request does not belong to this run.");
-    if (request.status === "answered") return run;
-    if (request.status === "expired" || !this.live.has(runId)) {
-      throw new Error("This request can no longer be answered because its run has ended.");
-    }
-
-    // Marked before sending so a second click cannot deliver a second answer.
-    request.status = "answered";
-    request.answer = answer;
-    request.answeredAt = Date.now();
-    try {
-      await this.adapters[run.mode].get(run.harnessId)!.answerRequest(runId, requestId, answer);
-    } catch (error) {
-      request.status = "expired";
-      request.answer = undefined;
-      this.advanceRequests(run);
-      this.flush(run);
-      throw new Error(`Your answer was not delivered: ${(error as Error).message}`);
-    }
-    pushEvent(run, "request_answered", answer, { requestId });
-    this.store.recordEvent(taskId, "request_answered", request.title, { requestId }, runId);
-    this.markActed(`${runId}-${requestId}`);
-    this.advanceRequests(run);
-    this.flush(run);
-    return run;
-  }
-
-  /** Show the next waiting request, or carry on when there is none. */
-  private advanceRequests(run: TaskRun): void {
-    if (run.pendingRequest?.status === "pending") return;
-    const next = run.queuedRequests?.findIndex((r) => r.status === "pending") ?? -1;
-    if (next !== -1) [run.pendingRequest] = run.queuedRequests!.splice(next, 1);
-    else if (run.status === "needs_input") run.status = "running";
-  }
-
-  async cancelRun(taskId: string, runId: string): Promise<TaskRun> {
-    const run = this.requireRun(taskId, runId);
-    if (TERMINAL[run.status]) return run;
-    await this.adapters[run.mode].get(run.harnessId)?.cancel(runId);
-    this.finish(run, "cancelled");
-    return run;
-  }
-
-  private handleHarnessEvent(event: HarnessStreamEvent): void {
-    const run = this.findRun(event.runId);
-    if (!run || run.taskId !== event.taskId) return;
-
-    switch (event.type) {
-      case "started":
-        // A follow-up that lands just after the run settled starts it again.
-        if (TERMINAL[run.status]) {
-          const task = this.requireTask(run.taskId);
-          task.activeRunId = run.runId;
-          this.store.upsertTask(task);
-          this.live.set(run.runId, run);
-          run.settledAt = undefined;
-          run.outputText += "\n\n";
-        }
-        run.status = run.pendingRequest?.status === "pending" ? "needs_input" : "running";
-        // Work has begun, so the prompt arrived even if its confirmation has not.
-        run.acknowledged = true;
-        pushEvent(run, "started");
-        break;
-      case "delta":
-        run.outputText = (run.outputText + event.text).slice(0, MAX_OUTPUT_CHARS);
-        this.scheduleFlush(run);
-        return;
-      case "tool":
-        pushEvent(run, "tool", `${event.toolName} ${event.phase}`, { toolCallId: event.toolCallId });
-        this.scheduleFlush(run);
-        return;
-      case "request_expired": {
-        const request = [run.pendingRequest, ...(run.queuedRequests ?? [])].find((r) => r?.requestId === event.requestId);
-        if (request?.status !== "pending") return;
-        request.status = "expired";
-        this.markActed(`${run.runId}-${request.requestId}`);
-        this.advanceRequests(run);
-        break;
-      }
-      case "interactive_request": {
-        const { request } = event;
-        if (run.pendingRequest?.status === "pending") (run.queuedRequests ??= []).push(request);
-        else run.pendingRequest = request;
-        run.status = "needs_input";
-        pushEvent(run, "request", request.message, { requestId: request.requestId });
-        const task = this.requireTask(run.taskId);
-        this.notify(task, `${run.runId}-${request.requestId}`, "needs_input", `${task.label}: ${request.title}`, request.message, run);
-        break;
-      }
-      case "settled":
-        if (!run.outputText) run.outputText = event.outputText;
-        this.finish(run, "completed");
-        return;
-      case "failed":
-        this.fail(run, event.error, event.deliveryUncertain);
-        return;
-      case "cancelled":
-        this.finish(run, "cancelled");
-        return;
-      case "exited":
-        // Adapters report the outcome first, so this only matters if one did not.
-        this.finish(run, "failed", `The agent exited${event.code === null ? "" : ` with code ${event.code}`}.`);
-        return;
-    }
-    this.flush(run);
-  }
-
-  private finish(run: TaskRun, status: "completed" | "failed" | "cancelled" | "unknown", error?: string): void {
-    if (TERMINAL[run.status]) return;
-    run.status = status;
-    run.error = error;
-    run.settledAt = Date.now();
-    for (const request of [run.pendingRequest, ...(run.queuedRequests ?? [])]) {
-      if (request?.status === "pending") {
-        request.status = "expired";
-        this.markActed(`${run.runId}-${request.requestId}`);
-      }
-    }
-    pushEvent(run, status === "completed" ? "settled" : status === "unknown" ? "reconciled" : status, error);
-    this.live.delete(run.runId);
-    this.flush(run);
-
-    const task = this.requireTask(run.taskId);
-    if (task.activeRunId === run.runId) task.activeRunId = undefined;
-    task.updatedAt = run.settledAt;
-    this.store.upsertTask(task);
-    this.announceApprovals(taskApprovalKey(task.taskId));
-    // A factual record exists even when the agent saved no memory.
-    this.store.recordEvent(task.taskId, `run_${status}`, error ?? run.outputText.slice(0, 400), undefined, run.runId);
-    if (status === "cancelled") return;
-    this.notify(
-      task,
-      `${run.runId}-${run.events.length}`,
-      status === "completed" ? "completed" : "failed",
-      `${task.label}: ${{ completed: "finished", failed: "failed", unknown: "outcome unknown" }[status]}`,
-      error ?? (run.outputText.trim().slice(0, 160) || "The run finished without a message."),
-      run,
-    );
-  }
-
-  private scheduleFlush(run: TaskRun): void {
-    if (this.flushTimers.has(run.runId)) return;
-    this.flushTimers.set(run.runId, setTimeout(() => this.flush(run), FLUSH_INTERVAL_MS));
-  }
-
-  private flush(run: TaskRun): void {
-    clearTimeout(this.flushTimers.get(run.runId));
-    this.flushTimers.delete(run.runId);
-    this.store.upsertRun(run);
-    this.broadcast({
-      type: "run_updated",
-      taskId: run.taskId,
-      run: { ...run, events: run.events.slice(-BROADCAST_EVENTS) },
-    });
-  }
-
-  private setSessionRef(run: TaskRun, sessionRef: string): void {
-    run.sessionRef = sessionRef;
-    const task = this.requireTask(run.taskId);
-    // Access may have been revoked while the agent was starting.
-    if (task.sessionTainted || task.harnessSessionId === sessionRef) return;
-    task.harnessSessionId = sessionRef;
-    this.store.upsertTask(task);
   }
 
   /**
@@ -1382,69 +693,9 @@ export class TaskRuntime {
     }
   }
 
-  private async resolveWorkingDirectory(task: DurableTask): Promise<{
-    cwd: string;
-    repoRoot?: string;
-    worktree?: WorktreeInfo;
-  }> {
-    const pinned = loadPins(this.stateDir)[task.scopedKey];
-    const repo = parseArtifact(task.returnUrl).repo;
-    const repoRoot = pinned ?? (repo ? matchLocalRepo(repo, this.stateDir) : undefined);
-    const expected = pinned ?? (repoRoot ? undefined : task.repoRoot);
-    if (expected && !fs.existsSync(expected)) {
-      throw new Error(`The checkout at ${expected} is gone. Pin another checkout for this item, then try again.`);
-    }
-    const env = { ...(this.shellEnv ?? resolveShellEnv()) };
-    const worktreeId = readArtifactState(this.stateDir, task.memoryId!)?.legacyId ?? task.memoryId!;
-    const worktree =
-      (await getWorktreeStatus(prWorktreePath(worktreeId, this.stateDir), env)) ??
-      (repoRoot ? await getWorktreeStatus(repoRoot, env) : undefined);
-    if (worktree) return { cwd: worktree.path, repoRoot, worktree };
-    if (repoRoot) return { cwd: repoRoot, repoRoot };
-    const cwd = workspaceDir(keyToSessionId(task.taskId), this.stateDir);
-    ensureDir(cwd);
-    return { cwd };
-  }
-
-  private runEnv(
-    task: DurableTask,
-    run: TaskRun,
-    snapshot: SourceSnapshot,
-    files: { contextFile: string; memoryFile: string; repoRoot?: string; worktree?: WorktreeInfo },
-  ): Record<string, string> {
-    const env = { ...(this.shellEnv ?? resolveShellEnv()) };
-    const values: Record<string, string | undefined> = {
-      PATH: `${binDir(this.stateDir)}${path.delimiter}${env.PATH ?? "/usr/bin:/bin"}`,
-      CLIP_STATE_DIR: this.stateDir,
-      CLIP_TASK_ID: task.taskId,
-      CLIP_RUN_ID: run.runId,
-      CLIP_ARTIFACT_KEY: task.scopedKey,
-      CLIP_ARTIFACT_ID: task.memoryId,
-      CLIP_ARTIFACT_KIND: task.kind,
-      CLIP_CONTEXT_FILE: files.contextFile,
-      CLIP_MEMORY_FILE: files.memoryFile,
-      CLIP_PAGE_URL: snapshot.url,
-      CLIP_PAGE_TITLE: snapshot.title,
-      CLIP_REPO_ROOT: files.repoRoot,
-      CLIP_WORKTREE_PATH:
-        files.worktree && files.worktree.path !== files.repoRoot ? files.worktree.path : undefined,
-    };
-    const { repo, number } = snapshot.artifact;
-    if (task.kind === "github-pr" && repo && number) {
-      values.CLIP_PR_HOST = repo.host;
-      values.CLIP_PR_OWNER = repo.owner;
-      values.CLIP_PR_REPO = repo.repo;
-      values.CLIP_PR_NUMBER = String(number);
-    }
-    for (const [name, value] of Object.entries(values)) {
-      if (value !== undefined) env[name] = value;
-    }
-    return env;
-  }
-
   // ---- Notifications and menu ----
 
-  /** Announce approvals drafted by a run. Each one is announced once. */
+  /** Announce the drafts waiting for the user. Each one is announced once. */
   announceApprovals(key: string): void {
     for (const approval of loadApprovals(this.stateDir, key)) {
       const task = approval.taskId ? this.store.getTask(approval.taskId) : null;
@@ -1453,36 +704,23 @@ export class TaskRuntime {
         this.markActed(approval.id);
         continue;
       }
-      const run = approval.runId ? this.findRun(approval.runId) : undefined;
-      this.notify(task, approval.id, "approval", `${task.label}: approval needed`, approval.summary, run);
+      const id = `notif-${approval.id}`;
+      if (this.store.getNotification(id)) continue;
+      const notification: ClipNotification = {
+        id,
+        taskId: task.taskId,
+        artifactKey: task.artifactKey,
+        returnUrl: task.returnUrl,
+        kind: "approval",
+        title: `${task.label}: approval needed`,
+        body: approval.summary,
+        read: false,
+        acted: false,
+        createdAt: Date.now(),
+      };
+      this.store.upsertNotification(notification);
+      this.broadcast({ type: "notification", notification });
     }
-  }
-
-  private notify(
-    task: DurableTask,
-    subject: string,
-    kind: ClipNotification["kind"],
-    title: string,
-    body: string,
-    run?: TaskRun,
-  ): void {
-    const id = `notif-${subject}`;
-    if (this.store.getNotification(id)) return;
-    const notification: ClipNotification = {
-      id,
-      taskId: task.taskId,
-      runId: run?.runId,
-      artifactKey: task.artifactKey,
-      returnUrl: task.returnUrl,
-      kind,
-      title,
-      body,
-      read: false,
-      acted: false,
-      createdAt: Date.now(),
-    };
-    this.store.upsertNotification(notification);
-    this.broadcast({ type: "notification", notification });
   }
 
   private markActed(subject: string): void {
@@ -1490,7 +728,7 @@ export class TaskRuntime {
     if (notification) this.store.upsertNotification({ ...notification, read: true, acted: true });
   }
 
-  openNotification(notificationId: string): { task: DurableTask; runs: TaskRun[] } {
+  openNotification(notificationId: string): { task: DurableTask } {
     const notification = this.store.getNotification(notificationId);
     if (!notification) throw new Error("That notification no longer exists.");
     this.store.upsertNotification({ ...notification, read: true });
@@ -1502,11 +740,8 @@ export class TaskRuntime {
     if (notification) this.store.upsertNotification({ ...notification, read: true });
   }
 
-  getTaskDetail(taskId: string): { task: DurableTask; runs: TaskRun[] } {
-    return {
-      task: this.requireTask(taskId),
-      runs: this.store.listRunsForTask(taskId).map((run) => this.live.get(run.runId) ?? run),
-    };
+  getTaskDetail(taskId: string): { task: DurableTask } {
+    return { task: this.requireTask(taskId) };
   }
 
   getTaskSnapshot(taskId: string): { task: DurableTask; snapshot: SourceSnapshot } | undefined {
@@ -1515,44 +750,12 @@ export class TaskRuntime {
     return { task, snapshot: this.snapshotOf(task) };
   }
 
-  markPtySession(
-    taskId: string,
-    info: { harnessId: string; cwd: string; repoRoot?: string },
-  ): void {
-    const task = this.store.getTask(taskId);
-    if (!task) return;
-    task.harnessId = info.harnessId;
-    task.harnessSessionId = task.harnessSessionId ?? taskId;
-    task.ptySessionKey = task.ptySessionKey ?? taskId;
-    task.harnessCwd = info.cwd;
-    if (info.repoRoot) {
-      task.repoRoot = info.repoRoot;
-    }
-    task.updatedAt = Date.now();
-    this.store.upsertTask(task);
-  }
-
   getMenuStatus(): MenuStatus {
-    const status: MenuStatus = {
-      needsInput: [],
-      running: [],
-      recentlyFinished: [],
-      notifications: this.store.listNotifications(30),
-    };
+    const status: MenuStatus = { needsInput: [], notifications: this.store.listApprovalNotifications(30) };
     for (const taskId of this.store.listTasksAwaitingApproval()) {
       const task = this.store.getTask(taskId);
       const approvals = loadApprovals(this.stateDir, taskApprovalKey(taskId)).filter((a) => a.status === "pending");
       if (task && approvals.length > 0) status.needsInput.push({ task, approvals });
-    }
-    for (const stored of [...this.store.listOpenRuns(), ...this.store.listFinishedRuns(MENU_LIMIT)]) {
-      const task = this.store.getTask(stored.taskId);
-      if (!task) continue;
-      const full = this.live.get(stored.runId) ?? stored;
-      // The menu shows one line per run; the task view loads the rest.
-      const run = { ...full, events: [], outputText: full.outputText.slice(0, 300) };
-      if (run.status === "needs_input") status.needsInput.push({ task, run, pendingRequest: run.pendingRequest });
-      else if (TERMINAL[run.status]) status.recentlyFinished.push({ task, run });
-      else status.running.push({ task, run });
     }
     return status;
   }
@@ -1563,19 +766,9 @@ export class TaskRuntime {
     for (const listener of this.listeners) listener(msg);
   }
 
-  private findRun(runId: string): TaskRun | undefined {
-    return this.live.get(runId) ?? this.store.getRun(runId) ?? undefined;
-  }
-
   private requireTask(taskId: string): DurableTask {
     const task = this.store.getTask(taskId);
     if (!task) throw new Error("That task no longer exists.");
     return task;
-  }
-
-  private requireRun(taskId: string, runId: string): TaskRun {
-    const run = this.findRun(runId);
-    if (!run || run.taskId !== taskId) throw new Error("That run does not belong to this task.");
-    return run;
   }
 }

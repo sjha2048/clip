@@ -562,7 +562,6 @@ final class ConversationContentView: NSView {
         promptView.font = Theme.body
         promptView.textColor = Theme.text
         promptView.insertionPointColor = Theme.text
-        promptView.placeholderColor = Theme.dim
         promptView.drawsBackground = false
         promptView.isRichText = false
         promptView.allowsUndo = true

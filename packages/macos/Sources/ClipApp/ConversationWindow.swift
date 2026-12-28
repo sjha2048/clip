@@ -2,28 +2,8 @@
 // conversation; this draws what it sends and forwards what the user does.
 import AppKit
 
-/// What the app needs from the window it opens: the terminal overlay or the conversation window.
 @MainActor
-protocol PromptSurface: AnyObject {
-    var onBackgroundFailure: (_ message: String, _ taskId: String) -> Void { get set }
-    func toggle()
-    func present()
-    func open(taskId: String, runId: String?, returnUrl: String?)
-    func hide(restoreFocus: Bool)
-    func isViewing(taskId: String) -> Bool
-    func handle(_ message: ServerMessage)
-    func connectionChanged(_ connected: Bool)
-}
-
-extension PanelController: PromptSurface {}
-
-enum NewWindowSetting {
-    static let key = "newWindow"
-    static var isOn: Bool { UserDefaults.standard.object(forKey: key) as? Bool ?? ClipVariant.isDev }
-}
-
-@MainActor
-final class ConversationController: NSObject, PromptSurface, NSTextViewDelegate, NSWindowDelegate {
+final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelegate {
     private static let width: CGFloat = 680
     /// Key codes of 1…9, which are the same keys on every layout.
     private static let digitKeys: [UInt16] = [18, 19, 20, 21, 23, 22, 26, 28, 25]
@@ -225,10 +205,9 @@ final class ConversationController: NSObject, PromptSurface, NSTextViewDelegate,
     }
 
     /// Opens one task, from the menu bar or a notification.
-    func open(taskId: String, runId: String?, returnUrl: String?) {
+    func open(taskId: String) {
         rememberPreviousApp()
         let invocation = Invocation(app: previousApp, requestedTaskId: taskId)
-        invocation.returnUrl = returnUrl
         begin(invocation)
         showPanel()
         requestList(taskId)
@@ -302,17 +281,13 @@ final class ConversationController: NSObject, PromptSurface, NSTextViewDelegate,
     func hide(restoreFocus: Bool) {
         guard isShown else { return }
         stashDraft()
-        current.clearQueued()
+        current.queued = false
         detach()
         resetPage()
         clock?.cancel()
         setText("")
         panel.orderOut(nil)
         if restoreFocus, let previousApp, !previousApp.isTerminated { previousApp.activate() }
-    }
-
-    func isViewing(taskId: String) -> Bool {
-        panel.isVisible && loaded && (state?.taskId ?? current.task?.taskId) == taskId
     }
 
     func isViewing(conversationId id: String) -> Bool {
@@ -470,7 +445,7 @@ final class ConversationController: NSObject, PromptSurface, NSTextViewDelegate,
     private func bindingFailed(_ invocation: Invocation, _ message: String) {
         guard invocation === current, invocation.result == nil, invocation.task == nil else { return }
         invocation.bindingError = message
-        invocation.clearQueued()
+        invocation.queued = false
         render()
     }
 
@@ -484,7 +459,7 @@ final class ConversationController: NSObject, PromptSurface, NSTextViewDelegate,
         if result.bindingStatus == "ambiguous", invocation.requestedTaskId == nil,
            let options = result.candidates, !options.isEmpty {
             // The text stays in the prompt; sending it needs a target first.
-            invocation.clearQueued()
+            invocation.queued = false
             pageTitle = nil
             candidates = options
             candidateCard = OptionsCard(
@@ -522,7 +497,7 @@ final class ConversationController: NSObject, PromptSurface, NSTextViewDelegate,
         if captured == nil, case .tab(_, let title) = current.capture { captured = title }
         pageTitle = PageTitle.window(kind: task.kind, label: labels[task.taskId] ?? task.label, title: captured)
         guard isShown else {
-            current.clearQueued()
+            current.queued = false
             return
         }
         // A kept reply must not land in another conversation that is already open.
@@ -587,7 +562,7 @@ final class ConversationController: NSObject, PromptSurface, NSTextViewDelegate,
     /// Return was pressed before the page and its sessions were known.
     private func flushQueued() {
         guard current.queued, conversationId == nil, current.task != nil, !listPending else { return }
-        current.clearQueued()
+        current.queued = false
         // With sessions on the page the text waits: the user has not seen where it would go.
         if selection == nil || pageSessions.isEmpty { submit() }
     }
@@ -811,7 +786,7 @@ final class ConversationController: NSObject, PromptSurface, NSTextViewDelegate,
             }
             // It could not be opened, or may no longer be shown.
             if (!loaded && !terminal) || message == ConversationMessage.removed {
-                current.clearQueued()
+                current.queued = false
                 forget()
             }
         }
@@ -821,7 +796,7 @@ final class ConversationController: NSObject, PromptSurface, NSTextViewDelegate,
             if sent.start != nil {
                 unconfirmed.removeAll { $0.conversationId == id }
                 if conversationId == id {
-                    current.clearQueued()
+                    current.queued = false
                     forget()
                 }
             }
@@ -958,7 +933,7 @@ final class ConversationController: NSObject, PromptSurface, NSTextViewDelegate,
 
     /// The next message starts a session; the others stay in the list.
     private func newSession() {
-        current.clearQueued()
+        current.queued = false
         menuOpen = false
         detach()
         (selection, userChose) = (nil, true)
@@ -1026,7 +1001,7 @@ final class ConversationController: NSObject, PromptSurface, NSTextViewDelegate,
             render()
             if arriving { focusInput() }
             if current.queued {
-                current.clearQueued()
+                current.queued = false
                 submit()
             }
 
@@ -1065,8 +1040,7 @@ final class ConversationController: NSObject, PromptSurface, NSTextViewDelegate,
                 bindingFailed(current, error.message)
             }
 
-        case .modelState, .runAccepted, .runUpdated, .menuStatus, .taskDetail, .notification, .approvals,
-             .briefPreview, .ptyOutput, .ptyStatus, .ptySessions, .other:
+        case .menuStatus, .notification, .modelState, .other:
             break
         }
     }

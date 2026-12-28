@@ -65,7 +65,6 @@ export function enqueueApproval(
     summary: string;
     payload: OutboundActionPayload;
     taskId?: string;
-    runId?: string;
   },
 ): PendingApproval {
   const list = loadApprovals(stateDir, input.key);
@@ -73,7 +72,6 @@ export function enqueueApproval(
     id: crypto.randomBytes(6).toString("hex"),
     key: input.key,
     taskId: input.taskId,
-    runId: input.runId,
     kind: input.kind,
     summary: input.summary,
     payload: input.payload,

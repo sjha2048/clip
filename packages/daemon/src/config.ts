@@ -39,14 +39,6 @@ export interface CustomHarnessEntry {
   args?: string[];
 }
 
-export interface ClipUserConfig {
-  harness: string;
-  model?: string;
-  harnessCommand?: string;
-  harnessArgs?: string[];
-  repoRoots: string[];
-}
-
 export interface ClipConfigFile {
   defaultHarness?: string;
   harness?: string | CustomHarnessEntry;
@@ -59,8 +51,6 @@ export interface ClipConfigFile {
   repoOverrides?: Record<string, string>;
   /** Names or paths of global harness extensions Clip may load. Empty loads none. */
   allowedExtensions?: string[];
-  /** "terminal" runs background tasks in a terminal that `clip attach` can join. */
-  runMode?: "background" | "terminal";
   /** Commands that speak the Agent Client Protocol, by agent id. */
   agents?: unknown;
   [key: string]: unknown;
@@ -78,10 +68,6 @@ export interface ConfigFileState {
   config: ClipConfigFile | null;
   /** Set when config.json exists but is unreadable or unparseable. */
   error?: string;
-}
-
-export function loadRunMode(stateDir: string): "rpc" | "pty" {
-  return readConfigFile(stateDir)?.runMode === "terminal" ? "pty" : "rpc";
 }
 
 export function loadAllowedExtensions(stateDir: string): string[] {
@@ -153,93 +139,6 @@ export function readConfigFileState(stateDir: string): ConfigFileState {
 
 export function readConfigFile(stateDir: string): ClipConfigFile | null {
   return readConfigFileState(stateDir).config;
-}
-
-export function readUserConfig(stateDir: string): ClipUserConfig {
-  const state = readConfigFileState(stateDir);
-  if (state.error) throw new ConfigFileError(state.error);
-  const cfg = state.config;
-  let harness: string = DEFAULT_HARNESS.name;
-  if (typeof cfg?.harness === "string" && cfg.harness.trim().length > 0) {
-    harness = cfg.harness.trim();
-  } else if (cfg?.harness && typeof cfg.harness === "object") {
-    harness = cfg.harness.id || cfg.harness.name || DEFAULT_HARNESS.name;
-  } else if (typeof cfg?.defaultHarness === "string" && cfg.defaultHarness.trim().length > 0) {
-    harness = cfg.defaultHarness.trim();
-  }
-
-  const harnessCommand =
-    typeof cfg?.harnessCommand === "string" && cfg.harnessCommand.trim().length > 0
-      ? cfg.harnessCommand.trim()
-      : undefined;
-
-  const harnessArgs =
-    Array.isArray(cfg?.harnessArgs) && cfg.harnessArgs.every((a): a is string => typeof a === "string")
-      ? [...cfg.harnessArgs]
-      : undefined;
-
-  const model =
-    typeof cfg?.model === "string" && cfg.model.trim().length > 0 ? cfg.model.trim() : undefined;
-
-  const configuredRoots = Array.isArray(cfg?.repoRoots)
-    ? cfg.repoRoots
-        .filter((r): r is string => typeof r === "string" && r.trim().length > 0)
-        .map((r) => r.trim())
-    : [];
-  const repoRoots = configuredRoots.length > 0 ? configuredRoots : [...DEFAULT_REPO_ROOTS];
-
-  return {
-    harness,
-    ...(model ? { model } : {}),
-    ...(harnessCommand ? { harnessCommand } : {}),
-    ...(harnessArgs ? { harnessArgs } : {}),
-    repoRoots,
-  };
-}
-
-export function writeUserConfig(
-  stateDir: string,
-  patch: Partial<ClipUserConfig>,
-): ClipUserConfig {
-  const state = readConfigFileState(stateDir);
-  if (state.error) throw new ConfigFileError(state.error);
-  const existing = state.config ?? {};
-  const next: ClipConfigFile = { ...existing };
-
-  if (patch.harness !== undefined) {
-    next.harness = patch.harness.trim() || DEFAULT_HARNESS.name;
-  }
-  if (patch.model !== undefined) {
-    const trimmed = patch.model.trim();
-    if (trimmed.length > 0) {
-      next.model = trimmed;
-    } else {
-      delete next.model;
-    }
-  }
-  if (patch.harnessCommand !== undefined) {
-    const trimmed = patch.harnessCommand.trim();
-    if (trimmed.length > 0) {
-      next.harnessCommand = trimmed;
-    } else {
-      delete next.harnessCommand;
-    }
-  }
-  if (patch.harnessArgs !== undefined) {
-    next.harnessArgs = [...patch.harnessArgs];
-  }
-  if (patch.repoRoots !== undefined) {
-    next.repoRoots = patch.repoRoots
-      .filter((r): r is string => typeof r === "string" && r.trim().length > 0)
-      .map((r) => r.trim());
-  }
-
-  ensureDir(stateDir);
-  fs.writeFileSync(configPath(stateDir), `${JSON.stringify(next, null, 2)}\n`, {
-    encoding: "utf8",
-    mode: 0o600,
-  });
-  return readUserConfig(stateDir);
 }
 
 function resolveCommand(command: string, shellEnv: Record<string, string>): string {

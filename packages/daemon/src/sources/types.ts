@@ -89,7 +89,6 @@ export interface SuggestionContext {
   /** Defaults to `task.pendingChanges`. */
   changes?: ChangeEntry[];
   discrepancies?: CrossSourceDiscrepancy[];
-  siblingTasks?: DurableTask[];
 }
 
 export interface SourceAdapter {

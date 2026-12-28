@@ -7,6 +7,8 @@ import { getWorkstreamForArtifact } from "./workstreams.ts";
 
 const MAX_BRIEF_CHARS = 24_000;
 const MAX_RESULT_CHARS = 600;
+/** How a run of an earlier version can have ended. One still open at the upgrade never will. */
+const ENDED: Record<string, true> = { completed: true, failed: true, cancelled: true, unknown: true };
 
 export interface TaskBrief {
   text: string;
@@ -98,7 +100,8 @@ export function buildBrief({ store, stateDir, task, snapshot, checkout, inWorktr
     lines.push("", "## Earlier runs");
     for (const r of results) {
       admit(r.exposedSources ?? []);
-      lines.push(`- Asked: ${r.prompt.slice(0, 200)}`, `  Outcome (${r.status}): ${r.outputText.slice(-MAX_RESULT_CHARS)}`);
+      const status = ENDED[r.status] ? r.status : "interrupted";
+      lines.push(`- Asked: ${r.prompt.slice(0, 200)}`, `  Outcome (${status}): ${r.outputText.slice(-MAX_RESULT_CHARS)}`);
     }
   }
 

@@ -128,15 +128,10 @@ async function verify(): Promise<void> {
     "Clip",
     "Info.plist",
     "clip-daemon",
-    "addon-fit.js",
-    "addon-web-links.js",
-    "terminal.html",
-    "xterm.css",
-    "xterm.js",
   ].sort();
   check(
     files.filter(Boolean).join() === expectedFiles.join(),
-    "bundle holds only the app, the daemon, xterm assets and their metadata",
+    "bundle holds only the app, the daemon and their metadata",
   );
 
   const home = path.join(temp, "home");

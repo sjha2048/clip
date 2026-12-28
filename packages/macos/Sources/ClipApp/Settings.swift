@@ -7,8 +7,6 @@ final class SettingsController: NSObject, NSWindowDelegate {
 
     private let hotKey: HotKeyController
     var onShortcutChanged: () -> Void = {}
-    var onWindowChanged: () -> Void = {}
-    private let newWindowCheckbox = NSButton(checkboxWithTitle: "Use the new conversation window", target: nil, action: nil)
 
     private var window: NSWindow?
     private var recorder: Any?
@@ -24,7 +22,9 @@ final class SettingsController: NSObject, NSWindowDelegate {
     private let modelPopup = NSPopUpButton()
     private let modelReasonLabel = Views.wrapping(11.5, color: .secondaryLabelColor, lines: 4)
     private let repoRootsField = NSTextField()
+    private var saveRootsButton: ActionButton!
     private var saveHarnessButton: ActionButton!
+    private let rootsSavedLabel = Views.label(12, weight: .medium, color: .secondaryLabelColor)
     private let harnessSavedLabel = Views.label(12, weight: .medium, color: .secondaryLabelColor)
 
     private static let defaultRepoRoots = ["~/Desktop", "~/code", "~/work"]
@@ -34,8 +34,6 @@ final class SettingsController: NSObject, NSWindowDelegate {
     private var modelSelectors: [String] = []
     private var selectedHarnessId = ""
     private var selectedModelSelector = ""
-    private var initialRepoRootsString = ""
-    private var hadRepoRootsKey = false
     /// A model choice was sent and the daemon has not answered yet.
     private var awaitingChoice = false
 
@@ -105,12 +103,6 @@ final class SettingsController: NSObject, NSWindowDelegate {
         heading("Shortcut")
         section.addArrangedSubview(Views.row([shortcutLabel, recordButton, resetButton]))
         Views.add(shortcutStatus, to: section, width: width)
-        heading("Window")
-        newWindowCheckbox.target = self
-        newWindowCheckbox.action = #selector(newWindowChanged)
-        section.addArrangedSubview(newWindowCheckbox)
-        note("One window that grows into the conversation, drawn by Clip. It runs omp with your own setup and "
-            + "login. Off, Clip opens the terminal overlay.")
         heading("Chrome extension")
         if ClipVariant.isDev {
             note("The Chrome extension connects to the release Clip only. This build can't set it up or remove it.")
@@ -120,9 +112,21 @@ final class SettingsController: NSObject, NSWindowDelegate {
             section.addArrangedSubview(Views.row([installButton, removeButton]))
         }
         Views.add(companionStatus, to: section, width: width)
-        heading("Harness and model")
-        note("Harness and model for new sessions in the old window and the Chrome side panel. The new window uses "
-            + "omp's own settings. Only installed harnesses and approved providers are offered.")
+        heading("Local repositories")
+        note("Folders that hold your checkouts, separated by commas. Both Clip's window and the Chrome side panel "
+            + "look in them.")
+        repoRootsField.placeholderString = "~/Desktop, ~/code, ~/work"
+        repoRootsField.font = .systemFont(ofSize: 12)
+        repoRootsField.setAccessibilityLabel("Local repo roots")
+        Views.add(repoRootsField, to: section, width: width)
+        saveRootsButton = ActionButton("Save") { [weak self] in self?.saveRepoRoots() }
+        saveRootsButton.setAccessibilityLabel("Save local repositories")
+        section.addArrangedSubview(Views.row([saveRootsButton, rootsSavedLabel]))
+
+        heading("Chrome side panel: harness and model")
+        note("For new sessions in the side panel only. Only installed harnesses and approved providers are offered.")
+        note("Clip's window does not use these. It runs omp with your own omp settings and login, so page content "
+            + "goes to the model provider set up there.")
 
         harnessPopup.removeAllItems()
         harnessPopup.widthAnchor.constraint(equalToConstant: 160).isActive = true
@@ -134,12 +138,8 @@ final class SettingsController: NSObject, NSWindowDelegate {
         modelPopup.target = self
         modelPopup.action = #selector(modelChanged)
 
-        repoRootsField.placeholderString = "~/Desktop, ~/code, ~/work"
-        repoRootsField.font = .systemFont(ofSize: 12)
-        repoRootsField.widthAnchor.constraint(equalToConstant: width).isActive = true
-
-        saveHarnessButton = ActionButton("Save") { [weak self] in self?.saveHarnessConfig() }
-        saveHarnessButton.isPrimary = true
+        saveHarnessButton = ActionButton("Save") { [weak self] in self?.saveChoice() }
+        saveHarnessButton.setAccessibilityLabel("Save harness and model")
 
         let harnessLabel = Views.label(12, weight: .medium, color: .labelColor)
         harnessLabel.stringValue = "Harness:"
@@ -154,11 +154,6 @@ final class SettingsController: NSObject, NSWindowDelegate {
         Views.add(modelReasonLabel, to: section, width: width)
         modelReasonLabel.stringValue = ""
         modelReasonLabel.isHidden = true
-
-        let rootsLabel = Views.label(11.5, weight: .regular, color: .secondaryLabelColor)
-        rootsLabel.stringValue = "Local repo roots (comma-separated)"
-        section.addArrangedSubview(rootsLabel)
-        section.addArrangedSubview(repoRootsField)
 
         section.addArrangedSubview(Views.row([saveHarnessButton, harnessSavedLabel]))
 
@@ -182,14 +177,9 @@ final class SettingsController: NSObject, NSWindowDelegate {
         window.setContentSize(NSSize(width: column.frame.width + 40, height: column.fittingSize.height + 40))
     }
 
-    @objc private func newWindowChanged() {
-        UserDefaults.standard.set(newWindowCheckbox.state == .on, forKey: NewWindowSetting.key)
-        onWindowChanged()
-    }
-
     private func refresh() {
-        newWindowCheckbox.state = NewWindowSetting.isOn ? .on : .off
-        loadHarnessConfig()
+        loadRepoRoots()
+        rootsSavedLabel.stringValue = ""
         if let state = modelState {
             applyModelState(state)
         } else {
@@ -316,7 +306,6 @@ final class SettingsController: NSObject, NSWindowDelegate {
         let window = window ?? makeWindow()
         self.window = window
         if let state = modelState { applyModelState(state) }
-        newWindowCheckbox.state = .on
         repoRootsField.stringValue = Self.defaultRepoRoots.joined(separator: ", ")
         harnessSavedLabel.stringValue = ""
         display(shortcut: .standard, status: .registered, extensionSetUp: false)
@@ -327,134 +316,55 @@ final class SettingsController: NSObject, NSWindowDelegate {
         ClipPaths.stateDir.appendingPathComponent("config.json")
     }
 
-    private func loadHarnessConfig() {
+    private func loadRepoRoots() {
         var roots = Self.defaultRepoRoots
-        var hasRepoRootsKey = false
-
         if let data = try? Data(contentsOf: configFileURL),
-           let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
-            if dict["repoRoots"] != nil {
-                hasRepoRootsKey = true
-                if let rootList = dict["repoRoots"] as? [String], !rootList.isEmpty {
-                    roots = rootList
-                }
-            }
+           let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+           let saved = dict["repoRoots"] as? [String], !saved.isEmpty {
+            roots = saved
         }
-        let rootsString = roots.joined(separator: ", ")
-        repoRootsField.stringValue = rootsString
-        initialRepoRootsString = rootsString
-        hadRepoRootsKey = hasRepoRootsKey
+        repoRootsField.stringValue = roots.joined(separator: ", ")
     }
 
-    private func saveHarnessConfig() {
+    private func saveRepoRoots() {
         var dict: [String: Any] = [:]
         // Writing over a file we can't parse would drop approvedProviders and everything else in it.
         if FileManager.default.fileExists(atPath: configFileURL.path) {
             guard let data = try? Data(contentsOf: configFileURL),
                   let existing = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
             else {
-                harnessSavedLabel.stringValue = "Not saved: config.json is not valid JSON."
+                rootsSavedLabel.stringValue = "Not saved: config.json is not valid JSON."
                 return
             }
             dict = existing
         }
 
-        let rootsString = repoRootsField.stringValue
-        let roots = rootsString
-            .split(separator: ",")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+        let roots = repoRootsField.stringValue.split(separator: ",").map { String($0).trimmed }.filter { !$0.isEmpty }
         if roots.isEmpty {
             dict.removeValue(forKey: "repoRoots")
         } else {
             dict["repoRoots"] = roots
         }
-        let selectedHarness = selectedHarnessId.isEmpty ? harnessIds.first ?? "" : selectedHarnessId
-        let selectedModel = selectedModelSelector
-        if daemon == nil {
-            if !selectedHarness.isEmpty { dict["harness"] = selectedHarness }
-            if !selectedModel.isEmpty { dict["model"] = selectedModel }
-        }
         do {
             try FileManager.default.createDirectory(at: ClipPaths.stateDir, withIntermediateDirectories: true)
             let data = try JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys])
             try data.write(to: configFileURL, options: .atomic)
-            initialRepoRootsString = rootsString
-            hadRepoRootsKey = dict["repoRoots"] != nil
-            harnessSavedLabel.stringValue = "Saving…"
+            rootsSavedLabel.stringValue = "Saved"
         } catch {
-            harnessSavedLabel.stringValue = "Save failed"
-            return
-        }
-        if let daemon {
-            awaitingChoice = true
-            daemon.send(.setModelChoice(harness: selectedHarness.isEmpty ? nil : selectedHarness,
-                                        model: selectedModel.isEmpty ? nil : selectedModel)) { [weak self] ok in
-                if !ok { self?.choiceRejected("Save failed") }
-            }
-        } else {
-            harnessSavedLabel.stringValue = "Saved"
+            rootsSavedLabel.stringValue = "Save failed"
         }
     }
 
-    private static func formatArgs(_ args: [String]) -> String {
-        args.map { arg in
-            if arg.isEmpty || arg.contains(where: { $0.isWhitespace || $0 == "\"" || $0 == "'" || $0 == "\\" }) {
-                let escaped = arg
-                    .replacingOccurrences(of: "\\", with: "\\\\")
-                    .replacingOccurrences(of: "\"", with: "\\\"")
-                return "\"\(escaped)\""
-            }
-            return arg
-        }.joined(separator: " ")
-    }
-
-    private static func splitArgs(_ input: String) -> [String] {
-        var result: [String] = []
-        var current = ""
-        var inToken = false
-        var quote: Character?
-        var escaping = false
-
-        for ch in input {
-            if escaping {
-                current.append(ch)
-                inToken = true
-                escaping = false
-                continue
-            }
-            if let activeQuote = quote {
-                if activeQuote == "\"" && ch == "\\" {
-                    escaping = true
-                } else if ch == activeQuote {
-                    quote = nil
-                } else {
-                    current.append(ch)
-                }
-                inToken = true
-            } else {
-                if ch == "\\" {
-                    escaping = true
-                    inToken = true
-                } else if ch == "\"" || ch == "'" {
-                    quote = ch
-                    inToken = true
-                } else if ch.isWhitespace {
-                    if inToken {
-                        result.append(current)
-                        current = ""
-                        inToken = false
-                    }
-                } else {
-                    current.append(ch)
-                    inToken = true
-                }
-            }
+    private func saveChoice() {
+        guard let daemon else { return }
+        let harness = selectedHarnessId.isEmpty ? harnessIds.first ?? "" : selectedHarnessId
+        let model = selectedModelSelector
+        harnessSavedLabel.stringValue = "Saving…"
+        awaitingChoice = true
+        daemon.send(.setModelChoice(harness: harness.isEmpty ? nil : harness, model: model.isEmpty ? nil : model)) {
+            [weak self] ok in
+            if !ok { self?.choiceRejected("Save failed") }
         }
-        if inToken {
-            result.append(current)
-        }
-        return result
     }
 
     private func startRecording() {

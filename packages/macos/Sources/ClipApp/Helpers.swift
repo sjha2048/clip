@@ -125,3 +125,18 @@ enum Helpers {
         return (process.terminationStatus == 0, output)
     }
 }
+
+extension String {
+    var trimmed: String { trimmingCharacters(in: .whitespacesAndNewlines) }
+    var isBlank: Bool { allSatisfy(\.isWhitespace) }
+}
+
+/// Only web pages and the supported apps' deep links may be opened from daemon data.
+enum ReturnLink {
+    static func url(_ string: String?) -> URL? {
+        guard let string, let url = URL(string: string),
+              ["http", "https", "slack", "notion", "figma"].contains(url.scheme?.lowercased() ?? "")
+        else { return nil }
+        return url
+    }
+}

@@ -54,7 +54,7 @@ function setup() {
     GIT_COMMITTER_NAME: "Test User",
     GIT_COMMITTER_EMAIL: "test@example.com",
   };
-  const runtime = new TaskRuntime({ stateDir, harnessAdapters: new Map(), shellEnv });
+  const runtime = new TaskRuntime({ stateDir });
   runtimes.push(runtime);
 
   const git = (cwd: string, ...args: string[]): string => {
@@ -63,24 +63,25 @@ function setup() {
     return res.stdout.toString().trim();
   };
 
-  /** A checkout of acme/demo-repo on main, with PR 42 one commit ahead on a local bare remote. */
-  const prRepo = () => {
-    const remote = path.join(root, "remote.git");
-    const checkout = path.join(repos, "demo-repo");
+  /** A checkout of the repository on main, with PR 42 one commit ahead on a local bare remote. */
+  const prRepo = (slug = "acme/demo-repo") => {
+    const name = slug.replace("/", "_");
+    const remote = path.join(root, `${name}.git`);
+    const checkout = path.join(repos, name);
     fs.mkdirSync(remote);
     fs.mkdirSync(checkout);
     git(remote, "init", "--bare", "-b", "main");
     git(checkout, "init", "-b", "main");
     // The GitHub address makes the checkout match the page; git itself goes to the local remote.
-    git(checkout, "remote", "add", "origin", "https://github.com/acme/demo-repo.git");
-    git(checkout, "config", `url.${remote}.insteadOf`, "https://github.com/acme/demo-repo.git");
+    git(checkout, "remote", "add", "origin", `https://github.com/${slug}.git`);
+    git(checkout, "config", `url.${remote}.insteadOf`, `https://github.com/${slug}.git`);
     fs.writeFileSync(path.join(checkout, "app.ts"), "export const v = 1;\n");
     git(checkout, "add", "app.ts");
     git(checkout, "commit", "-m", "initial");
     git(checkout, "push", "-u", "origin", "main");
     const base = git(checkout, "rev-parse", "HEAD");
 
-    const author = path.join(root, "author");
+    const author = path.join(root, `${name}-author`);
     git(root, "clone", remote, author);
     git(author, "checkout", "-b", "feature");
     const advance = (content: string) => {
@@ -93,8 +94,9 @@ function setup() {
     return { remote, checkout, base, head, advance };
   };
 
-  const visit = async (url: string, title: string, text = "Page body"): Promise<Page> => {
-    const { task, snapshot } = await runtime.invoke(crypto.randomUUID(), { url, title, text });
+  const visit = async (url: string, title: string, text = "Page body", profile?: string): Promise<Page> => {
+    const scope = profile ? { profile } : undefined;
+    const { task, snapshot } = await runtime.invoke(crypto.randomUUID(), { url, title, text, scope });
     return { task, snapshot: snapshot! };
   };
 
@@ -320,6 +322,20 @@ describe("prepareWorkspace", () => {
     expect(visible).not.toContain(PR_URL);
   });
 
+  test("page text the terminal overlay left for a removed page is deleted before an agent starts there", async () => {
+    const { stateDir, runtime, visit, prepare } = setup();
+    const page = await visit(NOTION_URL, "Launch plan");
+    runtime.revokeSource(page.task.scopedKey);
+    // Removed by a version that left the file behind.
+    const folder = workspaceDir(keyToSessionId(page.task.taskId), stateDir);
+    fs.mkdirSync(folder, { recursive: true });
+    fs.writeFileSync(path.join(folder, "context.md"), "Page text");
+
+    expect((await prepare(page)).cwd).toBe(folder);
+
+    expect(fs.existsSync(path.join(folder, "context.md"))).toBe(false);
+  });
+
   test("a capture without page content leaves the context file as it was", async () => {
     const { stateDir, shellEnv, runtime, visit, prepare } = setup();
     const page = await visit(NOTION_URL, "Launch plan", "The full page");
@@ -336,5 +352,121 @@ describe("prepareWorkspace", () => {
     });
 
     expect(fs.readFileSync(first.env.CLIP_CONTEXT_FILE!, "utf8")).toContain("The full page");
+  });
+
+  test("a kept worktree follows the PR head, and the agent is told when it cannot", async () => {
+    const { git, prRepo, visit, prepare } = setup();
+    const repo = prRepo();
+    const page = await visit(PR_URL, "Fix race condition");
+    const first = await prepare(page);
+
+    const next = repo.advance("export const v = 3;\n");
+    expect(git((await prepare(page)).cwd, "rev-parse", "HEAD")).toBe(next);
+
+    fs.writeFileSync(path.join(first.cwd, "app.ts"), "local edit\n");
+    repo.advance("export const v = 4;\n");
+    const dirty = await prepare(page);
+    expect(git(dirty.cwd, "rev-parse", "HEAD")).toBe(next);
+    expect(dirty.context.text).toContain("not at the PR head");
+
+    fs.renameSync(repo.remote, `${repo.remote}.unreachable`);
+    const offline = await prepare(page);
+    expect(offline.cwd).toBe(first.cwd);
+    expect(offline.context.text).toContain("may be stale");
+    expect(fs.readFileSync(path.join(first.cwd, "app.ts"), "utf8")).toBe("local edit\n");
+  });
+
+  test("a PR of one browser profile gets the worktree its side panel uses", async () => {
+    const { stateDir, prRepo, visit, prepare } = setup();
+    prRepo();
+    const page = await visit(PR_URL, "Fix race condition", "Page body", "work");
+    expect(page.task.scopedKey).toStartWith("p=work|");
+
+    const workspace = await prepare(page);
+
+    expect(workspace.cwd).toBe(prWorktreePath(artifactDirId(page.task.scopedKey), stateDir));
+  });
+
+  test("PR keys that sanitize to the same name get separate worktrees", async () => {
+    const { git, prRepo, visit, prepare } = setup();
+    const first = prRepo("acme/web-app");
+    const second = prRepo("acme-web/app");
+    const a = await visit("https://github.com/acme/web-app/pull/42", "A");
+    const b = await visit("https://github.com/acme-web/app/pull/42", "B");
+    expect(artifactDirId(a.task.scopedKey)).toBe(artifactDirId(b.task.scopedKey));
+
+    const inA = await prepare(a);
+    const inB = await prepare(b);
+
+    expect(inB.cwd).not.toBe(inA.cwd);
+    expect(inA.env.CLIP_WORKTREE_ID).toBe(path.basename(inA.cwd));
+    expect(inB.env.CLIP_WORKTREE_ID).toBe(path.basename(inB.cwd));
+    const commonDir = (cwd: string) => fs.realpathSync(path.resolve(cwd, git(cwd, "rev-parse", "--git-common-dir")));
+    expect(commonDir(inA.cwd)).toBe(commonDir(first.checkout));
+    expect(commonDir(inB.cwd)).toBe(commonDir(second.checkout));
+  });
+
+  test("git runs with the login shell's environment", async () => {
+    const { root, shellEnv, prRepo, visit, prepare } = setup();
+    prRepo();
+    const page = await visit(PR_URL, "Fix race condition");
+    const bin = path.join(root, "shim");
+    const log = path.join(root, "git-env.log");
+    fs.mkdirSync(bin);
+    fs.writeFileSync(
+      path.join(bin, "git"),
+      `#!/bin/sh\necho "\${SSH_AUTH_SOCK:-missing}" >> "${log}"\nexec "${Bun.which("git")}" "$@"\n`,
+      { mode: 0o755 },
+    );
+    Object.assign(shellEnv, { PATH: `${bin}${path.delimiter}${shellEnv.PATH}`, SSH_AUTH_SOCK: "/clip-test.sock" });
+
+    await prepare(page);
+
+    expect([...new Set(fs.readFileSync(log, "utf8").trim().split("\n"))]).toEqual(["/clip-test.sock"]);
+  });
+
+  test("stopping while the PR head is being fetched ends the fetch and leaves no worktree", async () => {
+    const { root, stateDir, runtime, shellEnv, prRepo, visit } = setup();
+    prRepo();
+    const page = await visit(PR_URL, "Fix race condition");
+    const bin = path.join(root, "shim");
+    const started = path.join(root, "fetch-started");
+    fs.mkdirSync(bin);
+    fs.writeFileSync(
+      path.join(bin, "git"),
+      `#!/bin/sh\ncase " $* " in *" fetch "*) : > "${started}"; exec sleep 60;; esac\nexec "${Bun.which("git")}" "$@"\n`,
+      { mode: 0o755 },
+    );
+    Object.assign(shellEnv, { PATH: `${bin}${path.delimiter}${shellEnv.PATH}` });
+    const stop = new AbortController();
+    const watcher = fs.watch(root, () => {
+      if (fs.existsSync(started)) stop.abort();
+    });
+
+    try {
+      await expect(
+        prepareWorkspace({ stateDir, store: runtime.store, ...page, shellEnv, signal: stop.signal }),
+      ).rejects.toThrow(/abort/i);
+    } finally {
+      watcher.close();
+    }
+    expect(fs.existsSync(prWorktreePath(artifactDirId(page.task.scopedKey), stateDir))).toBe(false);
+  });
+
+  test("memory includes what only the side panel saved for the item", async () => {
+    const { stateDir, runtime, visit, prepare } = setup();
+    const page = await visit(NOTION_URL, "Launch plan");
+    const sideId = artifactDirId(page.task.scopedKey);
+    expect(sideId).not.toBe(page.task.memoryId);
+    const side = ensureArtifactMemory(stateDir, sideId, page.task.scopedKey, page.task.label);
+    appendMemoryEntry(side, "notes", "Side panel only note about cache headers");
+    runtime.recordDecision(page.task.taskId, { text: "Use the cached index", status: "confirmed" });
+
+    const workspace = await prepare({ ...page, task: runtime.store.getTask(page.task.taskId)! });
+
+    const view = fs.readFileSync(workspace.env.CLIP_MEMORY_FILE!, "utf8");
+    expect(view).toContain("Use the cached index");
+    expect(view).toContain("Side panel only note about cache headers");
+    expect(workspace.context.text).toContain("Use the cached index");
   });
 });

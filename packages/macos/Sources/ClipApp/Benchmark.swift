@@ -4,6 +4,11 @@ import AppKit
 /// through the normal event path to count dropped keystrokes. Prints one JSON object.
 @MainActor
 final class WarmBenchmark {
+    /// The window's requests go nowhere: there is no daemon to measure.
+    private final class NoDaemon: DaemonSending {
+        func send(_ message: ClientMessage, completion: (@MainActor @Sendable (Bool) -> Void)?) {}
+    }
+
     private struct Report: Encodable {
         let count: Int
         let p50Ms: Double
@@ -17,11 +22,13 @@ final class WarmBenchmark {
 
     private static let probe: [(character: String, keyCode: UInt16)] = [("c", 8), ("l", 37), ("i", 34), ("p", 35)]
 
-    private let panel: PanelController
+    private let window = ConversationController(daemon: NoDaemon())
+    private var prompt: PromptTextView { window.view.promptView }
     private let iterations: Int
 
-    init(panel: PanelController, iterations: Int) {
-        self.panel = panel
+    init(iterations: Int) {
+        // Opening reads no browser tab.
+        window.fixtureSource = ("Benchmark", .notBrowser)
         self.iterations = iterations
     }
 
@@ -41,7 +48,7 @@ final class WarmBenchmark {
         }
         guard samples.count == iterations else {
             FileHandle.standardError.write(Data(
-                "clip: the panel got keyboard focus in only \(samples.count) of \(iterations) invocations\n".utf8))
+                "clip: the window got keyboard focus in only \(samples.count) of \(iterations) invocations\n".utf8))
             exit(1)
         }
         samples.sort()
@@ -66,16 +73,16 @@ final class WarmBenchmark {
 
     private func invoke() async -> (milliseconds: Double, lost: Int)? {
         let received = DispatchTime.now()
-        panel.present()
-        panel.panel.displayIfNeeded()
+        window.present()
+        window.panel.displayIfNeeded()
         CATransaction.flush()
         var polls = 0
-        while !panel.isInputReady, polls < 500 {
+        while !isInputReady, polls < 500 {
             try? await Task.sleep(for: .milliseconds(1))
             polls += 1
         }
-        guard panel.isInputReady else {
-            panel.hide(restoreFocus: true)
+        guard isInputReady else {
+            window.hide(restoreFocus: true)
             return nil
         }
         let elapsed = DispatchTime.now().uptimeNanoseconds - received.uptimeNanoseconds
@@ -83,7 +90,7 @@ final class WarmBenchmark {
         for key in Self.probe {
             guard let event = NSEvent.keyEvent(
                 with: .keyDown, location: .zero, modifierFlags: [],
-                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.panel.windowNumber,
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.panel.windowNumber,
                 context: nil, characters: key.character, charactersIgnoringModifiers: key.character,
                 isARepeat: false, keyCode: key.keyCode)
             else { continue }
@@ -91,14 +98,18 @@ final class WarmBenchmark {
         }
         // Wait for the text itself: on a busy Mac a fixed delay reports late keys as lost.
         var waits = 0
-        while panel.textView.string.count < Self.probe.count, waits < 1_000 {
+        while prompt.string.count < Self.probe.count, waits < 1_000 {
             try? await Task.sleep(for: .milliseconds(1))
             waits += 1
         }
-        let matched = zip(panel.textView.string, Self.probe).count { String($0.0) == $0.1.character }
-        panel.hide(restoreFocus: true)
+        let matched = zip(prompt.string, Self.probe).count { String($0.0) == $0.1.character }
+        window.hide(restoreFocus: true)
         try? await Task.sleep(for: .milliseconds(40))
         return ((Double(elapsed) / 1_000).rounded() / 1_000, Self.probe.count - matched)
+    }
+
+    private var isInputReady: Bool {
+        window.panel.isKeyWindow && window.panel.firstResponder === prompt && prompt.isEditable
     }
 
     private static func machine() -> String {

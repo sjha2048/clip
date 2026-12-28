@@ -1,9 +1,7 @@
 import { Database } from "bun:sqlite";
-import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
-  keyToSessionId,
   type ClipNotification,
   type ConversationStatus,
   type DecisionRecord,
@@ -77,7 +75,6 @@ function toConversationRow(row: ConversationDbRow): ConversationRow {
 export interface FactualEventRecord {
   id: number;
   taskId: string;
-  runId?: string;
   kind: string;
   summary: string;
   payload?: Record<string, unknown>;
@@ -294,11 +291,6 @@ export class ClipStore {
       .run(taskId, text.reviewed ?? null, text.observed ?? null);
   }
 
-  /** Run several writes as one: all of them happen or none do. */
-  transaction(work: () => void): void {
-    this.db.transaction(work)();
-  }
-
   listTasks(limit = 200): DurableTask[] {
     const rows = this.db
       .prepare("SELECT data FROM tasks ORDER BY updated_at DESC LIMIT ?")
@@ -307,73 +299,12 @@ export class ClipStore {
   }
 
   // ---- Runs ----
-
-  upsertRun(run: TaskRun): void {
-    const stmt = this.db.prepare(`
-      INSERT INTO runs (run_id, task_id, submission_id, status, updated_at, data)
-      VALUES (?, ?, ?, ?, ?, ?)
-      ON CONFLICT(run_id) DO UPDATE SET
-        status = excluded.status,
-        updated_at = excluded.updated_at,
-        data = excluded.data
-    `);
-    stmt.run(
-      run.runId,
-      run.taskId,
-      run.submissionId,
-      run.status,
-      run.settledAt ?? run.startedAt ?? run.createdAt,
-      JSON.stringify(run),
-    );
-  }
-
-  getRun(runId: string): TaskRun | null {
-    const row = this.db
-      .prepare("SELECT data FROM runs WHERE run_id = ?")
-      .get(runId) as { data: string } | null;
-    return row ? (JSON.parse(row.data) as TaskRun) : null;
-  }
-
-  getRunIdBySubmission(submissionId: string): string | undefined {
-    const row = this.db
-      .prepare("SELECT run_id FROM submissions WHERE submission_id = ?")
-      .get(submissionId) as { run_id: string } | null;
-    return row?.run_id;
-  }
-
-  /** Persist a submission together with the run that will carry it. */
-  recordSubmission(submissionId: string, run: TaskRun): void {
-    this.db.transaction(() => {
-      this.db
-        .prepare("INSERT OR REPLACE INTO submissions (submission_id, run_id, created_at) VALUES (?, ?, ?)")
-        .run(submissionId, run.runId, Date.now());
-      this.upsertRun(run);
-    })();
-  }
-
-  forgetSubmission(submissionId: string): void {
-    this.db.prepare("DELETE FROM submissions WHERE submission_id = ?").run(submissionId);
-  }
+  // Rows written by the background runs of earlier versions. Only read.
 
   listRunsForTask(taskId: string): TaskRun[] {
     const rows = this.db
       .prepare("SELECT data FROM runs WHERE task_id = ? ORDER BY updated_at DESC")
       .all(taskId) as Array<{ data: string }>;
-    return rows.map((r) => JSON.parse(r.data) as TaskRun);
-  }
-
-  /** Every unfinished run, however old. */
-  listOpenRuns(): TaskRun[] {
-    const rows = this.db
-      .prepare("SELECT data FROM runs WHERE status IN ('queued', 'starting', 'running', 'needs_input') ORDER BY updated_at DESC")
-      .all() as Array<{ data: string }>;
-    return rows.map((r) => JSON.parse(r.data) as TaskRun);
-  }
-
-  listFinishedRuns(limit: number): TaskRun[] {
-    const rows = this.db
-      .prepare("SELECT data FROM runs WHERE status IN ('completed', 'failed', 'unknown') ORDER BY updated_at DESC LIMIT ?")
-      .all(limit) as Array<{ data: string }>;
     return rows.map((r) => JSON.parse(r.data) as TaskRun);
   }
 
@@ -383,51 +314,6 @@ export class ClipStore {
       .prepare("SELECT DISTINCT task_id FROM notifications WHERE acted = 0 AND json_extract(data, '$.kind') = 'approval'")
       .all() as Array<{ task_id: string }>;
     return rows.map((r) => r.task_id);
-  }
-
-  /**
-   * Close runs whose process died with a previous daemon. Their side effects cannot be known, so
-   * they become "unknown" and nothing is replayed.
-   */
-  reconcileInterruptedRuns(): TaskRun[] {
-    const rows = this.db
-      .prepare(
-        "SELECT data FROM runs WHERE status IN ('queued', 'starting', 'running', 'needs_input')",
-      )
-      .all() as Array<{ data: string }>;
-
-    const reconciled: TaskRun[] = [];
-    const now = Date.now();
-
-    for (const row of rows) {
-      const run = JSON.parse(row.data) as TaskRun;
-      const waiting = run.pendingRequest?.status === "pending";
-      run.status = "unknown";
-      run.settledAt = now;
-      run.error = waiting
-        ? "Clip restarted while this run was waiting for your answer. The request can no longer be answered and nothing was repeated."
-        : run.acknowledged
-          ? "Clip restarted while this run was working. Check what it finished before asking again; nothing was repeated."
-          : "Clip restarted before the agent confirmed this prompt. It may not have started; nothing was repeated.";
-      for (const request of [run.pendingRequest, ...(run.queuedRequests ?? [])]) {
-        if (request?.status === "pending") request.status = "expired";
-      }
-      run.events.push({ seq: run.events.length + 1, type: "reconciled", message: run.error, timestamp: now });
-
-      this.upsertRun(run);
-      this.recordEvent(run.taskId, "run_reconciled", run.error, { status: run.status }, run.runId);
-
-      const task = this.getTask(run.taskId);
-      if (task && task.activeRunId === run.runId) {
-        task.activeRunId = undefined;
-        task.updatedAt = now;
-        this.upsertTask(task);
-      }
-
-      reconciled.push(run);
-    }
-
-    return reconciled;
   }
 
   // ---- Conversations ----
@@ -579,8 +465,8 @@ export class ClipStore {
 
   upsertNotification(notification: ClipNotification): void {
     const stmt = this.db.prepare(`
-      INSERT INTO notifications (id, task_id, run_id, acted, read, created_at, data)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO notifications (id, task_id, acted, read, created_at, data)
+      VALUES (?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         acted = excluded.acted,
         read = excluded.read,
@@ -589,7 +475,6 @@ export class ClipStore {
     stmt.run(
       notification.id,
       notification.taskId,
-      notification.runId ?? null,
       notification.acted ? 1 : 0,
       notification.read ? 1 : 0,
       notification.createdAt,
@@ -604,9 +489,12 @@ export class ClipStore {
     return row ? (JSON.parse(row.data) as ClipNotification) : null;
   }
 
-  listNotifications(limit = 50): ClipNotification[] {
+  /** Earlier versions also stored run notifications, which have nothing left to open. */
+  listApprovalNotifications(limit: number): ClipNotification[] {
     const rows = this.db
-      .prepare("SELECT data FROM notifications ORDER BY created_at DESC LIMIT ?")
+      .prepare(
+        "SELECT data FROM notifications WHERE json_extract(data, '$.kind') = 'approval' ORDER BY created_at DESC LIMIT ?",
+      )
       .all(limit) as Array<{ data: string }>;
     return rows.map((r) => JSON.parse(r.data) as ClipNotification);
   }
@@ -626,7 +514,6 @@ export class ClipStore {
       const touched = this.tasksTouching(key);
       for (const task of touched) {
         task.sessionTainted = true;
-        task.ptySessionKey = keyToSessionId(`${task.taskId}-${crypto.randomBytes(3).toString("hex")}`);
         // Also rebuilds this task's search rows without the revoked content.
         this.upsertTask(task);
       }
@@ -707,37 +594,23 @@ export class ClipStore {
 
   // ---- Factual Events ----
 
-  recordEvent(
-    taskId: string,
-    kind: string,
-    summary: string,
-    payload?: Record<string, unknown>,
-    runId?: string,
-  ): void {
+  recordEvent(taskId: string, kind: string, summary: string, payload?: Record<string, unknown>): void {
     this.db
       .prepare(
-        `INSERT INTO factual_events (task_id, run_id, kind, summary, payload, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO factual_events (task_id, kind, summary, payload, created_at)
+         VALUES (?, ?, ?, ?, ?)`,
       )
-      .run(
-        taskId,
-        runId ?? null,
-        kind,
-        summary,
-        payload ? JSON.stringify(payload) : null,
-        Date.now(),
-      );
+      .run(taskId, kind, summary, payload ? JSON.stringify(payload) : null, Date.now());
   }
 
   listEvents(taskId: string, limit = 50): FactualEventRecord[] {
     const rows = this.db
       .prepare(
-        "SELECT id, task_id, run_id, kind, summary, payload, created_at FROM factual_events WHERE task_id = ? ORDER BY id DESC LIMIT ?",
+        "SELECT id, task_id, kind, summary, payload, created_at FROM factual_events WHERE task_id = ? ORDER BY id DESC LIMIT ?",
       )
       .all(taskId, limit) as Array<{
       id: number;
       task_id: string;
-      run_id: string | null;
       kind: string;
       summary: string;
       payload: string | null;
@@ -746,7 +619,6 @@ export class ClipStore {
     return rows.map((r) => ({
       id: r.id,
       taskId: r.task_id,
-      runId: r.run_id ?? undefined,
       kind: r.kind,
       summary: r.summary,
       payload: r.payload ? (JSON.parse(r.payload) as Record<string, unknown>) : undefined,

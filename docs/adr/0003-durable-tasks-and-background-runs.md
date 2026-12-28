@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted. Extends ADR 0001, which still describes the Chrome side panel.
+Accepted. Extends ADR 0001, which still describes the Chrome side panel. [ADR 0005](0005-one-window-over-acp.md) replaced background runs, so the decisions about runs no longer apply.
 
 ## Context
 
