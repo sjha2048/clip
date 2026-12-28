@@ -64,6 +64,10 @@
   box-sizing: border-box;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 html,
 body {
   margin: 0;
@@ -125,10 +129,6 @@ body {
   color: var(--fg-muted);
   font-size: 11px;
   font-weight: 500;
-}
-
-.status[hidden] {
-  display: none;
 }
 
 .status-dot {
@@ -246,10 +246,6 @@ body {
   color: var(--fg);
 }
 
-.select[hidden] {
-  display: none;
-}
-
 .select-repo,
 .select-ws {
   max-width: 96px;
@@ -264,10 +260,6 @@ body {
   padding: 8px 12px;
   background: var(--bg-bar);
   border-bottom: 1px solid var(--border);
-}
-
-.ws-create[hidden] {
-  display: none;
 }
 
 .ws-input {
@@ -303,10 +295,6 @@ body {
   border-bottom: 1px solid var(--border);
   box-shadow: inset 2px 0 0 var(--fg);
   font-size: 12px;
-}
-
-.approval-bar[hidden] {
-  display: none;
 }
 
 .approval-header {
@@ -353,10 +341,6 @@ body {
   word-break: break-word;
 }
 
-.approval-preview[hidden] {
-  display: none;
-}
-
 .approval-actions {
   display: flex;
   align-items: center;
@@ -370,10 +354,6 @@ body {
   background: var(--bg-bar);
   border-bottom: 1px solid var(--border);
   font-size: 12px;
-}
-
-.threads-drawer[hidden] {
-  display: none;
 }
 
 .threads-header {
@@ -407,10 +387,6 @@ body {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.wt-status[hidden] {
-  display: none;
 }
 
 .threads-header-actions {
@@ -533,10 +509,6 @@ body {
   cursor: default;
 }
 
-.btn[hidden] {
-  display: none;
-}
-
 .btn-icon {
   width: 24px;
   padding: 0;
@@ -583,10 +555,6 @@ body {
   color: var(--banner-fg);
   font-size: 12px;
   line-height: 1.45;
-}
-
-.banner[hidden] {
-  display: none;
 }
 
 .banner-body {
