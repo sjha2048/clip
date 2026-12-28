@@ -10,7 +10,7 @@ import {
 } from "@clip/shared";
 import { enqueueApproval, loadApprovals, taskApprovalKey } from "./approvals.ts";
 import { installHost, parseInstallHostArgs, uninstallHost } from "./install-host.ts";
-import { fetchPrThreads } from "./github.ts";
+import { fetchPrHeadSha, fetchPrThreads } from "./github.ts";
 import { artifactDirId, keyProfile, linkedKey, siblingKey } from "./identity.ts";
 import { recallView } from "./recall.ts";
 import { ClipStore, REVOKED_PAGE } from "./store.ts";
@@ -76,8 +76,9 @@ Usage:
   clip pr worktree [status|create|remove]          Manage throwaway git worktree for this PR
   clip draft reply --comment-id <id> [--thread-id <gid>] [--resolve] --body <text>
                                                    Queue a PR thread reply for user approval
-  clip draft comment [--path <f> --line <n>] --body <text>
+  clip draft comment [--path <f> --line <n> [--commit <sha>]] --body <text>
                                                    Queue a PR comment for user approval
+                                                   (--commit defaults to the PR's head)
   clip draft push [--branch <name>]                Queue a git push from this worktree for approval
   clip approvals                                   List pending/decided outbound approvals
   clip revoke <page-url>                           Stop using a page's saved content in any task
@@ -628,15 +629,34 @@ export async function main(args: string[]): Promise<void> {
         const body = getFlag(args, "--body")?.trim();
         const filePath = getFlag(args, "--path");
         const rawLine = getFlag(args, "--line");
-        const line = rawLine ? Number.parseInt(rawLine, 10) : undefined;
-        const commitSha = getFlag(args, "--commit");
-        if (!body) {
+        let commitSha = getFlag(args, "--commit");
+        const hasCommit = args.includes("--commit");
+        const inline = hasCommit || args.includes("--path") || args.includes("--line");
+        if (
+          !body ||
+          (inline && (!filePath || !/^[1-9]\d*$/.test(rawLine ?? ""))) ||
+          (hasCommit && !commitSha)
+        ) {
           console.error(
-            "Usage: clip draft comment [--path <file> --line <n> --commit <sha>] --body <text>",
+            "Usage: clip draft comment [--path <file> --line <n> [--commit <sha>]] --body <text>\n" +
+              "--commit defaults to the PR's head.",
           );
           process.exit(2);
         }
-        const loc = filePath ? `${filePath}${line ? `:${line}` : ""}` : `${pr.repo}#${pr.number}`;
+        const line = inline ? Number(rawLine) : undefined;
+        if (inline && !commitSha) {
+          // Pinned now: the line number refers to the head as it is when drafting.
+          try {
+            commitSha = fetchPrHeadSha(
+              { host: pr.host, owner: pr.owner, repo: pr.repo },
+              pr.number,
+            );
+          } catch (err) {
+            console.error(err instanceof Error ? err.message : String(err));
+            process.exit(1);
+          }
+        }
+        const loc = inline ? `${filePath}:${line}` : `${pr.repo}#${pr.number}`;
         const item = enqueueApproval(stateDir, {
           key: approvalKey,
           taskId,
