@@ -112,7 +112,7 @@
       <section class="scene scene-memory" data-scene="memory" aria-labelledby="h-memory">
         <div class="head">
           <h2 id="h-memory">Come back to the PR next week</h2>
-          <p>Clip lists the page’s earlier sessions and what changed since. A note saved with <code>clip memory add notes</code> reaches the next session you start there.</p>
+          <p>Clip lists the page’s earlier sessions and what changed since. When a session runs <code>clip memory add decisions</code>, the window asks “Save this decision?”. Once you save it, the next session you start there has it.</p>
         </div>
         <div class="player">
           <div class="screen">
@@ -145,19 +145,19 @@
         </table>
       </div>
       <figure class="still still-pr">
-        <img src="media/page-pr.webp" width="1200" height="750" loading="lazy" alt="Clip’s compact bar over a GitHub pull request">
+        <img src="media/page-pr.webp" width="1200" height="750" loading="lazy" alt="The Clip window open over a GitHub pull request">
         <figcaption>Pull request</figcaption>
       </figure>
       <figure class="still">
-        <img src="media/page-actions.webp" width="1200" height="750" loading="lazy" alt="Clip’s compact bar over a GitHub Actions run">
+        <img src="media/page-actions.webp" width="1200" height="750" loading="lazy" alt="The Clip window open over a GitHub Actions run">
         <figcaption>Actions run</figcaption>
       </figure>
       <figure class="still">
-        <img src="media/page-repo.webp" width="1200" height="750" loading="lazy" alt="Clip’s compact bar over a GitHub repository">
+        <img src="media/page-repo.webp" width="1200" height="750" loading="lazy" alt="The Clip window open over a GitHub repository">
         <figcaption>Repository</figcaption>
       </figure>
       <figure class="still">
-        <img src="media/page-web.webp" width="1200" height="750" loading="lazy" alt="Clip’s compact bar over a documentation page">
+        <img src="media/page-web.webp" width="1200" height="750" loading="lazy" alt="The Clip window open over a documentation page">
         <figcaption>Docs page</figcaption>
       </figure>
     </section>
@@ -172,7 +172,7 @@
             <tr><th scope="row"><kbd>⌘1</kbd> to <kbd>⌘4</kbd></th><td>Answer an approval</td></tr>
             <tr><th scope="row"><kbd>⌘.</kbd></th><td>Stop the current turn</td></tr>
             <tr><th scope="row"><kbd>⌘N</kbd></th><td>New session on this page</td></tr>
-            <tr><th scope="row"><kbd>⌘K</kbd></th><td>All sessions</td></tr>
+            <tr><th scope="row"><kbd>⌘K</kbd></th><td>Sessions on this page, and running ones on other pages</td></tr>
             <tr><th scope="row"><kbd>⌘T</kbd></th><td>Open the session in your terminal app</td></tr>
             <tr><th scope="row"><kbd>Esc</kbd></th><td>Hide, the session keeps running</td></tr>
           </tbody>
@@ -180,7 +180,7 @@
       </section>
       <section class="access" aria-labelledby="h-access">
         <h2 id="h-access">What Clip can see and do</h2>
-        <p>By itself, Clip reads the address and title of the current tab, and only when you open it. Private windows are skipped.</p>
+        <p>By itself, Clip reads the address and title of the current tab, and only when you open it. Private windows are skipped in Chrome, Brave, Edge and other Chromium browsers, but not in Safari or Arc.</p>
         <p>Clip has no account, API key or model of its own. It runs omp with your own settings and login, so page content goes to the model provider you set up there.</p>
         <p>Memory and settings are stored in <code>~/.clip</code>; omp keeps the conversations. Clip does not sandbox the agent: it can do whatever omp allows.</p>
       </section>
@@ -212,15 +212,24 @@
 
   <dialog class="bar" aria-label="Clip: choose a recording">
     <div class="panel" tabindex="-1">
-      <div class="bar-head"><strong>Web</strong> <span>Clip</span></div>
-      <input type="text" role="combobox" aria-label="Prompt" aria-expanded="true" aria-controls="bar-list" aria-autocomplete="list" placeholder="Ask about this page…" autocomplete="off" autocapitalize="off" spellcheck="false">
-      <ul id="bar-list" role="listbox" aria-label="Recordings">
-        <li role="option" id="opt-review" data-pick="review">Review a pull request</li>
-        <li role="option" id="opt-fix" data-pick="fix">Fix a finding in a worktree</li>
-        <li role="option" id="opt-background" data-pick="background">Leave a task running and open another PR</li>
-        <li role="option" id="opt-memory" data-pick="memory">Ask a new session about a saved note</li>
-      </ul>
-      <p class="bar-status"><span class="bar-enter">↩ Watch recording</span> <span>Esc Dismiss</span></p>
+      <div class="bar-title">
+        <span class="bar-lights" aria-hidden="true"><i></i><i></i><i></i></span>
+        <strong>useclip.straystream.com</strong>
+      </div>
+      <label class="bar-prompt">
+        <span aria-hidden="true">❯</span>
+        <input type="text" role="combobox" aria-label="Filter recordings" aria-expanded="true" aria-controls="bar-list" aria-autocomplete="list" placeholder="Filter recordings…" autocomplete="off" autocapitalize="off" spellcheck="false">
+      </label>
+      <div class="bar-list">
+        <p aria-hidden="true">On this page</p>
+        <ul id="bar-list" role="listbox" aria-label="Recordings">
+          <li role="option" id="opt-review" data-pick="review">Review a pull request</li>
+          <li role="option" id="opt-fix" data-pick="fix">Fix a finding in a worktree</li>
+          <li role="option" id="opt-background" data-pick="background">Leave a task running and open another PR</li>
+          <li role="option" id="opt-memory" data-pick="memory">Ask a new session about a saved decision</li>
+        </ul>
+      </div>
+      <p class="bar-status"><span class="bar-enter">⏎ Watch recording · ↑↓ Choose</span> <span class="bar-hide">Esc Hide</span></p>
     </div>
   </dialog>
 </body>

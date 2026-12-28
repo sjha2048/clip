@@ -1,28 +1,32 @@
 {
-  "duration": 18.97,
+  "duration": 25.1,
   "steps": [
     {
       "t": 0.0,
-      "label": "Later: ⌥Space on the same PR"
+      "label": "Press ⌥Space and record a decision"
     },
     {
-      "t": 1.9,
-      "label": "Ask a brand-new session"
+      "t": 9.37,
+      "label": "Save the proposed decision"
     },
     {
-      "t": 6.13,
-      "label": "It reads the saved note"
+      "t": 15.1,
+      "label": "Reopen the page: the earlier session is listed"
     },
     {
-      "t": 14.17,
-      "label": "It answers from that note"
+      "t": 16.43,
+      "label": "⌘N starts a new session"
+    },
+    {
+      "t": 21.13,
+      "label": "It answers from the saved decision"
     }
   ],
   "source": {
-    "url": "https://github.com/sjha2048/clip/pull/11",
+    "url": "https://github.com/sjha2048/clip/pull/11/files",
     "model": "anthropic/claude-sonnet-5-6",
-    "realSeconds": 17
+    "realSeconds": 31
   },
-  "overlayAt": 5.0,
-  "prompt": "Where should Home and End key handling go in the model picker? Answer briefly."
+  "overlayAt": 5.53,
+  "prompt": "Where should Home and End be handled in the model picker? One or two sentences."
 }

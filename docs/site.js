@@ -219,7 +219,7 @@ for (const image of document.querySelectorAll(".still img")) {
   else image.addEventListener("error", blank, { once: true });
 }
 
-// ⌥Space opens a replica of Clip's compact bar.
+// ⌥Space opens a replica of Clip's window.
 const bar = document.querySelector(".bar");
 const panel = bar.querySelector(".panel");
 const input = bar.querySelector("input");
