@@ -62,7 +62,7 @@ export function ompConfiguredProviderIds(env: Record<string, string>): string[] 
   return ids;
 }
 
-export function ompDisabledProviders(
+function ompDisabledProviders(
   providers: readonly ApprovedProvider[],
   env: Record<string, string>,
 ): string[] {

@@ -8,7 +8,7 @@ const GUARD_VERSION = 1;
 
 export type GuardHarness = "omp" | "pi";
 
-export interface GuardSpec {
+interface GuardSpec {
   harness: GuardHarness;
   providers: ApprovedProvider[];
 }
@@ -96,7 +96,7 @@ function runSelfTest(check) {
 `;
 }
 
-export function buildPiGuardSource(spec: GuardSpec): string {
+function buildPiGuardSource(spec: GuardSpec): string {
   const prelude = commonGuardPrelude("pi", spec.providers);
   const required = [
     "getModels",
@@ -350,7 +350,7 @@ export default function (pi) {
 `;
 }
 
-export function buildOmpGuardSource(spec: GuardSpec): string {
+function buildOmpGuardSource(spec: GuardSpec): string {
   const prelude = commonGuardPrelude("omp", spec.providers);
   const required = [
     "getAll",
@@ -514,15 +514,15 @@ export default function (pi) {
 `;
 }
 
-export function guardSource(spec: GuardSpec): string {
+function guardSource(spec: GuardSpec): string {
   return spec.harness === "omp" ? buildOmpGuardSource(spec) : buildPiGuardSource(spec);
 }
 
-export function guardHash(source: string): string {
+function guardHash(source: string): string {
   return crypto.createHash("sha256").update(source).digest("hex").slice(0, 16);
 }
 
-export function guardFilePath(stateDir: string, harness: GuardHarness): string {
+function guardFilePath(stateDir: string, harness: GuardHarness): string {
   const dir = path.join(stateDir, "guards");
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   return path.join(dir, `${harness}-guard.js`);
@@ -548,8 +548,6 @@ export interface GuardProbeOptions {
   executable: string;
   env: Record<string, string>;
   globalExtensions: string[];
-  /** Clip's own lifecycle extension, loaded with the same extension set as the launch. */
-  lifecycleExtension?: string;
   /** Overrides guard source (for broken-guard tests). */
   sourceOverride?: string;
   /** The model selected by Clip; the probe verifies its resolved host is approved. */
@@ -608,7 +606,6 @@ export function verifyGuard(opts: GuardProbeOptions): Promise<GuardProbeResult> 
     statSignature(opts.executable),
     hash,
     opts.globalExtensions.join("|"),
-    opts.lifecycleExtension ? statSignature(opts.lifecycleExtension) : "",
     opts.expectSelector ?? "",
     opts.ompConfigPath ? statSignature(opts.ompConfigPath) : "",
     harnessConfigSignature(opts.harness, opts.env),
@@ -644,7 +641,6 @@ async function runGuardProbe(opts: GuardProbeOptions, source: string, hash: stri
   if (opts.sourceOverride) fs.writeFileSync(guardPath, source, { mode: 0o600 });
   try {
     const extArgs: string[] = ["-e", guardPath];
-    if (opts.lifecycleExtension) extArgs.push("-e", opts.lifecycleExtension);
     for (const ext of opts.globalExtensions) extArgs.push("-e", ext);
     const args =
       opts.harness === "omp"

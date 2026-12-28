@@ -6,7 +6,6 @@ import { clearOpenCodePreflightCache, prepareModelLaunch } from "../src/model-la
 import { clearModelListCache } from "../src/model-policy.ts";
 import {
   buildOpenCodeContent,
-  OPENCODE_CLEARED_ENV,
   openCodeBaseEnv,
   parseOpenCodeVersion,
   preflightOpenCode,
@@ -59,7 +58,7 @@ exit 1
 }
 
 describe("OpenCode 2.x policy", () => {
-  test("clears inherited OpenCode and OTEL env while preserving OPENCODE_CONFIG for notification plugins", () => {
+  test("clears inherited OpenCode and OTEL env while preserving the user's OPENCODE_CONFIG", () => {
     const providers = [{ id: "github-copilot", hosts: ["api.githubcopilot.com"] }];
     const env = openCodeBaseEnv(
       {
@@ -83,7 +82,6 @@ describe("OpenCode 2.x policy", () => {
     for (const key of ["OPENCODE_MODELS_URL", "OPENCODE_MODELS_PATH", "OPENCODE_FLAGS", "OTEL_EXPORTER_OTLP_ENDPOINT"]) {
       expect(env[key]).toBeUndefined();
     }
-    expect(OPENCODE_CLEARED_ENV).toContain("OPENCODE_CONFIG_CONTENT");
   });
 
   test("1.x is refused with an upgrade-to-2.x reason", async () => {
@@ -229,6 +227,7 @@ exit 1
       prepareModelLaunch({
         stateDir,
         env,
+        harnesses: [{ id: "opencode", label: "OpenCode" }],
         existingHarness: "opencode",
         executableOverride: exe,
         listModels: async (_harness, providers) => providers.map((provider) => ({ provider: provider.id, models: ["a-model"] })),
@@ -282,6 +281,7 @@ exit 1
       prepareModelLaunch({
         stateDir,
         env,
+        harnesses: [{ id: "opencode", label: "OpenCode" }],
         existingHarness: "opencode",
         executableOverride: exe,
         listModels: async (_harness, providers) => providers.map((provider) => ({ provider: provider.id, models: ["a-model"] })),

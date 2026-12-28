@@ -2,7 +2,6 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
-  HARNESS_PRESETS,
   type ApprovedProvider,
   type DroppedExtension,
   type HarnessDescriptor,
@@ -27,9 +26,9 @@ export const DEFAULT_APPROVED_PROVIDERS: readonly ApprovedProvider[] = [
   { id: "github-copilot", hosts: ["*.githubcopilot.com"] },
 ];
 
-/** Automatic pick order when no harness has been saved. OpenCode plugs in last. */
-export const HARNESS_PICK_ORDER = ["opencode", "omp", "pi"] as const;
-export type SupportedHarnessId = (typeof HARNESS_PICK_ORDER)[number];
+/** Automatic pick order when no harness has been saved: the first installed one wins. */
+const HARNESS_PICK_ORDER = ["opencode", "omp", "pi"] as const;
+type SupportedHarnessId = (typeof HARNESS_PICK_ORDER)[number];
 
 const HARNESS_LABELS: Record<SupportedHarnessId, string> = {
   opencode: "OpenCode",
@@ -44,7 +43,7 @@ const HARNESS_BINARIES: Record<SupportedHarnessId, string> = {
 };
 
 /** Variables that redirect harness config, auth or sessions. Clip clears them before spawning. */
-export const CLEARED_HARNESS_ENV = [
+const CLEARED_HARNESS_ENV = [
   "PI_CONFIG_FILES",
   "OMP_PROFILE",
   "PI_PROFILE",
@@ -75,14 +74,10 @@ export class ModelPolicyError extends Error {
 export interface ModelPolicyOptions {
   stateDir: string;
   env?: Record<string, string>;
-  /** Replaces installed-harness discovery, for tests and adapters with explicit binaries. */
+  /** Replaces installed-harness discovery, for tests. */
   harnesses?: HarnessDescriptor[];
   /** Replaces model listing, for tests and adapter-level fakes. */
   listModels?: (harness: string, providers: ApprovedProvider[]) => Promise<ProviderModels[]>;
-  /** Explicit harness executable; counts as installed when it is a valid executable. */
-  executableOverride?: string;
-  /** Explicit argv prefix for the harness; its first element is the executable. */
-  commandPrefix?: string[];
 }
 
 export interface ModelSelection {
@@ -101,11 +96,8 @@ export interface ModelSelection {
 export interface SessionModelHint {
   /** Keeps this harness when the session already exists. */
   harness?: string;
-  /** Session id for the existing harness. */
-  sessionId?: string;
-  /** Candidate session ids when the harness is chosen from the saved choice. */
+  /** Candidate session id for each harness; the selected one supplies the session's last model. */
   sessionIds?: Record<string, string | undefined>;
-  cwd?: string;
 }
 
 function envHome(env?: Record<string, string>): string {
@@ -206,17 +198,8 @@ export function baseUrlAllowed(baseUrl: string | undefined, provider: ApprovedPr
   return provider.hosts.some((pattern) => hostMatches(host, pattern));
 }
 
-export function providerAllowedById(providerId: string, providers: readonly ApprovedProvider[]): boolean {
+function providerAllowedById(providerId: string, providers: readonly ApprovedProvider[]): boolean {
   return providers.some((provider) => provider.id === providerId);
-}
-
-export function providerAllowsModel(
-  providerId: string,
-  baseUrl: string | undefined,
-  providers: readonly ApprovedProvider[],
-): boolean {
-  const provider = providers.find((entry) => entry.id === providerId);
-  return Boolean(provider && baseUrlAllowed(baseUrl, provider));
 }
 
 function whichInEnv(command: string, env?: Record<string, string>): string | null {
@@ -243,67 +226,7 @@ function isExecutableFile(file: string): boolean {
   }
 }
 
-function resolveExecutable(command: string | undefined, env?: Record<string, string>): string | undefined {
-  const raw = command?.trim();
-  if (!raw) return undefined;
-  const home = envHome(env);
-  const expanded = raw.replace(/^~(?=\/|$)/, home);
-  if (path.isAbsolute(expanded) || expanded.includes("/")) {
-    const resolved = path.resolve(expanded);
-    return isExecutableFile(resolved) ? resolved : undefined;
-  }
-  return whichInEnv(expanded, env) ?? undefined;
-}
-
-function harnessHintFromName(name: string): SupportedHarnessId | undefined {
-  const base = path.basename(name).toLowerCase();
-  for (const id of HARNESS_PICK_ORDER) {
-    const binary = HARNESS_BINARIES[id];
-    if (
-      base === binary ||
-      base.startsWith(`${binary}.`) ||
-      base.startsWith(`${binary}-`) ||
-      base.startsWith(`${binary}_`) ||
-      base.includes(`-${binary}`) ||
-      base.includes(`_${binary}`) ||
-      base.includes(`${binary}.`)
-    ) {
-      return id;
-    }
-  }
-  return undefined;
-}
-
-function explicitHarnessFor(
-  opts: ModelPolicyOptions & { existing?: { harness?: string } },
-  savedHarness: string | undefined,
-  explicitPath: string | undefined,
-): SupportedHarnessId | undefined {
-  if (!explicitPath) return undefined;
-  if (opts.existing?.harness) {
-    return isSupportedHarness(opts.existing.harness) ? opts.existing.harness : undefined;
-  }
-  if (savedHarness && isSupportedHarness(savedHarness)) return savedHarness;
-  for (const candidate of [explicitPath, opts.commandPrefix?.[1]]) {
-    if (!candidate) continue;
-    const hint = harnessHintFromName(candidate);
-    if (hint) return hint;
-  }
-  if (opts.harnesses?.length === 1 && isSupportedHarness(opts.harnesses[0]!.id)) {
-    return opts.harnesses[0]!.id;
-  }
-  return undefined;
-}
-
-function withExplicitHarness(
-  installed: HarnessDescriptor[],
-  explicitHarness: SupportedHarnessId | undefined,
-): HarnessDescriptor[] {
-  if (!explicitHarness || installed.some((h) => h.id === explicitHarness)) return installed;
-  return [{ id: explicitHarness, label: HARNESS_LABELS[explicitHarness] }, ...installed];
-}
-
-export function isSupportedHarness(id: string): id is SupportedHarnessId {
+function isSupportedHarness(id: string): id is SupportedHarnessId {
   return (HARNESS_PICK_ORDER as readonly string[]).includes(id);
 }
 
@@ -478,7 +401,6 @@ export function readLastSessionModel(
 interface CacheEntry {
   expiresAt: number;
   value?: ProviderModels[];
-  error?: string;
   loading?: Promise<ProviderModels[]>;
 }
 
@@ -518,11 +440,8 @@ function cacheKey(
   harness: string,
   providers: readonly ApprovedProvider[],
   env: Record<string, string>,
-  executable?: string,
-  commandPrefix?: readonly string[],
 ): string {
-  const explicit = commandPrefix?.length ? commandPrefix.join("\0") : executable ?? "";
-  const exe = explicit || (harnessExecutable(harness, env) ?? "");
+  const exe = harnessExecutable(harness, env) ?? "";
   const home = envHome(env);
   const pathEnv = env.PATH ?? "";
   return [
@@ -598,27 +517,16 @@ async function listHarnessModelsUncached(
   providers: readonly ApprovedProvider[],
   inputEnv: Record<string, string>,
   stateDir?: string,
-  executable?: string,
-  commandPrefix?: readonly string[],
 ): Promise<ProviderModels[]> {
   if (providers.length === 0) return [];
   const env = sanitizeProviderEnv(inputEnv, providers);
-  const defaultExe = harnessExecutable(harness, env);
-  const openCodeExe =
-    executable ?? (commandPrefix?.length === 1 ? commandPrefix[0] : undefined) ?? defaultExe;
-  const prefix = commandPrefix?.length
-    ? [...commandPrefix]
-    : executable
-      ? [executable]
-      : defaultExe
-        ? [defaultExe]
-        : null;
+  const executable = harnessExecutable(harness, env);
+  if (!executable) {
+    return providers.map((p) => ({ provider: p.id, models: [], error: `${harness} is not installed` }));
+  }
   if (harness === "opencode") {
-    if (!openCodeExe) {
-      return providers.map((p) => ({ provider: p.id, models: [], error: `${harness} is not installed` }));
-    }
     try {
-      const result = await listOpenCodeModels(openCodeExe, env, providers);
+      const result = await listOpenCodeModels(executable, env, providers);
       const allowed = new Set(providers.map((p) => p.id));
       const unapproved = result.providers.filter((provider) => !allowed.has(provider));
       if (unapproved.length > 0) {
@@ -630,15 +538,12 @@ async function listHarnessModelsUncached(
       return providers.map((p) => ({ provider: p.id, models: [], error: message }));
     }
   }
-  if (!prefix) {
-    return providers.map((p) => ({ provider: p.id, models: [], error: `${harness} is not installed` }));
-  }
   try {
     if (harness === "omp") {
       const listingConfig = stateDir ? writeOmpListingConfig(stateDir, providers, env) : undefined;
       const res = await runListCommand(
         [
-          ...prefix,
+          executable,
           "--offline",
           ...(listingConfig ? ["--config", listingConfig] : []),
           "models",
@@ -656,7 +561,7 @@ async function listHarnessModelsUncached(
     }
     if (harness === "pi") {
       const listEnv = { ...env, PI_OFFLINE: "1", PI_SKIP_VERSION_CHECK: "1" };
-      const res = await runListCommand([...prefix, "--no-extensions", "--list-models"], listEnv);
+      const res = await runListCommand([executable, "--no-extensions", "--list-models"], listEnv);
       if (res.code !== 0) {
         const error = `pi --list-models failed (exit ${res.code})${res.stderr.trim() ? `: ${res.stderr.trim().slice(-300)}` : ""}`;
         return providers.map((p) => ({ provider: p.id, models: [], error }));
@@ -670,42 +575,19 @@ async function listHarnessModelsUncached(
   }
 }
 
-export function peekModelLists(
-  harness: string,
-  providers: readonly ApprovedProvider[],
-  env: Record<string, string>,
-): { models?: ProviderModels[]; loading?: boolean } {
-  const key = cacheKey(harness, providers, env);
-  const entry = modelCache.get(key);
-  if (!entry) return {};
-  return { ...(entry.value ? { models: entry.value } : {}), ...(entry.loading ? { loading: true } : {}) };
-}
-
 export async function listModels(
   harness: string,
   providers: readonly ApprovedProvider[],
   env: Record<string, string>,
-  opts: {
-    force?: boolean;
-    stateDir?: string;
-    executable?: string;
-    commandPrefix?: readonly string[];
-  } = {},
+  opts: { force?: boolean; stateDir?: string } = {},
 ): Promise<ProviderModels[]> {
-  const key = cacheKey(harness, providers, env, opts.executable, opts.commandPrefix);
+  const key = cacheKey(harness, providers, env);
   const existing = modelCache.get(key);
   if (opts.force) modelCache.delete(key);
   else if (existing && existing.value && existing.expiresAt > Date.now()) return existing.value;
   else if (existing?.loading) return existing.loading;
   const entry: CacheEntry = { expiresAt: 0 };
-  const loading = listHarnessModelsUncached(
-    harness,
-    providers,
-    env,
-    opts.stateDir,
-    opts.executable,
-    opts.commandPrefix,
-  ).then((value) => {
+  const loading = listHarnessModelsUncached(harness, providers, env, opts.stateDir).then((value) => {
     entry.value = value;
     entry.expiresAt = Date.now() + MODEL_CACHE_TTL_MS;
     entry.loading = undefined;
@@ -941,11 +823,7 @@ function assertHarnessCanRun(harness: string): void {
  * outside the approved policy; throws ModelPolicyError when no restricted launch is possible.
  */
 export async function resolveModelSelection(
-  opts: ModelPolicyOptions & {
-    existing?: SessionModelHint;
-    /** List models even when the saved/existing provider can be checked by id. */
-    forceList?: boolean;
-  },
+  opts: ModelPolicyOptions & { existing?: SessionModelHint },
 ): Promise<ModelSelection> {
   const env = restrictedHarnessEnv(cleanEnv(opts.env));
   validateHarnessConfigForPolicy(opts.stateDir);
@@ -957,9 +835,7 @@ export async function resolveModelSelection(
   }
   const savedHarness = readSavedHarnessChoice(opts.stateDir);
   const savedModel = readSavedModelChoice(opts.stateDir);
-  const explicitPath = resolveExecutable(opts.executableOverride ?? opts.commandPrefix?.[0], env);
-  const explicitHarness = explicitHarnessFor(opts, savedHarness, explicitPath);
-  const installed = opts.harnesses ?? withExplicitHarness(installedHarnesses(env), explicitHarness);
+  const installed = opts.harnesses ?? installedHarnesses(env);
   if (installed.length === 0) throw new ModelPolicyError("No supported harness is installed.");
   const harnessPick = resolveHarness(opts, savedHarness, opts.existing?.harness, installed);
   const harness = harnessPick.harness;
@@ -967,36 +843,17 @@ export async function resolveModelSelection(
   const reasons: string[] = [];
   if (harnessPick.reason) reasons.push(harnessPick.reason);
 
-  const explicitListArgs =
-    explicitHarness === harness
-      ? opts.commandPrefix?.length
-        ? { commandPrefix: opts.commandPrefix }
-        : explicitPath
-          ? { executable: explicitPath }
-          : {}
-      : {};
-  const lister =
-    opts.listModels ??
-    ((h, p) =>
-      listModels(h, p, env, {
-        stateDir: opts.stateDir,
-        ...(h === harness ? explicitListArgs : {}),
-      }));
+  const lister = opts.listModels ?? ((h, p) => listModels(h, p, env, { stateDir: opts.stateDir }));
   const models = await lister(harness, providers);
   const modelsForErrors = models.filter((entry) => entry.error);
   const hasAny = models.some((entry) => entry.models.length > 0);
 
   const savedParsed = parseSelector(savedModel);
-  const existingSessionId = opts.existing?.sessionIds?.[harness] ?? opts.existing?.sessionId;
+  const existingSessionId = opts.existing?.sessionIds?.[harness];
   let existingSelector: string | undefined;
   if (existingSessionId) {
     if (harness === "opencode") {
-      const exe =
-        explicitHarness === "opencode" &&
-        explicitPath &&
-        (!opts.commandPrefix || opts.commandPrefix.length === 1)
-          ? explicitPath
-          : harnessExecutable("opencode", env);
+      const exe = harnessExecutable("opencode", env);
       existingSelector = exe ? await openCodeSessionModel(exe, existingSessionId, env) : undefined;
     } else {
       existingSelector = readLastSessionModel(harness, existingSessionId, env);
@@ -1108,7 +965,6 @@ export async function resolveModelSelection(
 
 export interface ModelStateOptions {
   env?: Record<string, string>;
-  refresh?: boolean;
   /** Test hook for deterministic model lists. */
   listModels?: (harness: string, providers: ApprovedProvider[]) => Promise<ProviderModels[]>;
   harnesses?: HarnessDescriptor[];
@@ -1135,7 +991,6 @@ export async function buildModelState(stateDir: string, opts: ModelStateOptions 
       env,
       harnesses: installed,
       listModels: opts.listModels,
-      forceList: opts.refresh,
     });
     selectedHarness = selection.harness;
     effective = {
@@ -1176,24 +1031,19 @@ export async function buildModelState(stateDir: string, opts: ModelStateOptions 
   };
 }
 
-/** Synchronous snapshot using only cached model lists; starts background listing elsewhere. */
+/** Synchronous state with empty model lists, held until a refresh succeeds. */
 export function peekModelState(stateDir: string, opts: { env?: Record<string, string> } = {}): ModelState {
   const env = restrictedHarnessEnv(cleanEnv(opts.env));
   const approved = readApprovedProviders(stateDir);
   const providers = approved.providers;
   const installed = installedHarnesses(env);
   const saved = savedChoice(stateDir);
-  const targetHarness =
-    (saved.harness && installed.some((h) => h.id === saved.harness) ? saved.harness : installed[0]?.id) ?? "opencode";
-  const peek = peekModelLists(targetHarness, providers, env);
   return {
     approvedProviders: providers,
     harnesses: installed,
-    models: peek.models ?? providers.map((p) => ({ provider: p.id, models: [] })),
-    modelsByHarness: peek.models ? { [targetHarness]: peek.models } : undefined,
+    models: providers.map((p) => ({ provider: p.id, models: [] })),
     saved,
     ...(approved.error ? { reason: approved.error } : {}),
-    ...(peek.loading ? { loading: true } : {}),
     updatedAt: Date.now(),
   };
 }
@@ -1224,29 +1074,4 @@ export function saveModelChoice(
     }
   }
   writeModelChoice(stateDir, patch);
-}
-
-
-/** Pick the harness from the saved choice or installation order without listing models. */
-export function chooseConfiguredHarness(
-  stateDir: string,
-  env?: Record<string, string>,
-  harnesses?: HarnessDescriptor[],
-): { harness?: string; reason?: string } {
-  const clean = restrictedHarnessEnv(cleanEnv(env));
-  const installed = harnesses ?? installedHarnesses(clean);
-  const saved = readSavedHarnessChoice(stateDir);
-  if (saved) {
-    if (!isSupportedHarness(saved)) {
-      throw new ModelPolicyError(`Saved harness "${saved}" is a custom harness and is not allowed.`);
-    }
-    if (installed.some((h) => h.id === saved)) return { harness: saved };
-    if (installed[0]) {
-      return { harness: installed[0].id, reason: `Saved harness "${saved}" is not installed; using ${installed[0].label}.` };
-    }
-    return {};
-  }
-  const first = installed[0];
-  if (!first) return {};
-  return { harness: first.id };
 }

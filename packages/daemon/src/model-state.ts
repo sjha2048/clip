@@ -7,8 +7,6 @@ import { loadAllowedExtensions } from "./config.ts";
 export class ModelStateController {
   private state: ModelState;
   private pending?: Promise<ModelState>;
-  private readonly listeners = new Set<(state: ModelState) => void>();
-  private lastRefreshAt = 0;
 
   constructor(
     private readonly stateDir: string,
@@ -17,20 +15,10 @@ export class ModelStateController {
     this.state = peekModelState(stateDir, { env });
   }
 
-  snapshot(): ModelState {
-    return this.state;
-  }
-
-  subscribe(listener: (state: ModelState) => void): () => void {
-    this.listeners.add(listener);
-    return () => this.listeners.delete(listener);
-  }
-
   async refresh(force = false): Promise<ModelState> {
     if (this.pending && !force) return this.pending;
     const previous = this.state;
-    this.state = { ...previous, loading: true, updatedAt: Date.now() };
-    const work = buildModelState(this.stateDir, { env: this.env, refresh: force })
+    const work = buildModelState(this.stateDir, { env: this.env })
       .then(async (state) => {
         const modelsByHarness: Record<string, ModelState["models"]> = { ...(state.modelsByHarness ?? {}) };
         const loadedExtensions: Record<string, string[]> = {};
@@ -54,8 +42,6 @@ export class ModelStateController {
         state.loadedExtensions = loadedExtensions;
         state.droppedExtensions = droppedExtensions;
         this.state = state;
-        this.lastRefreshAt = Date.now();
-        this.emit(state);
         return state;
       })
       .catch((error) => {
@@ -65,7 +51,6 @@ export class ModelStateController {
           reason: error instanceof Error ? error.message : String(error),
           updatedAt: Date.now(),
         };
-        this.emit(this.state);
         return this.state;
       })
       .finally(() => {
@@ -75,19 +60,9 @@ export class ModelStateController {
     return work;
   }
 
-  /** Apply a saved choice change, then refresh the effective state and notify clients. */
+  /** Apply a saved choice change, then refresh the effective state. */
   async setChoice(patch: { harness?: string | null; model?: string | null }): Promise<ModelState> {
     saveModelChoice(this.stateDir, patch);
     return this.refresh(true);
-  }
-
-  private emit(state: ModelState): void {
-    for (const listener of this.listeners) {
-      try {
-        listener(state);
-      } catch {
-        // A client listener must not break model state refresh.
-      }
-    }
   }
 }
