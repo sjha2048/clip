@@ -1,0 +1,32 @@
+docs/adr/0005-one-window-over-acp.md
+  h_5a0a1d6be5b4d2 127
+packages/daemon/src/conversations.ts
+  h_5a0a1d6be5b4d2 344-348,352-356,723-724
+packages/daemon/src/folder.ts
+  h_5a0a1d6be5b4d2 31-42
+packages/daemon/src/permission.ts
+  h_5a0a1d6be5b4d2 10,49-50,491-504,533,535-538,603,605,659-661,849-851,856-858,926-931
+packages/daemon/src/runtime.ts
+  h_5a0a1d6be5b4d2 365-367,374,378,381,662-666,668-669,687-688
+packages/daemon/test/conversations.test.ts
+  h_5a0a1d6be5b4d2 752-766,1239-1267
+packages/daemon/test/permission.test.ts
+  h_5a0a1d6be5b4d2 693-723
+packages/daemon/test/task-runtime.test.ts
+  h_5a0a1d6be5b4d2 311-324
+packages/extension/lib/extract.ts
+  h_5a0a1d6be5b4d2 506,513-521
+packages/extension/test/capture.test.ts
+  h_5a0a1d6be5b4d2 353-362
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "f6e51301536fbdea7d0562467b2c01b70861dfa7",
+  "prompts": {},
+  "humans": {
+    "h_5a0a1d6be5b4d2": {
+      "author": "sjha2048 <sjha200000@gmail.com>"
+    }
+  }
+}
