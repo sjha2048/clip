@@ -181,7 +181,11 @@ describe("ACP client with a scripted agent", () => {
   });
 
   test("allows ordinary commands and refuses a push towards a draft, without asking", async () => {
-    const { client, events, options, log } = setup();
+    const { client, events, options, log, cwd, shellEnv } = setup();
+    // A push is refused only where `clip draft push` would work: in a work tree with a commit.
+    for (const args of [["init", "-q"], ["commit", "-q", "--allow-empty", "-m", "one"]]) {
+      Bun.spawnSync(["git", "-C", cwd, "-c", "user.name=t", "-c", "user.email=t@t", ...args], { env: shellEnv });
+    }
     const session = await client.start(options);
     expect(await session.prompt(text("RUN git status\ngit push\nbun test"))).toBe("end_turn");
     // "Always allow" is offered too: taking it would end the asking, and pushes would pass unseen.

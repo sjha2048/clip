@@ -138,15 +138,19 @@ Clip tells the agent when a capture is partial, and does not treat unseen conten
 
 In the Mac window, commands run without asking. Before a risky one, a card shows the command and why, with **Allow once** and **Reject**:
 
-- a push that a draft cannot send: by force, deleting a branch, tags or to another remote
-- posting or changing something on GitHub: `gh pr create`, `merge`, `close` or `review`, releases, deleting a repository, a comment elsewhere, or a write with `gh api`
+- a push that a draft cannot send: by force, deleting a branch, tags, another remote, repository or commit than the one checked out, or with changes still uncommitted
+- anything on GitHub that is not clearly a read, such as `gh issue create`, `gh pr merge`, `gh workflow run`, `gh secret set`, a comment elsewhere or a write with `gh api`
+- a change on Jira or Atlassian with `jira` or `acli`
+- a `curl`, `wget` or `httpie` request that writes to a server other than this Mac
+- a change outside this Mac with `kubectl`, `helm`, `terraform`, `tofu`, `pulumi`, `aws`, `gcloud`, `az`, `fly`, `vercel` or `wrangler`, or a `docker` or `podman` push; reads and dry runs do not ask
+- a command run on another computer with `ssh`, or files sent to one with `scp` or `rsync`
 - publishing a package with `npm`, `pnpm`, `yarn`, `bun` or `cargo`
 - `sudo`
-- discarding work with `git reset --hard` or `git clean -f`
-- deleting folders outside the session's folder with `rm -r`
+- discarding work: `git reset --hard`, `git clean -f`, `git checkout -- <file>`, `git restore`, `git stash drop`, `git branch -D` and the like
+- deleting outside the session's folder with `rm -r`, `find -delete` or `rsync --delete`, and anything `omp`'s own delete, move and edit tools do out there
 - what `omp` marks as dangerous, such as `rm -rf /`, a download piped to a shell or a shutdown
 
-Two things are refused, so that the agent drafts them instead: a plain `git push`, and a comment or reply on the session's own pull request.
+Two things are refused, so that the agent drafts them instead: a `git push` that `clip draft push` would send just as asked, and a comment or reply on the session's own pull request.
 
 Pushes, GitHub replies and comments that the agent drafted with `clip draft` are sent only when you approve them, in the window or side panel of the page they were drafted on. The Mac window shows them one at a time, as a card with the full text. A push sends the commit that was drafted, not later ones. Clip cannot post to Slack, Jira, Notion or Confluence, so those stay text for you to copy.
 

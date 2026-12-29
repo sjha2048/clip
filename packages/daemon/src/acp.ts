@@ -32,7 +32,7 @@ import {
   type ToolCallUpdate,
 } from "@agentclientprotocol/sdk";
 import pkg from "../package.json" with { type: "json" };
-import { decidePermission } from "./permission.ts";
+import { decidePermission, readCheckout } from "./permission.ts";
 
 const DEFAULT_IDLE_MS = 120_000;
 const DEFAULT_KILL_GRACE_MS = 5_000;
@@ -625,6 +625,7 @@ export class AcpSession {
       cwd: this.opts.cwd,
       home: this.settings.shellEnv.HOME,
       env: this.opts.env,
+      checkout: (dir) => readCheckout(dir, { ...this.settings.shellEnv, ...this.opts.env }),
     });
     // Only this once: after "always" the agent would stop asking, and Clip would see nothing more.
     const options = params.options.filter(({ kind }) => kind === "allow_once" || kind === "reject_once");

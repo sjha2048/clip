@@ -8,6 +8,8 @@ export interface ShellCommand {
   words: string[];
   /** Where its output is redirected to. */
   writes: string[];
+  /** The files its input is redirected from. */
+  reads: string[];
   /** The text of its here-documents and here-strings. */
   input: string[];
   /** The commands before it in its pipeline. */
@@ -26,7 +28,7 @@ export function parseShell(source: string): ShellNode[] | undefined {
   /** What stands between a `(` and its `)`, or the whole line. */
   function list(nested: boolean): ShellNode[] {
     const nodes: ShellNode[] = [];
-    let command: ShellCommand = { words: [], writes: [], input: [], piped: [] };
+    let command: ShellCommand = { words: [], writes: [], reads: [], input: [], piped: [] };
     let word: string | undefined;
     /** What the next word is, when it follows a redirection. */
     let target: "<" | ">" | "<<" | "<<-" | "<<<" | undefined;
@@ -38,7 +40,8 @@ export function parseShell(source: string): ShellNode[] | undefined {
       if (target === undefined) command.words.push(word);
       else if (target === ">") command.writes.push(word);
       else if (target === "<<<") command.input.push(word);
-      else if (target !== "<") heredocs.push({ command, delimiter: word, tabs: target === "<<-" });
+      else if (target === "<") command.reads.push(word);
+      else heredocs.push({ command, delimiter: word, tabs: target === "<<-" });
       word = target = undefined;
     };
     const endCommand = (pipe = false): void => {
@@ -46,7 +49,7 @@ export function parseShell(source: string): ShellNode[] | undefined {
       const done = command;
       if (done.words.length === 0 && done.writes.length === 0) return;
       nodes.push(done);
-      command = { words: [], writes: [], input: [], piped: pipe ? [...done.piped, done] : [] };
+      command = { words: [], writes: [], reads: [], input: [], piped: pipe ? [...done.piped, done] : [] };
     };
     const add = (text: string): void => {
       word = (word ?? "") + text;

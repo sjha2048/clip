@@ -226,6 +226,7 @@ async function setup(opts: { mode?: string; command?: string } = {}) {
     const checkout = path.join(root, "checkout");
     fs.mkdirSync(checkout);
     Bun.spawnSync(["git", "init", "-q", checkout]);
+    Bun.spawnSync(["git", "-C", checkout, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "one"]);
     setPinnedRepo(stateDir, scopedKey, checkout);
   };
 
@@ -385,9 +386,10 @@ describe("conversations", () => {
   });
 
   test("ordinary commands run unasked, and a refused push says why, also once loaded again", async () => {
-    const { start, log } = await setup();
+    const { start, log, pin } = await setup();
     const window = await start();
     const { task } = await window.page(NOTION, "Launch plan", "body");
+    pin(task.scopedKey);
     const id = await window.start(task.taskId, "RUN ls\ngit push\nwc -l notes");
 
     expect(window.messages.filter((m) => m.type === "conversation_state" && m.state.status === "waiting")).toEqual([]);

@@ -112,10 +112,18 @@ flowchart LR
 - **Folder:** a PR session runs in the PR's worktree, prepared the same way as for the terminal. Other pages use the matched checkout or their workspace folder.
 - **Approvals:** over ACP, omp asks before every shell command and before deleting or moving files, unless the user's own settings allow them (`tools.approvalMode: yolo`, or an `allow` rule). Ordinary edits do not ask. People approve almost every such prompt unread, so the daemon answers them and only the risky ones become a card:
   - **Allowed at once:** every ordinary command, always for this call only. After "always allow" omp would stop asking.
-  - **Refused:** a plain push, and a comment or reply on the session's pull request, so that the agent uses `clip draft`. The tool line says why.
-  - **Asked:** what `clip draft` cannot send, other publishing and remote changes, `sudo`, discarding work, `rm -r` outside the session's folder, and what omp itself treats as critical. So is whatever the user's approval settings make omp ask.
+  - **Refused:** a push that `clip draft push` would send just as asked (the daemon looks at the work tree to tell), and a comment or reply on the session's pull request, so that the agent uses `clip draft`. The tool line says why.
+  - **Asked:**
+    - a push that `clip draft` cannot send
+    - anything a `gh`, `jira` or `acli` command does that is not clearly a read, and a `curl`, `wget` or httpie request that writes to another host
+    - the same for `kubectl`, `helm`, `terraform`, `tofu`, `pulumi`, `aws`, `gcloud`, `az`, `fly`, `vercel` and `wrangler`, and a `docker` or `podman` push
+    - a command over `ssh`, and files sent with `scp` or `rsync`
+    - publishing a package, `sudo`
+    - discarding work with git
+    - `rm -r`, `find -delete` and `rsync --delete` outside the session's folder, and any path there that omp's delete, move and edit tools name, with links followed
+    - what omp itself treats as critical, and whatever the user's approval settings make omp ask
 
-  These rules are Clip's, in `packages/daemon/src/permission.ts`. They read the command as text: a guard against accidents, not a sandbox. Passing `yolo` to omp was rejected, because it also switches off omp's own checks and would let a push through unseen. Pushes and GitHub replies still go through `clip draft`, and the window shows each draft as an approval card.
+  Each service tool has one table entry that names what only reads, so an action Clip does not know asks. These rules are Clip's, in `packages/daemon/src/permission.ts`. They read the command as text: a guard against accidents, not a sandbox. Passing `yolo` to omp was rejected, because it also switches off omp's own checks and would let a push through unseen. Pushes and GitHub replies still go through `clip draft`, and the window shows each draft as an approval card.
 
 ### Other agents
 
