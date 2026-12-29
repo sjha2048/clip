@@ -13,6 +13,7 @@ import { DaemonLock } from "./lock.ts";
 import { ensureDir, getStateDir, pidPath, socketPath } from "./paths.ts";
 import { listLocalRepos } from "./repo-match.ts";
 import { TaskRuntime } from "./runtime.ts";
+import { warmPrWorktree } from "./workspace.ts";
 import { SessionManager, type ClientSink } from "./sessions.ts";
 import { checkSetup } from "./setup-check.ts";
 import { listWorkstreams } from "./workstreams.ts";
@@ -347,6 +348,8 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<StartD
         break;
       case "task_folder":
         void respond(sink, { taskId: msg.taskId }, () => folderReply(runtime, msg));
+        // The window asks this when it opens on a page, well before anything is sent.
+        void warmPrWorktree(runtime, msg.taskId, env);
         break;
       case "pin_repo":
         void manager.pinRepo(sink, msg).catch(fail(sink, msg.key));

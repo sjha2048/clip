@@ -19,10 +19,12 @@ import {
   ensureDir,
   memoryMarkdownPath,
   memoryViewPath,
+  prWorktreePath,
   workspaceDir,
   worktreesDir,
 } from "./paths.ts";
 import { loadPins } from "./pins.ts";
+import type { TaskRuntime } from "./runtime.ts";
 import type { ClipStore } from "./store.ts";
 import { getWorkstreamForArtifact } from "./workstreams.ts";
 import {
@@ -62,6 +64,61 @@ function prWorktreeId({ stateDir, scopedKey, repoRoot, env, signal }: PrWorktree
     env,
     signal,
   });
+}
+
+/** Long enough to type a message; after that the PR may have moved. */
+const WARM_MS = 60_000;
+
+interface Warmed {
+  at: number;
+  repoRoot: string;
+  worktree: Promise<EnsurePrWorktreeResult | undefined>;
+}
+
+/** PR worktrees being made ready before a message is sent, by their path. Each is used once. */
+const warmed = new Map<string, Warmed>();
+
+/** The worktree made ahead of time, unless it failed, is old or has gone since. */
+async function takeWarmed(key: string, repoRoot: string): Promise<EnsurePrWorktreeResult | undefined> {
+  const entry = warmed.get(key);
+  warmed.delete(key);
+  if (!entry || entry.repoRoot !== repoRoot || Date.now() - entry.at > WARM_MS) return undefined;
+  const worktree = await entry.worktree;
+  return worktree && fs.existsSync(worktree.path) ? worktree : undefined;
+}
+
+/**
+ * Fetches a PR page's worktree while the user is still typing: the network calls take seconds.
+ * A failure is left for the session to meet and report.
+ */
+export async function warmPrWorktree(
+  runtime: TaskRuntime,
+  taskId: string,
+  shellEnv: Record<string, string>,
+): Promise<void> {
+  try {
+    const { stateDir, store } = runtime;
+    const task = store.getTask(taskId);
+    if (task?.kind !== "github-pr" || store.revocations()([task.scopedKey])) return;
+    // A running session may be working in that worktree.
+    if (store.findRunningConversation(task.scopedKey)) return;
+    const { repo, number } = runtime.snapshotOf(task).artifact;
+    if (!repo || !number) return;
+    const repoRoot = repoRootFor(stateDir, task, repo);
+    if (!repoRoot || !fs.existsSync(repoRoot)) return;
+    const sessionId = await prWorktreeId({ stateDir, scopedKey: task.scopedKey, repoRoot, env: shellEnv });
+    const request = { stateDir, sessionId, repoRoot, prNumber: number, repo, env: shellEnv };
+    const key = prWorktreePath(sessionId, stateDir);
+    const entry = warmed.get(key);
+    if (entry?.repoRoot === repoRoot && Date.now() - entry.at <= WARM_MS) return;
+    const worktree = ensurePrWorktree(request).then(
+      (result) => (result.fallback ? undefined : result),
+      () => undefined,
+    );
+    warmed.set(key, { at: Date.now(), repoRoot, worktree });
+  } catch {
+    // Only a head start: preparing the session does all of this again.
+  }
 }
 
 /** The item's memory without revoked entries, including what only the side panel saved. */
@@ -143,15 +200,17 @@ export async function prepareWorkspace(input: {
   let worktreeId: string | undefined;
   if (!cwd && pr && repoRoot) {
     worktreeId = await prWorktreeId({ stateDir, scopedKey: task.scopedKey, repoRoot, env: shellEnv, signal });
-    worktree = await ensurePrWorktree({
+    const request = {
       stateDir,
       sessionId: worktreeId,
       repoRoot,
       prNumber: pr.number,
       repo: pr.repo,
       env: shellEnv,
-      signal,
-    });
+    };
+    worktree =
+      (await takeWarmed(prWorktreePath(worktreeId, stateDir), repoRoot)) ??
+      (await ensurePrWorktree({ ...request, signal }));
     cwd = worktree.path;
   }
   cwd ??= repoRoot;

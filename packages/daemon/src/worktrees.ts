@@ -428,12 +428,17 @@ async function repoFromRemote(
   return entry ? (parseGitRemoteUrl(entry.url) ?? undefined) : undefined;
 }
 
+interface GhPrHead {
+  headRefName: string;
+  isCrossRepository: boolean;
+}
+
 async function queryGhPrHead(
   repo: RepoRef,
   prNumber: number,
   env: Record<string, string>,
   signal?: AbortSignal,
-): Promise<{ headRefName: string; isCrossRepository: boolean } | undefined> {
+): Promise<GhPrHead | undefined> {
   throwIfAborted(signal);
   const slug =
     repo.host.toLowerCase() === "github.com"
@@ -484,25 +489,12 @@ async function queryGhPrHead(
   }
 }
 
-async function findRemoteHeadBranch(
-  repoRoot: string,
-  remote: string,
+function findRemoteHeadBranch(
   headSha: string,
-  opts: {
-    preferred?: string;
-    supplied?: string;
-    repo?: RepoRef;
-    prNumber: number;
-    env: Record<string, string>;
-    signal?: AbortSignal;
-  },
-): Promise<{ headRef?: string; note?: string }> {
-  const res = await runGit(
-    repoRoot,
-    ["ls-remote", "--symref", remote, "HEAD", "refs/heads/*"],
-    opts.env,
-    { network: true, signal: opts.signal },
-  );
+  res: GitResult,
+  gh: GhPrHead | undefined,
+  opts: { preferred?: string; supplied?: string; prNumber: number },
+): { headRef?: string; note?: string } {
   if (!res.ok) return {};
   let defaultBranch: string | undefined;
   const matches: string[] = [];
@@ -518,12 +510,9 @@ async function findRemoteHeadBranch(
   }
   const candidates = matches.filter((branch) => branch !== defaultBranch);
   if (opts.supplied && !candidates.includes(opts.supplied)) return {};
-  if (opts.repo) {
-    const gh = await queryGhPrHead(opts.repo, opts.prNumber, opts.env, opts.signal);
-    if (gh) {
-      if (gh.isCrossRepository || gh.headRefName === defaultBranch) return {};
-      return { headRef: gh.headRefName };
-    }
+  if (gh) {
+    if (gh.isCrossRepository || gh.headRefName === defaultBranch) return {};
+    return { headRef: gh.headRefName };
   }
   const preferred =
     opts.preferred && candidates.includes(opts.preferred) ? opts.preferred : undefined;
@@ -607,6 +596,17 @@ export async function ensurePrWorktree(opts: EnsureWorktreeOptions): Promise<Ens
     throwIfAborted(opSignal);
     const remote = (await matchingRemoteName(opts.repoRoot, opts.repo, env, opSignal)) ?? "origin";
     const existing = await getWorktreeStatus(wtPath, env, opSignal);
+    // Each of these waits on the network for seconds, so they run at once.
+    const repo = opts.repo ?? (await repoFromRemote(opts.repoRoot, remote, env, opSignal));
+    const lookups = Promise.all([
+      runGit(opts.repoRoot, ["ls-remote", "--symref", remote, "HEAD", "refs/heads/*"], env, {
+        network: true,
+        signal: opSignal,
+      }),
+      repo ? queryGhPrHead(repo, opts.prNumber, env, opSignal) : undefined,
+    ]);
+    // Not awaited when the fetch fails.
+    lookups.catch(() => {});
     const fetched = await fetchPrHead(opts.repoRoot, remote, opts.prNumber, env, opSignal);
     const primaryFallback = async (note: string): Promise<EnsurePrWorktreeResult> => {
       const primary = await getWorktreeStatus(opts.repoRoot, env, opSignal);
@@ -641,14 +641,11 @@ export async function ensurePrWorktree(opts: EnsureWorktreeOptions): Promise<Ens
     const preferred =
       suppliedHeadRef ||
       (existing && existing.branch !== "HEAD" ? existing.branch : undefined);
-    const repo = opts.repo ?? (await repoFromRemote(opts.repoRoot, remote, env, opSignal));
-    const headLookup = await findRemoteHeadBranch(opts.repoRoot, remote, headSha, {
+    const [listed, gh] = await lookups;
+    const headLookup = findRemoteHeadBranch(headSha, listed, gh, {
       ...(preferred ? { preferred } : {}),
       ...(suppliedHeadRef ? { supplied: suppliedHeadRef } : {}),
-      ...(repo ? { repo } : {}),
       prNumber: opts.prNumber,
-      env,
-      signal: opSignal,
     });
     const headRef = headLookup.headRef;
     const fallbackBranch = fallbackBranchName(opts.prNumber, sessionId);
