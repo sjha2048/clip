@@ -1,0 +1,26 @@
+README.md
+  h_5a0a1d6be5b4d2 102
+packages/macos/Sources/ClipApp/ApprovalCards.swift
+  h_5a0a1d6be5b4d2 35-42
+packages/macos/Sources/ClipApp/ConversationViews.swift
+  h_5a0a1d6be5b4d2 980-981,1050-1052,1054,1091,1093,1095,1097,1100
+packages/macos/Sources/ClipApp/ConversationWindow.swift
+  h_5a0a1d6be5b4d2 896,1302-1306,1759,1817-1819,1855-1865
+packages/macos/Sources/ClipApp/PageBar.swift
+  h_5a0a1d6be5b4d2 156-157,163,240-241,246,252-253
+packages/macos/Sources/ClipApp/SessionListView.swift
+  h_5a0a1d6be5b4d2 17
+packages/macos/Sources/ClipApp/SuggestionsView.swift
+  h_5a0a1d6be5b4d2 141,151-152
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "23656ae19acd74e8b689554aad2693ecbe308a98",
+  "prompts": {},
+  "humans": {
+    "h_5a0a1d6be5b4d2": {
+      "author": "sjha2048 <sjha200000@gmail.com>"
+    }
+  }
+}
