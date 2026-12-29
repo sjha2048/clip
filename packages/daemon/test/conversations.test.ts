@@ -934,6 +934,28 @@ describe("conversations", () => {
     expect(log("prompt")[0]!.text).toStartWith("<clip-context>\n");
   });
 
+  test("a session says what it was sent of its page and where it runs, whatever is chosen later", async () => {
+    const env = await setup();
+    const window = await env.start();
+    const { task } = await window.page(TICKET, "PAY-214", "Retry failed payments");
+    const id = await window.start(task.taskId, "plan it");
+    expect(window.states.get(id)).toMatchObject({ read: { state: "partial", chars: 21 }, folder: {} });
+
+    const chosen = path.join(env.root, "billing");
+    fs.mkdirSync(chosen);
+    const from = window.messages.length;
+    window.send({ type: "task_folder", taskId: task.taskId, path: chosen });
+    expect((await window.next("task_folder", from)).folder).toEqual({ path: chosen, chosen: true });
+
+    // A later read without text: the session has what it was sent, in the folder it had.
+    await window.page(TICKET, "PAY-214");
+    const state = await window.prompt(id, "go on");
+    expect(state).toMatchObject({ read: { state: "partial", chars: 21 }, folder: {} });
+
+    const next = await window.start(task.taskId, "again");
+    expect(window.states.get(next)).toMatchObject({ read: { state: "saved", chars: 21 }, folder: { path: chosen } });
+  });
+
   test("one conversation runs per page, and different pages run at once", async () => {
     const { start } = await setup();
     const window = await start();
@@ -976,6 +998,50 @@ describe("conversations", () => {
     await window.next("conversation_list", from, (message) =>
       message.taskId === task.taskId && message.page.some((row) => row.conversationId === id && row.status === "idle"),
     );
+  });
+
+  test("a pinned folder that is gone refuses a new session before it is created", async () => {
+    const env = await setup();
+    const window = await env.start();
+    const { task } = await window.page(TICKET, "PAY-214", "Refunds fail");
+    const checkout = path.join(env.root, "gone-checkout");
+    fs.mkdirSync(checkout);
+    setPinnedRepo(env.stateDir, task.scopedKey, checkout);
+    fs.rmSync(checkout, { recursive: true });
+
+    const id = crypto.randomUUID();
+    const refused = `The checkout at ${checkout} is gone. Choose another folder for this page, then try again.`;
+    expect(
+      await window.refused({ type: "conversation_start", conversationId: id, taskId: task.taskId, prompt: "try" }),
+    ).toBe(refused);
+    expect(window.states.has(id)).toBe(false);
+    expect(env.daemon.runtime.store.getConversation(id)).toBeNull();
+    expect((await window.list(task.taskId)).page).toEqual([]);
+    expect(env.log("new")).toEqual([]);
+
+    const chosen = path.join(env.root, "good-checkout");
+    fs.mkdirSync(chosen);
+    const from = window.messages.length;
+    window.send({ type: "task_folder", taskId: task.taskId, path: chosen });
+    expect((await window.next("task_folder", from)).folder).toMatchObject({ path: chosen, chosen: true });
+    const started = await window.start(task.taskId, "try");
+    expect(window.states.get(started)?.status).toBe("idle");
+  });
+
+  test("a session on an address-only page keeps its read line after being left and reopened", async () => {
+    const { start, log } = await setup();
+    const window = await start();
+    const { task } = await window.page(TICKET, "PAY-214");
+    const id = await window.start(task.taskId, "what happens next?");
+    expect(window.states.get(id)).toMatchObject({ read: { state: "url-only", url: TICKET } });
+
+    window.send({ type: "conversation_leave", conversationId: id });
+    await until(() => !alive(log("new")[0]!.pid));
+    await window.page(NOTION, "Launch plan", "body");
+    const from = window.messages.length;
+    window.send({ type: "conversation_open", conversationId: id });
+    const opened = await window.next("conversation_opened", from);
+    expect(opened.state.read).toMatchObject({ state: "url-only", url: TICKET });
   });
 
   test("a session whose folder is gone can be read but not continued, and the folder stays gone", async () => {

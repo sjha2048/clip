@@ -5,6 +5,7 @@ import { AcpClient } from "./acp.ts";
 import { approvalTaskId, loadApprovals } from "./approvals.ts";
 import { resolveShellEnv } from "./config.ts";
 import { Conversations } from "./conversations.ts";
+import { folderReply } from "./folder.ts";
 import { refreshHostLauncher } from "./install-host.ts";
 import { ModelStateController } from "./model-state.ts";
 import type { HarnessLaunchOverrides } from "./model-launch.ts";
@@ -337,6 +338,9 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<StartD
         break;
       case "repos":
         sink({ type: "repos", repos: listLocalRepos(stateDir) });
+        break;
+      case "task_folder":
+        void respond(sink, { taskId: msg.taskId }, () => folderReply(runtime, msg));
         break;
       case "pin_repo":
         void manager.pinRepo(sink, msg).catch(fail(sink, msg.key));

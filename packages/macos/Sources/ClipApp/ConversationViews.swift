@@ -583,6 +583,7 @@ final class ConversationContentView: NSView {
     private static var changeHeight: CGFloat { Theme.scaled(36) }
 
     let transcript = TranscriptView()
+    let pageBar = PageBarView()
     let sessions = SessionListView()
     let promptView = PromptTextView(frame: NSRect(x: 0, y: 0, width: 620, height: 18))
     private let change = label(Theme.code, Theme.link)
@@ -738,8 +739,8 @@ final class ConversationContentView: NSView {
         transcript.isHidden = true
         transcript.onScroll = { [weak self] in self?.needsDisplay = true }
         let views: [NSView] = [
-            transcript, cardScroll, waiting, change, held, notice, chevron, promptScroll, reason, newSessionButton,
-            sessions, status, hints, titleLabel, sessionsButton, pinButton,
+            transcript, pageBar, cardScroll, waiting, change, held, notice, chevron, promptScroll, reason,
+            newSessionButton, sessions, status, hints, titleLabel, sessionsButton, pinButton,
         ]
         (views + lights).forEach(addSubview)
     }
@@ -817,6 +818,7 @@ final class ConversationContentView: NSView {
         promptView.font = Theme.body
         promptView.textColor = Theme.text
         promptView.insertionPointColor = Theme.text
+        pageBar.restyle()
         sessions.restyle()
         transcript.restyle()
         cards.forEach { $0.restyle() }
@@ -899,7 +901,7 @@ final class ConversationContentView: NSView {
             return Self.titleHeight + sessions.contentHeight + lineHeights(width: width)[0].block
                 + Theme.scaled(4) + Self.footerHeight
         }
-        return Self.titleHeight
+        return Self.titleHeight + pageBar.height(width: width)
             + changeSpace + waitingSpace
             + arrangeCards(width: width)
             + lineHeights(width: width).reduce(0) { $0 + $1.block }
@@ -945,7 +947,9 @@ final class ConversationContentView: NSView {
             width: max(0, inner - hintsWidth - Theme.scaled(8)), height: footerLine)
 
         sessions.isHidden = !(showsMenu || showsList)
-        for view: NSView in [waiting, change, held, notice, chevron, promptScroll, reason, newSessionButton, cardScroll] {
+        for view: NSView in [
+            pageBar, waiting, change, held, notice, chevron, promptScroll, reason, newSessionButton, cardScroll,
+        ] {
             view.isHidden = showsMenu
         }
         if showsMenu {
@@ -965,8 +969,12 @@ final class ConversationContentView: NSView {
 
         let promptHeight = promptHeight(width: width)
         let linesSpace = changeSpace + waitingSpace
+        // The page's line sits under the title; everything else starts below it.
+        let barHeight = pageBar.height(width: width)
+        pageBar.frame = NSRect(x: 0, y: Self.titleHeight - Theme.scaled(6), width: width, height: barHeight)
+        let top = Self.titleHeight + barHeight
         let listHeight = showsList
-            ? max(0, min(sessions.contentHeight, footerY - Self.titleHeight - linesSpace - promptHeight)) : 0
+            ? max(0, min(sessions.contentHeight, footerY - top - linesSpace - promptHeight)) : 0
         let promptY = footerY - listHeight - promptHeight
         sessions.frame = NSRect(x: 0, y: promptY + promptHeight, width: width, height: listHeight)
 
@@ -1001,7 +1009,7 @@ final class ConversationContentView: NSView {
         }
 
         let cardsNatural = arrangeCards(width: width)
-        let cardsHeight = max(0, min(cardsNatural, bottom - Self.titleHeight - linesSpace))
+        let cardsHeight = max(0, min(cardsNatural, bottom - top - linesSpace))
         cardList.frame = NSRect(x: 0, y: 0, width: width, height: cardsNatural)
         cardScroll.frame = NSRect(x: 0, y: bottom - cardsHeight, width: width, height: cardsHeight)
         cardScroll.isHidden = cards.isEmpty
@@ -1022,7 +1030,7 @@ final class ConversationContentView: NSView {
             height: Theme.scaled(17))
         bottom -= waitingSpace
 
-        transcript.frame = NSRect(x: 0, y: Self.titleHeight, width: width, height: max(0, bottom - Self.titleHeight))
+        transcript.frame = NSRect(x: 0, y: top, width: width, height: max(0, bottom - top))
         // The list needs no line above the status line.
         dividers = showsList ? [promptY, promptY + promptHeight] : [promptY, footerY]
         needsDisplay = true
@@ -1052,7 +1060,7 @@ final class ConversationContentView: NSView {
         }
         // A line under the title only while the transcript is scrolled beneath it.
         if showsTranscript, !transcript.isAtTop, transcript.frame.height > 0 {
-            NSRect(x: Self.margin, y: Self.titleHeight - 1, width: bounds.width - Self.margin * 2, height: 1).fill()
+            NSRect(x: Self.margin, y: transcript.frame.minY - 1, width: bounds.width - Self.margin * 2, height: 1).fill()
         }
     }
 }

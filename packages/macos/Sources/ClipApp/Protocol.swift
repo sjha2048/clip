@@ -108,6 +108,7 @@ struct BindingCandidate: Decodable, Sendable {
     let task: DurableTask
     /// What this target's own profile captured. Never submit another target's.
     let snapshot: JSONValue
+    let read: PageRead?
     let label: String
 }
 
@@ -118,6 +119,7 @@ struct InvocationResult: Decodable, Sendable {
     let candidates: [BindingCandidate]?
     let task: DurableTask
     let snapshot: JSONValue?
+    let read: PageRead?
     let pendingChanges: [ChangeEntry]
 }
 
@@ -147,8 +149,16 @@ struct MenuStatus: Decodable, Sendable {
     let notifications: [ClipNotification]
 }
 
+/// What a `task_folder` request does to the page's choice.
+enum FolderChange: Sendable {
+    case keep
+    case clear
+    case set(String)
+}
+
 enum ClientMessage: Sendable {
     case invoke(invocationId: String, url: String?, title: String?, taskId: String?)
+    case taskFolder(taskId: String, change: FolderChange, list: Bool)
     case menuStatus
     case notificationOpen(notificationId: String)
     case modelState(refresh: Bool?)
@@ -168,7 +178,7 @@ enum ClientMessage: Sendable {
 extension ClientMessage: Encodable {
     private enum Key: String, CodingKey {
         case type, invocationId, url, title, taskId, snapshot, prompt, requestId, notificationId
-        case harness, refresh, model, conversationId, optionId, values, decline
+        case harness, refresh, model, conversationId, optionId, values, decline, path, list
     }
 
     func encode(to encoder: Encoder) throws {
@@ -180,6 +190,15 @@ extension ClientMessage: Encodable {
             try c.encodeIfPresent(url, forKey: .url)
             try c.encodeIfPresent(title, forKey: .title)
             try c.encodeIfPresent(taskId, forKey: .taskId)
+        case let .taskFolder(taskId, change, list):
+            try c.encode("task_folder", forKey: .type)
+            try c.encode(taskId, forKey: .taskId)
+            switch change {
+            case .keep: break
+            case .clear: try c.encodeNil(forKey: .path)
+            case .set(let path): try c.encode(path, forKey: .path)
+            }
+            if list { try c.encode(true, forKey: .list) }
         case .menuStatus:
             try c.encode("menu_status", forKey: .type)
         case let .notificationOpen(notificationId):
@@ -238,6 +257,7 @@ struct ServerError: Decodable, Sendable {
     let message: String
     let invocationId: String?
     let conversationId: String?
+    let taskId: String?
 }
 
 enum ServerMessage: Sendable {
@@ -251,6 +271,7 @@ enum ServerMessage: Sendable {
     case conversationState(ConversationState)
     case conversationTakenBack(conversationId: String, held: String?)
     case conversationList(taskId: String?, page: [ConversationSummary], elsewhere: [ConversationSummary])
+    case taskFolder(FolderReply)
     /// Traffic meant for other clients.
     case other
 }
@@ -271,6 +292,8 @@ extension ServerMessage: Decodable {
             self = .notification(try c.decode(ClipNotification.self, forKey: .notification))
         case "model_state":
             self = .modelState(try c.decode(ModelStateInfo.self, forKey: .state))
+        case "task_folder":
+            self = .taskFolder(try FolderReply(from: decoder))
         case "error":
             self = .error(try ServerError(from: decoder))
         case "conversation_opened":

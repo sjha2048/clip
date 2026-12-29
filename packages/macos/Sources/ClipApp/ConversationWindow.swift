@@ -58,6 +58,9 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
 
     private var current = Invocation(app: nil)
     private var previousApp: NSRunningApplication?
+    /// What was read of the page and where a new session runs.
+    private let page: PageModel
+    var extensionSetUp: () -> Bool = { SettingsController.extensionSetUp }
 
     // The page.
     private var snapshot: JSONValue?
@@ -147,12 +150,15 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         self.daemon = daemon
         self.draftStore = draftStore ?? DraftStore(fileURL: Self.draftFile)
         self.drafts = self.draftStore.load()
+        page = PageModel(daemon: daemon)
         super.init()
         panel.contentView = view
         panel.delegate = self
         panel.onEscape = { [weak self] in
             guard let self else { return }
-            if self.menuOpen {
+            if self.page.isPicking {
+                self.closePicker()
+            } else if self.menuOpen {
                 self.closeMenu()
             } else {
                 self.hide(restoreFocus: true)
@@ -178,14 +184,45 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         view.onPin = { [weak self] in self?.pinned.toggle() }
         view.onSessions = { [weak self] in self?.toggleMenu() }
         view.onNewSession = { [weak self] in self?.newSession() }
-        view.sessions.onPick = { [weak self] id in self?.pickSession(id) }
+        page.onChange = { [weak self] in
+            guard let self else { return }
+            self.render()
+            if !self.page.isPicking, self.panel.firstResponder === self.view.sessions.keyView, !self.menuOpen {
+                self.focusInput()
+            }
+        }
+        page.onBrowsed = { [weak self] in
+            guard let self, self.isShown else { return }
+            self.panel.makeKeyAndOrderFront(nil)
+            self.render()
+            self.focusInput()
+        }
+        view.pageBar.onToggle = { [weak self] in self?.toggleDetails() }
+        view.pageBar.onPickFolder = { [weak self] in self?.openPicker() }
+        view.pageBar.onSuggestion = { [weak self] in
+            guard let self, let path = self.page.folder?.suggestion else { return }
+            self.notice = nil
+            self.page.requestFolder(choose: .set(path))
+        }
+        view.sessions.onPick = { [weak self] id in
+            guard let self else { return }
+            if self.page.isPicking { self.page.use(id) } else { self.pickSession(id) }
+        }
         view.sessions.onShowAll = { [weak self] in
             self?.showAll = true
             self?.render()
         }
-        view.sessions.keyView.onMove = { [weak self] delta in self?.moveSelection(delta) }
+        view.sessions.keyView.onMove = { [weak self] delta in
+            guard let self else { return }
+            if self.page.isPicking { self.page.move(delta) } else { self.moveSelection(delta) }
+        }
         view.sessions.keyView.onReturn = { [weak self] in
-            if let id = self?.menuSelection { self?.pickSession(id) }
+            guard let self else { return }
+            if self.page.isPicking {
+                if let id = self.page.selection { self.page.use(id) }
+            } else if let id = self.menuSelection {
+                self.pickSession(id)
+            }
         }
         textView.delegate = self
         view.transcript.onToggle = { [weak self] in
@@ -303,6 +340,7 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         menuOpen = false
         notice = nil
         drafts[Self.unboundPage] = nil
+        page.reset()
     }
 
     /// Opens one conversation, from a notification or the menu bar.
@@ -366,7 +404,8 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
 
     /// Clicking anywhere outside Clip hides the window, unless it is pinned. The work goes on.
     func windowDidResignKey(_ notification: Notification) {
-        guard !offscreen, !pinned, panel.isVisible else { return }
+        // The folder panel takes the keyboard while it is open.
+        guard !offscreen, !pinned, panel.isVisible, !page.isBrowsing else { return }
         hide(restoreFocus: false)
     }
 
@@ -461,6 +500,8 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
                 try? await Task.sleep(for: .seconds(30))
                 guard let self, !Task.isCancelled else { return }
                 if self.view.showsList || self.view.showsMenu { self.renderList() }
+                // So do the ages the page's details tell.
+                if self.page.expanded { self.renderPageBar() }
             }
         }
     }
@@ -610,7 +651,7 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
             render()
             return
         }
-        bound(result.task, snapshot: result.snapshot, changes: result.pendingChanges)
+        bound(result.task, snapshot: result.snapshot, read: result.read, changes: result.pendingChanges)
     }
 
     private func choose(_ index: Int) {
@@ -619,16 +660,17 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         candidates = []
         candidateCard = nil
         notice = nil
-        bound(candidate.task, snapshot: candidate.snapshot, changes: candidate.task.pendingChanges)
+        bound(candidate.task, snapshot: candidate.snapshot, read: candidate.read, changes: candidate.task.pendingChanges)
     }
 
-    private func bound(_ task: DurableTask, snapshot: JSONValue?, changes: [ChangeEntry]) {
+    private func bound(_ task: DurableTask, snapshot: JSONValue?, read: PageRead?, changes: [ChangeEntry]) {
         current.task = task
         if case .object(let fields) = snapshot, case .string("revoked") = fields["accessState"] {
             drafts[task.taskId] = nil
         }
         self.snapshot = snapshot
         self.changes = changes
+        page.bound(taskId: task.taskId, read: read)
         labels[task.taskId] = switch task.kind {
         case "scratch": current.appName
         // "demo-repo #42", as the daemon names the page in its lists.
@@ -828,7 +870,7 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
 
     /// The menu while it is open, else the prompt, or the transcript when there is nothing to type into.
     private func focusInput() {
-        let input: NSView = if menuOpen {
+        let input: NSView = if menuOpen || page.isPicking {
             view.sessions.keyView
         } else if readOnly == nil {
             textView
@@ -872,6 +914,7 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
     // MARK: - Conversation
 
     private func attach(_ id: String) {
+        page.closePicker()
         conversationId = id
         state = nil
         loaded = false
@@ -889,7 +932,7 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
 
     /// Return in the prompt.
     private func submit() {
-        guard !current.queued, !menuOpen else { return }
+        guard !current.queued, !menuOpen, !page.isPicking else { return }
         let text = textView.string.trimmed
         if current.bindingError != nil, conversationId == nil {
             sendInvoke(current)
@@ -933,7 +976,11 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
                 current.queued = !text.isEmpty
             }
         } else if let task = current.task, !text.isEmpty {
-            start(text, taskId: task.taskId)
+            if let folder = page.folder, folder.gone == true, let path = folder.path {
+                notice = ("\(PageWording.name(path)) is gone. Choose another folder (⌘O).", true)
+            } else {
+                start(text, taskId: task.taskId)
+            }
         }
         render()
     }
@@ -983,6 +1030,10 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
                pageSessions.contains(where: { $0.conversationId == id })
                || (state?.taskId ?? summary?.taskId) == current.task?.taskId {
                 (changes, pageTitle, snapshot) = ([], nil, nil)
+                page.read = PageRead(state: "nothing")
+                page.expanded = false
+                // The daemon offers no folder for a removed page.
+                page.requestFolder()
             }
             // It could not be opened, or may no longer be shown.
             if (!loaded && !terminal) || message == ConversationMessage.removed {
@@ -1169,10 +1220,31 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         }
     }
 
+    private func toggleDetails() {
+        guard !menuOpen, !page.isPicking, let read = visibleRead, read.state != "nothing" else { return }
+        page.expanded.toggle()
+        render()
+    }
+
+    /// The folder of a new session; an existing one keeps its own.
+    private func openPicker() {
+        guard !loaded, !menuOpen, conversationId == nil, candidates.isEmpty, !current.queued else { return }
+        notice = nil
+        page.openPicker()
+        if page.isPicking { panel.makeFirstResponder(view.sessions.keyView) }
+    }
+
+    private func closePicker() {
+        page.closePicker()
+        render()
+        focusInput()
+    }
+
     /// The next message starts a session; the others stay in the list.
     private func newSession() {
         current.queued = false
         menuOpen = false
+        page.closePicker()
         detach()
         (selection, userChose) = (nil, true)
         openSelected = false
@@ -1193,7 +1265,7 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
     /// ⌘1…⌘9: the targets of an ambiguous page, else the options of the first approval.
     private func pick(_ index: Int) {
         // Never answer something the menu hides.
-        guard !menuOpen else { return }
+        guard !menuOpen, !page.isPicking else { return }
         if !candidates.isEmpty, conversationId == nil {
             choose(index)
         } else if loaded, let request = state?.requests.first(where: \.isApproval),
@@ -1233,6 +1305,8 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         case "p":
             if !event.isARepeat { pinned.toggle() }
         case "t": openInTerminal()
+        case "i": toggleDetails()
+        case "o": openPicker()
         default: return false
         }
         return true
@@ -1333,11 +1407,18 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
             guard taskId == listTask else { return }
             listed(page: page, others: others)
 
+        case .taskFolder(let reply):
+            page.received(reply)
+
         case .error(let error):
             if let id = error.conversationId {
                 refused(id, error.message)
             } else if error.invocationId == current.id {
                 bindingFailed(current, error.message)
+            } else if isShown, error.invocationId == nil, let taskId = error.taskId, taskId == page.taskId {
+                // A folder that could not be chosen.
+                notice = (error.message, true)
+                render()
             }
 
         case .menuStatus, .notification, .modelState, .other:
@@ -1352,6 +1433,7 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
             unconfirmed.removeAll { $0.start == nil }
             for sent in unconfirmed { if let start = sent.start { send(start, for: sent.conversationId) } }
             if isShown, let listTask { requestList(listTask) }
+            if isShown { page.requestFolder() }
             if isShown, let id = conversationId {
                 send(.conversationOpen(conversationId: id), for: id)
                 notice = nil
@@ -1461,12 +1543,12 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
     }
 
     private func render() {
-        view.showsMenu = menuOpen
+        view.showsMenu = menuOpen || page.isPicking
         view.showsTranscript = loaded && !shrunk && !menuOpen
         if panel.isVisible, view.showsTranscript, let id = conversationId {
             onViewed(id)
         }
-        view.showsList = !menuOpen && !loaded && candidates.isEmpty && !pageSessions.isEmpty && returning == nil
+        view.showsList = !view.showsMenu && !loaded && candidates.isEmpty && !pageSessions.isEmpty && returning == nil
         // On the start screen a session waiting on another page must not go unnoticed.
         let waiting = loaded || menuOpen || conversationId != nil
             ? 0 : otherSessions.count { $0.status == .waiting }
@@ -1479,6 +1561,7 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         view.title = title
         textView.textColor = current.queued ? Theme.dim : Theme.text
         renderList()
+        renderPageBar()
         renderCards()
         let held = loaded ? state?.held : nil
         view.setHeld(held == returnedHeld ? nil : held)
@@ -1501,9 +1584,74 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         }.joined(separator: " · ")
     }
 
+    /// What the bar says the agent gets from the page: the page's read, or the open session's.
+    private var visibleRead: PageRead? {
+        guard loaded else { return candidates.isEmpty ? page.read : nil }
+        let pageTask = current.task?.taskId ?? current.requestedTaskId
+        let samePage = (state?.taskId ?? summary?.taskId ?? pageTask) == pageTask
+        return PageWording.inConversation(
+            page: candidates.isEmpty && samePage ? page.read : nil, session: state?.read)
+    }
+
+    private func renderPageBar() {
+        var bar = PageBarContent()
+        let takesExtension = current.bundleId.map(BrowserCapture.takesExtension) ?? true
+        let read = visibleRead
+        if loaded {
+            if let folder = state?.folder {
+                bar.folder = PageWording.openSessionFolder(folder)
+                bar.folderTip = folder.path.map { "This session works in \($0)" }
+                    ?? "This session works in an empty folder"
+            }
+        } else if candidates.isEmpty, let folder = page.folder {
+            bar.folder = PageWording.newSessionFolder(folder)
+            bar.folderTip = "\(folder.path ?? "An empty folder"). Choose the folder for new sessions on this page (⌘O)"
+            bar.picksFolder = true
+            bar.folderGone = folder.gone == true
+            if let path = folder.suggestion {
+                bar.suggestion = "Use \(PageWording.name(path))"
+                bar.suggestionTip = "\(path), chosen for another page from here"
+            }
+        }
+        if let read {
+            let age = SessionRowText.age(Date(timeIntervalSince1970: (read.readAt ?? 0) / 1000), now: now())
+            var source = "this page"
+            if current.requestedTaskId == nil {
+                if case .tab = current.capture {} else { source = current.appName }
+            }
+            let setUp = extensionSetUp()
+            bar.line = PageWording.summary(
+                read, age: age, source: source, takesExtension: takesExtension, extensionSetUp: setUp)
+            bar.isWarning = read.state == "url-only"
+            if bar.line != nil, read.state != "nothing" {
+                bar.details = PageWording.details(
+                    read, age: age, takesExtension: takesExtension, extensionSetUp: setUp)
+            }
+            bar.expanded = page.expanded
+        } else if !loaded, current.task == nil, candidates.isEmpty, current.bindingError == nil,
+                  current.requestedTaskId == nil {
+            switch current.capture {
+            case nil, .tab: bar.line = "Reading the page…"
+            default: break
+            }
+        }
+        view.pageBar.show(bar)
+    }
+
     private func renderList() {
         let now = now()
-        if view.showsMenu {
+        if page.isPicking {
+            view.sessions.show(
+                page.sections.map { section in
+                    SessionSection(heading: section.heading, rows: section.rows.map { row in
+                        let status = row.isCurrent ? "current" : row.detail
+                        return SessionRow(
+                            id: row.id, title: row.title, chip: nil, status: status, state: status,
+                            statusColor: Theme.dim, dot: row.isCurrent ? Theme.green : Theme.chipBorder)
+                    })
+                },
+                selected: page.selection)
+        } else if view.showsMenu {
             var sections: [SessionSection] = []
             if !pageSessions.isEmpty {
                 sections.append(SessionSection(heading: "This page", rows: pageSessions.map {
@@ -1613,7 +1761,7 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
 
     private func renderNotice() {
         var shown = notice
-        if menuOpen {
+        if view.showsMenu {
             // Only what was asked in the menu; the conversation's own lines are behind it.
         } else if let error = current.bindingError {
             shown = (error, true)
@@ -1651,6 +1799,10 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
 
     private func renderStatus() {
         var line = (loaded ? state.map(Self.agentLine) : nil) ?? agentLine
+        if page.isPicking {
+            view.setStatus("New sessions only · ↑↓ Choose · ⏎ Use", hints: "Esc Back")
+            return
+        }
         if menuOpen {
             view.setStatus("⌘K Close · ↑↓ Choose", hints: "⌘T Open in Terminal · ⌘N New session")
             return
@@ -1719,7 +1871,9 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
             let verb = session.readOnly != nil ? "Read" : (session.status == .waiting ? "Answer" : "Continue")
             return "\(verb) “\(title)”…"
         }
-        if case .tab = current.capture { return "Ask about this page…" }
-        return "Ask anything…"
+        guard case .tab = current.capture else { return "Ask anything…" }
+        // Until the page is read, and until one is chosen, nothing is claimed about it.
+        if current.task == nil { return "Ask anything…" }
+        return PageWording.prompt(state: page.read?.state)
     }
 }

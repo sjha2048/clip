@@ -18,6 +18,7 @@ import {
   type InvocationResult,
   type MemoryEntryInput,
   type MenuStatus,
+  type PageRead,
   type PendingApproval,
   type ObservedSourceState,
   type RecallResultItem,
@@ -41,7 +42,9 @@ import {
   recallAcrossState,
   writeMemoryView,
 } from "./memory.ts";
+import { pageRead } from "./page-read.ts";
 import { artifactDir, memoryMarkdownPath, workspaceDir } from "./paths.ts";
+import { copyPin } from "./pins.ts";
 import { dirOwner, recallView } from "./recall.ts";
 import { detectChanges, resolveSourceInvocation, type SourceCaptureInput } from "./sources/index.ts";
 import { ClipStore, decisionSources } from "./store.ts";
@@ -61,6 +64,10 @@ interface Binding {
   snapshot: SourceSnapshot;
   /** Set when the user has to choose, with the reason why. */
   choice?: { reason: string; candidates: BindingCandidate[] };
+  /** The snapshot was not captured now. */
+  earlier?: boolean;
+  /** Why the browser gave no page text, should it turn out that there is none. */
+  missing?: PageRead["missing"];
 }
 
 function makeId(prefix: string): string {
@@ -123,21 +130,27 @@ export class TaskRuntime {
     // Opened from a notification or the menu bar: the page in front is irrelevant.
     if (input.taskId) {
       const task = this.requireTask(input.taskId);
-      return this.describe(invocationId, { task, snapshot: this.snapshotOf(task) });
+      return this.describe(invocationId, { task, snapshot: this.snapshotOf(task), earlier: true });
     }
 
     const captured = input.text || input.selection || input.structured;
-    const captures = input.url && !captured ? await this.companions.request(input.url) : [];
-    if (captures.length === 0) return this.describe(invocationId, this.bind(input));
+    const asked = Boolean(input.url) && !captured;
+    const captures = asked ? await this.companions.request(input.url!) : [];
+    if (captures.length === 0) {
+      const missing = !asked ? undefined : this.companions.connected ? "no-reply" : "no-extension";
+      return this.describe(invocationId, { ...this.bind(input), missing });
+    }
 
-    const bindings = captures.map(({ profile, capture }) =>
-      this.bind({ ...input, ...capture, scope: { ...input.scope, profile } }),
-    );
+    const bindings = captures.map(({ profile, capture }): Binding => ({
+      ...this.bind({ ...input, ...capture, scope: { ...input.scope, profile } }),
+      missing: capture.accessState === "denied" ? "not-allowed" : "no-text",
+    }));
     const [first] = bindings;
     if (bindings.length === 1) return this.describe(invocationId, first!);
-    const candidates = bindings.map(({ task, snapshot }, index) => {
+    const candidates = bindings.map(({ task, snapshot, missing }, index) => {
       const work = this.hasHistory(task) ? `continue "${task.objective ?? task.decisions[0]?.text}"` : "no earlier work";
-      return { task, snapshot, label: `Chrome profile ${index + 1}: ${work}` };
+      const read = this.readOf(task, snapshot, { missing });
+      return { task, snapshot, read, label: `Chrome profile ${index + 1}: ${work}` };
     });
     return this.describe(invocationId, {
       ...first!,
@@ -342,17 +355,30 @@ export class TaskRuntime {
     return task.decisions.filter((d) => d.status === "proposed" && !revoked([task.scopedKey, ...decisionSources(d)]));
   }
 
-  private describe(invocationId: string, { task, snapshot, choice }: Binding): InvocationResult {
+  private describe(invocationId: string, { task, snapshot, choice, earlier, missing }: Binding): InvocationResult {
     return {
       invocationId,
       bindingStatus: choice ? "ambiguous" : task.kind === "scratch" ? "scratch" : "bound",
       ambiguityReason: choice?.reason,
-      candidates: choice?.candidates,
+      candidates: choice?.candidates.map((candidate) => ({
+        ...candidate,
+        read: candidate.read ?? this.readOf(candidate.task, candidate.snapshot, { missing }),
+      })),
       task,
       snapshot,
+      read: this.readOf(task, snapshot, { earlier, missing }),
       // Changes quote the page, so removed access withholds them.
       pendingChanges: this.store.revocations()([task.scopedKey]) ? [] : task.pendingChanges,
     };
+  }
+
+  private readOf(
+    task: DurableTask,
+    snapshot: SourceSnapshot,
+    options: { earlier?: boolean; missing?: PageRead["missing"] },
+  ): PageRead {
+    if (this.store.revocations()([task.scopedKey])) return { state: "nothing", readAt: snapshot.capturedAt };
+    return pageRead(this.stateDir, task.taskId, snapshot, options);
   }
 
   /** Directory for an item's memory.md. The side panel uses the same one for the same profile. */
@@ -645,6 +671,8 @@ export class TaskRuntime {
     task.scopedKey = scopedKey;
     task.scope = scope;
     task.memoryId = this.openMemory(scopedKey, { label: task.label, kind: task.kind, url: task.returnUrl });
+    // The folder chosen for the page comes along.
+    copyPin(this.stateDir, previousKey, scopedKey);
 
     const target = memoryMarkdownPath(task.memoryId, this.stateDir);
     if (!fs.existsSync(target)) {

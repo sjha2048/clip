@@ -3,11 +3,20 @@
  * only draws them, so a snapshot plus later changes is all it ever needs.
  */
 
+import type { PageRead } from "./tasks.ts";
+
 /**
  * "waiting": an approval or question is open. "stopped": the user stopped the last turn.
  * "failed": see `error`; a new prompt tries again.
  */
 export type ConversationStatus = "starting" | "working" | "waiting" | "idle" | "stopped" | "failed";
+
+/** Where a session runs. Without a `path` it has no repository. */
+export interface SessionFolder {
+  path?: string;
+  /** It runs in a pull request worktree of that checkout. */
+  worktree?: boolean;
+}
 
 export type ConversationItem =
   | { id: string; kind: "message"; text: string }
@@ -97,6 +106,10 @@ export interface ConversationState {
   /** A message typed during a turn, sent when the turn ends. */
   held?: string;
   requests: ConversationRequest[];
+  /** What the session was last sent of its page, when that is known. */
+  read?: PageRead;
+  /** Absent until the session has a folder. */
+  folder?: SessionFolder;
 }
 
 /** One row in the list of sessions. */

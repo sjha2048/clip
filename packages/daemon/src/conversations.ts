@@ -15,6 +15,7 @@ import {
   type ConversationStatus,
   type ConversationSummary,
   type DurableTask,
+  type PageRead,
   type PendingApproval,
   type ServerMessage,
   type SourceSnapshot,
@@ -22,6 +23,7 @@ import {
 import type { AcpClient, AcpEvent, AcpOpenOptions, AcpSession } from "./acp.ts";
 import { decideApproval, draftCard } from "./approvals.ts";
 import { loadAcpAgent } from "./config.ts";
+import { repoRootFor, sessionFolder } from "./folder.ts";
 import { taskIdToUuid } from "./identity.ts";
 import {
   hasTerminalRecord,
@@ -30,6 +32,7 @@ import {
   removeTerminalRecord,
   terminalRecords,
 } from "./open-terminal.ts";
+import { pageRead, savedRead } from "./page-read.ts";
 import type { TaskRuntime } from "./runtime.ts";
 import type { ClientSink } from "./sessions.ts";
 import { REVOKED_PAGE, type ClipStore, type ConversationRow } from "./store.ts";
@@ -66,6 +69,8 @@ interface Conversation {
   handingOver?: boolean;
   held?: string;
   model?: string;
+  /** What was last sent of the page. */
+  read?: PageRead;
   /** What the agent asks. The task's proposed decisions and drafts are added to each state. */
   requests: ConversationRequest[];
   /** Clients that get the items. */
@@ -287,7 +292,12 @@ export class Conversations {
     if (this.store.revocations()([task.scopedKey])) throw new Error(REVOKED_PAGE);
     if (snapshot && !snapshot.artifact?.key) throw new Error("The captured page is incomplete. Open Clip again on it.");
 
-    this.opts.runtime.acceptSnapshot(task, snapshot ?? this.opts.runtime.snapshotOf(task));
+    const capture = snapshot ?? this.opts.runtime.snapshotOf(task);
+    this.opts.runtime.acceptSnapshot(task, capture);
+    const root = repoRootFor(this.opts.stateDir, task, capture.artifact?.repo);
+    if (root !== undefined && fs.statSync(root, { throwIfNoEntry: false })?.isDirectory() !== true) {
+      throw new Error(`The checkout at ${root} is gone. Choose another folder for this page, then try again.`);
+    }
     task.objective ??= prompt.slice(0, 240);
     this.store.upsertTask(task);
     for (const other of this.live.values()) {
@@ -549,13 +559,17 @@ export class Conversations {
   ): Promise<void> {
     const { row } = conversation;
     const previousHash = row.contextHash;
+    const previousRead = conversation.read;
     let sentHash: string | undefined;
     let status: ConversationStatus = "idle";
     let failure: string | undefined;
     let note: string | undefined;
     let handed = false;
     try {
-      const { workspace, keepContext } = await untilAborted(this.prepare(conversation, snapshot, signal), signal);
+      const { workspace, capture, keepContext } = await untilAborted(
+        this.prepare(conversation, snapshot, signal),
+        signal,
+      );
       if (workspace.note) {
         this.push(conversation, conversation.transcript.setNote("clip-folder", workspace.note));
       }
@@ -573,6 +587,7 @@ export class Conversations {
       // Sent with the first message, after compaction, and when the page has changed since.
       if (row.contextHash === undefined || (!keepContext && workspace.context.hash !== row.contextHash)) {
         sentHash = row.contextHash = workspace.context.hash;
+        conversation.read = pageRead(this.opts.stateDir, row.taskId, capture);
         const text = wrapContext(workspace.context.text);
         content.unshift(
           session.takesContext
@@ -597,7 +612,10 @@ export class Conversations {
         status = "failed";
         failure = userMessage(error);
         // Not known to have arrived, unless compaction has cleared it in the meantime.
-        if (sentHash !== undefined && row.contextHash === sentHash) row.contextHash = previousHash;
+        if (sentHash !== undefined && row.contextHash === sentHash) {
+          row.contextHash = previousHash;
+          conversation.read = previousRead;
+        }
       }
     }
     if (this.lifetime.signal.aborted || this.live.get(row.id) !== conversation) return;
@@ -629,7 +647,7 @@ export class Conversations {
     conversation: Conversation,
     snapshot: SourceSnapshot | undefined,
     signal: AbortSignal,
-  ): Promise<{ workspace: Workspace; keepContext: boolean }> {
+  ): Promise<{ workspace: Workspace; capture: SourceSnapshot; keepContext: boolean }> {
     const { row } = conversation;
     const { runtime, stateDir, shellEnv } = this.opts;
     const task = this.store.getTask(row.taskId);
@@ -652,7 +670,7 @@ export class Conversations {
     row.cwd = workspace.cwd;
     row.sources = [...new Set([...row.sources, ...workspace.context.sources])];
     this.store.upsertConversation(row);
-    return { workspace, keepContext };
+    return { workspace, capture, keepContext };
   }
 
   // ---- Sessions ----
@@ -839,9 +857,19 @@ export class Conversations {
   }
 
   private add(row: ConversationRow): Conversation {
+    // Of a session from before this run of the daemon, only the saved copy is known.
+    const task = this.store.getTask(row.taskId);
+    const read: PageRead | undefined =
+      row.contextHash === undefined
+        ? undefined
+        : (savedRead(this.opts.stateDir, row.taskId) ??
+          (task?.returnUrl
+            ? { state: "url-only", url: task.returnUrl, readAt: row.lastActiveAt }
+            : { state: "nothing", readAt: row.lastActiveAt }));
     const conversation: Conversation = {
       row,
       transcript: new Transcript(this.refusalsOf(row.id)),
+      read,
       requests: [],
       viewers: new Set(),
       opening: new Set(),
@@ -895,8 +923,9 @@ export class Conversations {
     return { type: "conversation_opened", state: this.state(conversation), items };
   }
 
-  private state({ row, model, held, requests }: Conversation): ConversationState {
-    const { id: conversationId, taskId, title, agent, status, error } = row;
+  private state({ row, model, held, requests, read }: Conversation): ConversationState {
+    const { id: conversationId, taskId, title, agent, status, error, cwd } = row;
+    const folder = cwd === undefined ? undefined : sessionFolder(this.opts.stateDir, cwd);
     const { runtime } = this.opts;
     const added = [
       // One at a time, oldest first: nothing waits for them, so they must not bury the conversation.
@@ -905,7 +934,10 @@ export class Conversations {
         .proposedDecisions(taskId)
         .map(({ id, text, rationale }): ConversationRequest => ({ id, kind: "decision", text, rationale })),
     ];
-    return { conversationId, taskId, title, agent, model, status, error, held, requests: [...requests, ...added] };
+    return {
+      conversationId, taskId, title, agent, model, status, error, held, read, folder,
+      requests: [...requests, ...added],
+    };
   }
 
   private push(conversation: Conversation, changes: ConversationItemChange[]): void {

@@ -143,6 +143,8 @@ struct ConversationState: Decodable, Sendable {
     let error: String?
     let held: String?
     let requests: [ConversationRequest]
+    let read: PageRead?
+    let folder: SessionFolder?
 }
 
 /// One row in the list of sessions.

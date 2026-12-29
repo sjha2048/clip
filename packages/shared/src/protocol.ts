@@ -22,6 +22,7 @@ import type {
   MenuStatus,
   RecallResultItem,
   SourceSnapshot,
+  TaskFolder,
 } from "./tasks.ts";
 
 /** What the browser companion read from one tab. */
@@ -376,6 +377,15 @@ export type ClientMessage =
       taskId: string;
     }
   | {
+      /** The folder a new session on the task's page would run in, answered with `task_folder`. */
+      type: "task_folder";
+      taskId: string;
+      /** Present to choose a folder for the page first; null drops the choice. */
+      path?: string | null;
+      /** Also list the checkouts the user can choose from. */
+      list?: boolean;
+    }
+  | {
       /** Sent once by the browser companion so the daemon can ask it for captures. */
       type: "companion_hello";
       /** Random ID stored per browser profile. */
@@ -527,6 +537,15 @@ export type ServerMessage =
   | {
       type: "repos";
       repos: LocalRepoDescriptor[];
+    }
+  | {
+      type: "task_folder";
+      taskId: string;
+      /** Absent when access to the page was removed. */
+      folder?: TaskFolder;
+      checkouts?: LocalRepoDescriptor[];
+      /** Folders chosen lately, those for pages from the same place first. */
+      recent?: string[];
     }
   | {
       type: "workstreams";
@@ -753,6 +772,12 @@ export function isClientMessage(value: unknown): value is ClientMessage {
     case "acknowledge_changes":
     case "get_task":
       return typeof v.taskId === "string" && v.taskId.length > 0;
+    case "task_folder":
+      return (
+        isId(v.taskId) &&
+        (v.path === undefined || v.path === null || (typeof v.path === "string" && v.path.startsWith("/"))) &&
+        (v.list === undefined || typeof v.list === "boolean")
+      );
     case "companion_hello":
       return typeof v.profile === "string" && v.profile.length > 0;
     case "capture_result":
@@ -863,6 +888,8 @@ export function isServerMessage(value: unknown): value is ServerMessage {
       return typeof v.state === "object" && v.state !== null;
     case "repos":
       return Array.isArray(v.repos);
+    case "task_folder":
+      return typeof v.taskId === "string";
     case "workstreams":
       return Array.isArray(v.workstreams);
     case "invoked":

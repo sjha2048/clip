@@ -55,6 +55,7 @@ struct RenderStates {
         "01-new-page", "04-conversation", "05-long-reply", "07-diff-expanded", "08-command-output",
         "09-approval-long", "10-question", "15-list-pull-request", "18-menu", "20-show-all-open",
         "21-read-only", "26-decision", "29-draft-long", "31-pinned", "33-waiting-elsewhere-list",
+        "33-read-partial-open", "35-folder-picker",
     ]
 
     func run() {
@@ -65,12 +66,13 @@ struct RenderStates {
             FileHandle.standardError.write(Data("clip: \(error)\n".utf8))
             exit(1)
         }
-        let scenes = Self.windowScenes() + Self.listScenes() + Self.returnScenes()
+        let scenes = Self.windowScenes() + Self.listScenes() + Self.returnScenes() + Self.pageScenes()
         func render(_ selected: [(String, (WindowScene) -> Void)], suffix: String) {
             for (name, fill) in selected {
                 let daemon = Recorder()
                 let controller = ConversationController(daemon: daemon, draftStore: DraftStore(fileURL: nil))
                 controller.offscreen = true
+                controller.extensionSetUp = { false }
                 controller.now = { Self.listNow }
                 controller.fixtureSource = (
                     "Google Chrome", .tab(url: "https://github.com/example/clip/pull/11", title: "Model picker")
@@ -143,17 +145,21 @@ struct RenderStates {
         func bind(
             _ extra: [String: Any] = [:], kind: String = "github-pr", label: String = "clip#11",
             title: String = "model picker by sahil · Pull Request #11 · example/clip",
-            sessions: [[String: Any]] = [], elsewhere: [[String: Any]] = []
+            sessions: [[String: Any]] = [], elsewhere: [[String: Any]] = [],
+            folder: [String: Any]? = ["path": RenderStates.checkout, "automatic": RenderStates.checkout]
         ) {
             let task = RenderStates.task(["kind": kind, "label": label])
             var result: [String: Any] = [
-                "snapshot": ["title": title],
+                "snapshot": ["title": title], "read": RenderStates.read(),
                 "invocationId": daemon.invocationId, "bindingStatus": "bound", "task": task,
                 "pendingChanges": [Any](),
             ]
             result.merge(extra) { $1 }
             deliver(["type": "invoked", "result": result])
             if result["bindingStatus"] as? String == "bound" {
+                var reply: [String: Any] = ["type": "task_folder", "taskId": "t"]
+                if let folder { reply["folder"] = folder }
+                deliver(reply)
                 deliver(["type": "conversation_list", "taskId": "t", "page": sessions, "elsewhere": elsewhere])
             }
         }
@@ -172,6 +178,7 @@ struct RenderStates {
             var state: [String: Any] = [
                 "conversationId": daemon.conversationId, "taskId": "t", "title": "fix the Tab bug in the picker",
                 "agent": "omp", "model": "Sonnet 5.6", "status": status, "requests": [Any](),
+                "read": RenderStates.read(), "folder": ["path": RenderStates.checkout, "worktree": true],
             ]
             state.merge(extra) { $1 }
             return state
@@ -187,6 +194,90 @@ struct RenderStates {
             let first: [String: Any] = ["id": "m1", "kind": "message", "text": message]
             deliver(["type": "conversation_opened", "state": state(status, extra), "items": [first] + items])
         }
+    }
+
+    private static let checkout = "/Users/sam/code/clip"
+
+    /// What was read of the page, four minutes ago.
+    private static func read(_ state: String = "full", _ extra: [String: Any] = [:]) -> [String: Any] {
+        var read: [String: Any] = [
+            "state": state, "url": "https://github.com/example/clip/pull/11", "chars": 12_480,
+            "parts": ["description", "3 comments", "2 checks"],
+            "readAt": (listNow.timeIntervalSince1970 - 240) * 1000,
+        ]
+        read.merge(extra) { $1 }
+        return read
+    }
+
+    private static let ticket = "https://acme.atlassian.net/browse/PAY-214"
+
+    /// A page of which only the address was read.
+    private static func unread(_ missing: String) -> [String: Any] {
+        ["read": [
+            "state": "url-only", "url": ticket, "missing": missing, "readAt": listNow.timeIntervalSince1970 * 1000,
+        ]]
+    }
+
+    private static func bindTicket(_ scene: WindowScene, _ read: [String: Any], folder: [String: Any]) {
+        scene.bind(read, kind: "jira", label: "PAY-214", title: "[PAY-214] Retry failed payments - Jira", folder: folder)
+    }
+
+    private static func pageScenes() -> [(String, (WindowScene) -> Void)] {
+        let picker: [String: Any] = [
+            "type": "task_folder", "taskId": "t", "folder": [String: Any](),
+            "recent": ["/Users/sam/code/billing-api", "/Users/sam/code/web"],
+            "checkouts": ["billing-api", "clip", "design-system", "web"].map { ["path": "/Users/sam/code/\($0)", "name": $0] },
+        ]
+        return [
+            ("31-read-address-only", { bindTicket($0, unread("no-extension"), folder: [:]) }),
+            ("32-read-not-allowed-open", { scene in
+                bindTicket(scene, unread("not-allowed"), folder: ["suggestion": "/Users/sam/code/billing-api"])
+                scene.controller.view.pageBar.onToggle()
+                scene.type("why do retries stop after three?")
+            }),
+            ("33-read-partial-open", { scene in
+                scene.bind(
+                    ["read": read("partial", [
+                        "note": "Off-screen Notion blocks and collapsed toggles may be missing.",
+                        "url": "https://www.notion.so/acme/Downloads-Spec", "chars": 3_204, "parts": ["6 sections"],
+                        "selection": "The offline cache is capped at 500 MB and evicts the least recently opened files first. Anything pinned stays.",
+                        "links": ["PAY-214", "clip#11", "Billing plan", "Offline study"],
+                    ])],
+                    kind: "notion", label: "Downloads Spec", title: "Downloads Spec", folder: [:])
+                scene.controller.view.pageBar.onToggle()
+            }),
+            ("34-read-saved-conversation", { scene in
+                scene.bind(unread("no-reply"), kind: "jira", label: "PAY-214", title: "PAY-214", folder: [:])
+                scene.send("turn the criteria into tests")
+                let sent = read("full", ["url": ticket, "parts": ["description", "status"]])
+                let state = scene.state("idle", ["read": sent, "folder": [String: Any]()])
+                scene.deliver(["type": "conversation_opened", "state": state, "items": [
+                    ["id": "m1", "kind": "message", "text": "turn the criteria into tests"],
+                    reply("p1", "Three criteria, three tests. The second one needs a fake clock."),
+                ]])
+                scene.controller.view.pageBar.onToggle()
+            }),
+            ("35-folder-picker", { scene in
+                bindTicket(scene, unread("no-extension"), folder: [:])
+                scene.controller.view.pageBar.onPickFolder()
+                scene.deliver(picker)
+            }),
+            ("36-folder-gone", { scene in
+                bindTicket(
+                    scene, ["read": read()],
+                    folder: ["path": "/Users/sam/code/billing-service-api", "gone": true, "chosen": true])
+                scene.send("add the retry test")
+            }),
+            ("37-reading", { _ in }),
+            ("38-read-removed", { scene in
+                scene.bind(["read": ["state": "nothing", "readAt": 0]], folder: nil)
+            }),
+            ("39-long-folder", { scene in
+                bindTicket(
+                    scene, unread("no-extension"),
+                    folder: ["path": "/Users/sam/code/my_company_billing_service_api", "chosen": true])
+            }),
+        ]
     }
 
     private static func tool(

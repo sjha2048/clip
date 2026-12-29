@@ -5,6 +5,8 @@ import AppKit
 @MainActor
 final class SettingsController: NSObject, NSWindowDelegate {
     private static let companionKey = "companionDaemonPath"
+    /// Whether this app connected the Chrome extension.
+    static var extensionSetUp: Bool { UserDefaults.standard.string(forKey: companionKey) != nil }
 
     private let hotKey: HotKeyController
     var onShortcutChanged: () -> Void = {}
@@ -224,7 +226,7 @@ final class SettingsController: NSObject, NSWindowDelegate {
         }
         display(
             shortcut: hotKey.shortcut, status: hotKey.status,
-            extensionSetUp: UserDefaults.standard.string(forKey: Self.companionKey) != nil)
+            extensionSetUp: Self.extensionSetUp)
     }
 
     /// Keeps the settings controls in step with a text size changed by the window's shortcuts.

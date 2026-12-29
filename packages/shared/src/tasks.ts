@@ -177,11 +177,52 @@ export interface ClipNotification {
   createdAt: number;
 }
 
+/** What a session gets from its page, in facts the window can state. */
+export interface PageRead {
+  /**
+   * "saved": the page was not read this time, and the agent gets what an earlier read kept.
+   * "url-only": the address and title. "nothing": not even those.
+   */
+  state: "full" | "partial" | "selection-only" | "url-only" | "saved" | "nothing";
+  /** Why only part of the page was read. */
+  note?: string;
+  url?: string;
+  /** Length of the page text. */
+  chars?: number;
+  /** What else was read, e.g. "3 comments". */
+  parts?: string[];
+  /** The start of the selection. */
+  selection?: string;
+  /** Labels of the links found on the page. */
+  links?: string[];
+  readAt: number;
+  /**
+   * Why the page text was not read this time, as far as the daemon can tell: no browser extension
+   * is connected, a connected one did not send this page, it may not read this site, or it sent no text.
+   */
+  missing?: "no-extension" | "no-reply" | "not-allowed" | "no-text";
+}
+
+/** The folder a new session on a page runs in. */
+export interface TaskFolder {
+  /** Absent: no repository, so the session gets an empty folder. */
+  path?: string;
+  /** The folder no longer exists, and a session cannot start in it. */
+  gone?: boolean;
+  /** Chosen by the user, not matched to the page's repository. */
+  chosen?: boolean;
+  /** The checkout matched to the page, which dropping the choice goes back to. */
+  automatic?: string;
+  /** Chosen last for another page from the same place. Offered, never applied. */
+  suggestion?: string;
+}
+
 /** One target the user can pick when the page alone does not identify the task. */
 export interface BindingCandidate {
   task: DurableTask;
   /** What this target's own browser profile captured. Submit this one, never another target's. */
   snapshot: SourceSnapshot;
+  read?: PageRead;
   /** Text that tells the choices apart. */
   label: string;
 }
@@ -194,6 +235,8 @@ export interface InvocationResult {
   candidates?: BindingCandidate[];
   task: DurableTask;
   snapshot?: SourceSnapshot;
+  /** What `snapshot` gives a session. */
+  read?: PageRead;
   pendingChanges: ChangeEntry[];
 }
 

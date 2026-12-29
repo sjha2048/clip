@@ -148,12 +148,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             refreshMenu()
         case .modelState(let state):
             settings?.updateModelState(state)
-        case let .error(error) where error.invocationId == nil && error.conversationId == nil:
+        case let .error(error) where error.invocationId == nil && error.conversationId == nil && error.taskId == nil:
             settings?.choiceRejected(error.message)
         case let .error(error) where error.message == ConversationMessage.removed:
             if let id = error.conversationId { monitor.removed(id) }
         case .invoked, .error, .conversationOpened, .conversationItems, .conversationState, .conversationTakenBack,
-             .conversationList, .other:
+             .conversationList, .taskFolder, .other:
             break
         }
         // A list without a task is the monitor's; one with a task is the window's.

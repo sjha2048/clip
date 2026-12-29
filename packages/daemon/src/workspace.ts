@@ -9,6 +9,7 @@ import path from "node:path";
 import { keyToSessionId, type DurableTask, type SourceSnapshot } from "@clip/shared";
 import { buildBrief } from "./brief.ts";
 import { writeArtifactContext } from "./context.ts";
+import { repoRootFor, sessionFolder } from "./folder.ts";
 import { artifactDirId, privateDirId } from "./identity.ts";
 import { ensureArtifactMemory, filterMemory, memoryEntryIds, terminalId } from "./memory.ts";
 import {
@@ -22,7 +23,6 @@ import {
   worktreesDir,
 } from "./paths.ts";
 import { loadPins } from "./pins.ts";
-import { matchLocalRepo } from "./repo-match.ts";
 import type { ClipStore } from "./store.ts";
 import { getWorkstreamForArtifact } from "./workstreams.ts";
 import {
@@ -119,11 +119,18 @@ export async function prepareWorkspace(input: {
 
   let repoRoot: string | undefined;
   if (!revokedAtStart) {
-    repoRoot =
-      loadPins(stateDir)[task.scopedKey] ?? (repo ? matchLocalRepo(repo, stateDir) : undefined) ?? task.repoRoot;
+    if (input.cwd) {
+      // An existing session keeps its repository, whatever was chosen for new ones since.
+      const folder = sessionFolder(stateDir, input.cwd);
+      // A worktree that no longer says which checkout it came from is looked up as before.
+      const lost = folder.worktree && folder.path === input.cwd;
+      repoRoot = lost ? repoRootFor(stateDir, task, repo) : folder.path;
+    } else {
+      repoRoot = repoRootFor(stateDir, task, repo);
+    }
     if (repoRoot && !fs.existsSync(repoRoot)) {
       if (!input.cwd) {
-        throw new Error(`The checkout at ${repoRoot} is gone. Pin another checkout for this item, then try again.`);
+        throw new Error(`The checkout at ${repoRoot} is gone. Choose another folder for this page, then try again.`);
       }
       repoRoot = undefined;
     }
@@ -269,7 +276,9 @@ export async function prepareWorkspace(input: {
     // them. The sessions that had seen one are closed by the removal.
     const removed = store.revocations();
     stored.exposedSources = [...new Set([...(stored.exposedSources ?? []), ...sources])].filter((key) => !removed([key]));
-    stored.repoRoot = repoRoot ?? stored.repoRoot;
+    // What a new session found, for when the match is gone later. A pin is kept by itself, so
+    // that dropping it really goes back.
+    if (!input.cwd && !loadPins(stateDir)[task.scopedKey]) stored.repoRoot = repoRoot ?? stored.repoRoot;
     store.upsertTask(stored);
   }
 
