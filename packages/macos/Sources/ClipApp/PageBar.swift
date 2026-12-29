@@ -153,13 +153,14 @@ private final class TextButton: NSButton {
 
     @objc private func fire() { handler() }
 
-    func show(_ text: String, color: NSColor, mode: NSLineBreakMode = .byWordWrapping) {
+    /// `spoken` is the text without its triangle.
+    func show(_ text: String, spoken: String?, color: NSColor, mode: NSLineBreakMode = .byWordWrapping) {
         let style = NSMutableParagraphStyle()
         style.lineBreakMode = mode
         attributedTitle = NSAttributedString(
             string: text, attributes: [.font: Theme.small, .foregroundColor: color, .paragraphStyle: style])
         // VoiceOver reads the cell, not the control.
-        cell?.setAccessibilityLabel(text)
+        cell?.setAccessibilityLabel(spoken)
         cell?.setAccessibilityTitle("")
         needsDisplay = true
     }
@@ -236,18 +237,20 @@ final class PageBarView: NSView {
         details.textColor = Theme.dim
         line.isHidden = content.line == nil
         let chevron = content.details.isEmpty ? "" : content.expanded ? "▾ " : "▸ "
-        line.show(chevron + (content.line ?? ""), color: content.isWarning ? Theme.yellow : Theme.dim)
+        line.show(
+            chevron + (content.line ?? ""), spoken: content.line, color: content.isWarning ? Theme.yellow : Theme.dim)
         line.isEnabled = !content.details.isEmpty
         line.toolTip = content.details.isEmpty ? nil : "What Clip read (⌘I)"
         folder.isHidden = content.folder == nil
         folder.show(
-            (content.folder ?? "") + (content.picksFolder ? " ▾" : ""),
+            (content.folder ?? "") + (content.picksFolder ? " ▾" : ""), spoken: content.folder,
             color: content.folderGone ? Theme.red : content.picksFolder ? Theme.link : Theme.dim,
             mode: .byTruncatingMiddle)
         folder.isEnabled = content.picksFolder
         folder.toolTip = content.folderTip
         suggestion.isHidden = content.suggestion == nil
-        suggestion.show(content.suggestion ?? "", color: Theme.yellow, mode: .byTruncatingTail)
+        suggestion.show(
+            content.suggestion ?? "", spoken: content.suggestion, color: Theme.yellow, mode: .byTruncatingTail)
         suggestion.toolTip = content.suggestionTip
         details.stringValue = content.details.joined(separator: "\n")
         details.isHidden = !content.expanded || content.details.isEmpty

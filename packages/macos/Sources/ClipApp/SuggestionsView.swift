@@ -138,7 +138,7 @@ final class SuggestionsView: NSView {
     override var isFlipped: Bool { true }
 
     var contentHeight: CGFloat {
-        rows.isEmpty ? 0 : Self.headingHeight + CGFloat(rows.count) * Self.pitch + Self.bottom
+        rows.isEmpty ? 0 : ceil(Self.headingHeight + CGFloat(rows.count) * Self.pitch + Self.bottom)
     }
 
     /// How many suggestions are actually on screen: all of them or none.
@@ -148,7 +148,8 @@ final class SuggestionsView: NSView {
 
     /// All rows when they fit in `available`, else none: a step is never cut in half.
     func height(fitting available: CGFloat) -> CGFloat {
-        available >= contentHeight ? contentHeight : 0
+        // Sums of scaled heights are off by a rounding error.
+        available + 0.5 >= contentHeight ? contentHeight : 0
     }
 
     func restyle() { show(suggestions) }

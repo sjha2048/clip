@@ -977,8 +977,8 @@ final class ConversationContentView: NSView {
             + Self.footerHeight
         // Suggestions show together or not at all, and only in room the sessions leave.
         guard showsSuggestions, suggestions.contentHeight > 0,
-              base + suggestions.contentHeight <= maxHeight else { return base }
-        return base + suggestions.contentHeight
+              ceil(base + suggestions.contentHeight) <= maxHeight else { return ceil(base) }
+        return ceil(base + suggestions.contentHeight)
     }
 
     override func layout() {
@@ -1047,14 +1047,11 @@ final class ConversationContentView: NSView {
         let barHeight = pageBar.height(width: width)
         pageBar.frame = NSRect(x: 0, y: Self.titleHeight - Theme.scaled(6), width: width, height: barHeight)
         let top = Self.titleHeight + barHeight
-        let listHeight = showsList
-            ? max(0, min(sessions.contentHeight, footerY - top - linesSpace - promptHeight)) : 0
+        let room = footerY - top - linesSpace - promptHeight
+            - lineHeights(width: width).reduce(0) { $0 + $1.block }
+        let listHeight = showsList ? max(0, min(sessions.contentHeight, room)) : 0
         // The sessions come first: suggestions get only the room left over.
-        let suggestionsHeight = showsSuggestions
-            ? suggestions.height(
-                fitting: footerY - top - linesSpace - promptHeight - listHeight
-                    - lineHeights(width: width).reduce(0) { $0 + $1.block })
-            : 0
+        let suggestionsHeight = showsSuggestions ? suggestions.height(fitting: room - listHeight) : 0
         let promptY = footerY - suggestionsHeight - listHeight - promptHeight
         sessions.frame = NSRect(x: 0, y: promptY + promptHeight, width: width, height: listHeight)
         suggestions.frame = NSRect(x: 0, y: sessions.frame.maxY, width: width, height: suggestionsHeight)
@@ -1091,16 +1088,16 @@ final class ConversationContentView: NSView {
         }
 
         var cardsNatural = arrangeCards(width: width, draftLimit: draftLimit)
-        var room = bottom - top - linesSpace
+        var cardRoom = bottom - top - linesSpace
         if let draft = cards.lazy.compactMap({ $0 as? DraftCard }).first {
-            if showsTranscript { room -= min(Self.keptTranscript, transcript.fittingHeight(width: width)) }
+            if showsTranscript { cardRoom -= min(Self.keptTranscript, transcript.fittingHeight(width: width)) }
             // The text gives up what the window lacks, so that the answers stay in view.
-            if cardsNatural > room {
+            if cardsNatural > cardRoom {
                 cardsNatural = arrangeCards(
-                    width: width, draftLimit: min(draftLimit, draft.boxHeight) - (cardsNatural - room))
+                    width: width, draftLimit: min(draftLimit, draft.boxHeight) - (cardsNatural - cardRoom))
             }
         }
-        let cardsHeight = max(0, min(cardsNatural, room))
+        let cardsHeight = max(0, min(cardsNatural, cardRoom))
         cardList.frame = NSRect(x: 0, y: 0, width: width, height: cardsNatural)
         cardScroll.frame = NSRect(x: 0, y: bottom - cardsHeight, width: width, height: cardsHeight)
         cardScroll.isHidden = cards.isEmpty

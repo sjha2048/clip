@@ -14,7 +14,7 @@ struct SessionRow {
 
     var accessibilityLabel: String {
         [title, chip, status, status.contains(state) ? nil : state]
-            .compactMap { $0 }.joined(separator: ", ")
+            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ", ")
     }
 }
 
@@ -253,7 +253,6 @@ final class SessionListView: NSScrollView {
         super.init(frame: .zero)
         keyView.setAccessibilityElement(true)
         keyView.setAccessibilityRole(.group)
-        keyView.setAccessibilityLabel("Sessions")
         documentView = keyView
         drawsBackground = false
         hasVerticalScroller = true

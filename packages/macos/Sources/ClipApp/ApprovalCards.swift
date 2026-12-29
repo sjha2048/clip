@@ -32,6 +32,14 @@ final class ApprovalCard: OptionsCard, NSTextFieldDelegate {
 
     required init?(coder: NSCoder) { fatalError("not used") }
 
+    /// Goes on typing where the text ends.
+    func focusField() {
+        window?.makeFirstResponder(field)
+        // Focusing a field selects its text, and the next key would replace it.
+        (window?.firstResponder as? NSTextView)?.setSelectedRange(
+            NSRange(location: (field.stringValue as NSString).length, length: 0))
+    }
+
     private func styleField() {
         field.font = Theme.code
         field.textColor = Theme.text

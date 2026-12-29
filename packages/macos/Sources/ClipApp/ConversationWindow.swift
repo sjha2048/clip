@@ -893,6 +893,7 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         guard conversationId == nil || loaded else { return }
         let rows = menuRows
         guard loaded || !rows.isEmpty else { return }
+        page.closePicker()
         menuOpen = true
         // Away from a conversation, a session waiting elsewhere is the likeliest wish.
         let wanted = conversationId
@@ -1298,6 +1299,11 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         current.queued = false
         menuOpen = false
         page.closePicker()
+        // Text typed here moves to the new session, but not from another page's conversation.
+        if conversationId != nil, let from = state?.taskId ?? summary?.taskId, from != current.task?.taskId {
+            stashDraft()
+            setText("")
+        }
         detach()
         (selection, userChose) = (nil, true)
         openSelected = false
@@ -1750,6 +1756,7 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
 
     private func renderList() {
         let now = now()
+        view.sessions.keyView.setAccessibilityLabel(page.isPicking ? "Folders" : "Sessions")
         if page.isPicking {
             view.sessions.show(
                 page.sections.map { section in
@@ -1807,7 +1814,9 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         }
         // What was typed for a command that has since been answered or withdrawn goes to the prompt.
         let orphans = cardTexts.close(conversationId: state.conversationId, open: Set(state.requests.map(\.id)))
-        let typing = isTypingOnCard
+        let typedOn = (panel.firstResponder as? NSView).flatMap { focused in
+            requestCards.first { focused.isDescendant(of: $0.value.card) }
+        }
         var cards: [CardView] = []
         var kept: [String: (card: CardView, numbered: Bool)] = [:]
         var numberNext = true
@@ -1843,8 +1852,17 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         if !orphans.isEmpty {
             setText(([textView.string] + orphans).filter { !$0.isBlank }.joined(separator: "\n\n"))
         }
-        // The field that had the keyboard is gone with its card.
-        if typing, !isTypingOnCard { focusInput() }
+        // The field that had the keyboard is gone with its card, or was drawn again with a number. AppKit
+        // may have given the keyboard to another card, where the next key must not land.
+        if let typedOn, kept[typedOn.key]?.card !== typedOn.value.card {
+            if let card = kept[typedOn.key]?.card as? ApprovalCard {
+                // A field that gets its size while it has the keyboard selects its text again.
+                view.layoutSubtreeIfNeeded()
+                card.focusField()
+            } else {
+                focusInput()
+            }
+        }
         // Only when nothing is being typed: a question must not take the keyboard from a reply.
         if !offscreen, textView.string.isEmpty, !isTypingOnCard, let input = newQuestion?.firstInput {
             view.layoutSubtreeIfNeeded()

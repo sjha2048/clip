@@ -99,7 +99,7 @@ You can also download `Clip-<version>-arm64.dmg` from [GitHub Releases](https://
 |---|---|
 | `⌥Space` | Show or hide Clip from anywhere (configurable in Settings) |
 | `Return` / `Shift+Return` | Send, or open the selected session / new line |
-| `↑` / `↓` | Choose a session in the list. In an empty prompt, `↑` brings back your last message |
+| `↑` / `↓` | Choose a session in the list. In an empty prompt, `↑` takes back a message that waits for the turn to end |
 | `⌘1` / `⌘2` | Allow once or reject a risky command |
 | `⌘1`…`⌘3` | On the start screen, use a suggested question |
 | `⌘.` | Stop the current turn |
