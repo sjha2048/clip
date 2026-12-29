@@ -23,6 +23,8 @@ final class TranscriptView: NSScrollView, NSTextViewDelegate {
         let range: Range<Int>
         let ids: [String]
         let gap: CGFloat
+        /// The row the lines of a finished turn fold into; `ids` are theirs, wherever they are.
+        var fold: String?
     }
 
     /// Where the user was reading a conversation, to put it back after the window was hidden.
@@ -200,17 +202,30 @@ final class TranscriptView: NSScrollView, NSTextViewDelegate {
 
     /// Consecutive finished reads and searches are one line.
     private static func isQuiet(_ item: ConversationItem) -> Bool {
-        guard case .tool(let tool) = item.content else { return false }
+        guard item.fold == nil, case .tool(let tool) = item.content else { return false }
         return (tool.action == "read" || tool.action == "search") && tool.status == "done"
     }
 
     private func specs() -> [Spec] {
         var result: [Spec] = []
         result.reserveCapacity(items.count)
+        var folds: [String: [String]] = [:]
+        for item in items {
+            if let fold = item.fold { folds[fold, default: []].append(item.id) }
+        }
         var index = 0
         var afterTool = false
         while index < items.count {
             var end = index + 1
+            // The row stands where its first line was.
+            if let fold = items[index].fold {
+                if let ids = folds.removeValue(forKey: fold) {
+                    result.append(Spec(range: index..<end, ids: ids, gap: afterTool ? 9 : 12, fold: fold))
+                    afterTool = true
+                }
+                index = end
+                continue
+            }
             if Self.isQuiet(items[index]) {
                 while end < items.count, Self.isQuiet(items[end]) { end += 1 }
             }
@@ -219,7 +234,7 @@ final class TranscriptView: NSScrollView, NSTextViewDelegate {
             switch items[index].content {
             case .message: gap = 18
             case .reply: gap = 14
-            case .note: gap = 10
+            case .note, .summary: gap = 10
             case .tool, .unknown:
                 gap = afterTool ? 9 : 12
                 isTool = true
@@ -417,6 +432,10 @@ final class TranscriptView: NSScrollView, NSTextViewDelegate {
     private func render(_ spec: Spec) -> (text: NSAttributedString, stream: MarkdownStream?) {
         let item = items[spec.range.lowerBound]
         let out = NSMutableAttributedString()
+        if let fold = spec.fold {
+            foldLines(fold, ids: spec.ids, gap: spec.gap, into: out)
+            return (out, nil)
+        }
         if spec.range.count > 1 {
             groupLine(items[spec.range], into: out, gap: spec.gap)
             return (out, nil)
@@ -434,6 +453,8 @@ final class TranscriptView: NSScrollView, NSTextViewDelegate {
             line(
                 text, into: out, font: Theme.small, color: Theme.dim,
                 style: Theme.paragraph(indent: Self.indent, before: spec.gap, spacing: 2))
+        case .summary(let parts):
+            summaryLine(parts, gap: spec.gap, into: out)
         case .unknown(let title):
             header([(title, Theme.body, Theme.text)], dot: Theme.dim, gap: spec.gap, into: out)
         case .tool(let tool):
@@ -549,11 +570,47 @@ final class TranscriptView: NSScrollView, NSTextViewDelegate {
         }
     }
 
-    private func toggleLine(_ text: String, key: String, into out: NSMutableAttributedString) {
+    /// "12 steps", which opens to the lines it stands for.
+    private func foldLines(_ fold: String, ids: [String], gap: CGFloat, into out: NSMutableAttributedString) {
+        let key = "\(fold)#steps"
+        let open = expanded.contains(key)
+        toggleLine("\(open ? "▾" : "▸") \(ids.count) \(ids.count == 1 ? "step" : "steps")", key: key, into: out, before: gap)
+        guard open else { return }
+        for id in ids {
+            guard let position = positions[id], case .tool(let tool) = items[position].content else { continue }
+            toolLines(tool, id: id, gap: 9, into: out)
+        }
+    }
+
+    private func summaryLine(_ parts: [SummaryPart], gap: CGFloat, into out: NSMutableAttributedString) {
+        let style = Theme.paragraph(indent: Self.indent, before: gap)
+        // One line, whatever the commands are called; all of it is in the tooltip.
+        style.lineBreakMode = .byTruncatingTail
+        let start = out.length
+        func add(_ text: String, _ color: NSColor) {
+            out.append(NSAttributedString(
+                string: text, attributes: [.font: Theme.small, .foregroundColor: color, .paragraphStyle: style]))
+        }
+        for (index, part) in parts.enumerated() {
+            if index > 0 { add(" · ", Theme.dim) }
+            let color = switch part.tone {
+            case "passed": Theme.green
+            case "failed": Theme.red
+            default: Theme.dim
+            }
+            add(part.text, color)
+        }
+        add("\n", Theme.dim)
+        out.addAttribute(
+            .toolTip, value: parts.map(\.text).joined(separator: "\n"),
+            range: NSRange(location: start, length: out.length - start))
+    }
+
+    private func toggleLine(_ text: String, key: String, into out: NSMutableAttributedString, before: CGFloat = 6) {
         let start = out.length
         line(
             text, into: out, font: Theme.small, color: Theme.link,
-            style: Theme.paragraph(indent: Self.indent, before: 6))
+            style: Theme.paragraph(indent: Self.indent, before: before))
         out.addAttribute(.link, value: Toggle(key), range: NSRange(location: start, length: out.length - start - 1))
     }
 

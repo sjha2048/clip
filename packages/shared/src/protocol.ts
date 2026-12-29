@@ -10,6 +10,7 @@
 import type { Artifact, ArtifactKind, IdentityScope, PageContext } from "./artifact.ts";
 import type {
   ConversationItem,
+  TurnProgress,
   ConversationItemChange,
   ConversationState,
   ConversationSummary,
@@ -631,6 +632,12 @@ export type ServerMessage =
       held?: string;
     }
   | {
+      /** To those who have the conversation open, when the running turn's step or last event moved. */
+      type: "conversation_progress";
+      conversationId: string;
+      progress: TurnProgress;
+    }
+  | {
       type: "conversation_list";
       taskId?: string;
       page: ConversationSummary[];
@@ -927,6 +934,8 @@ export function isServerMessage(value: unknown): value is ServerMessage {
       return typeof v.state === "object" && v.state !== null;
     case "conversation_taken_back":
       return typeof v.conversationId === "string" && (v.held === undefined || typeof v.held === "string");
+    case "conversation_progress":
+      return typeof v.conversationId === "string" && typeof v.progress === "object" && v.progress !== null;
     case "conversation_list":
       return Array.isArray(v.page) && Array.isArray(v.elsewhere);
     case "error":

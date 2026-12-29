@@ -573,6 +573,47 @@ final class FlippedView: NSView {
     override var isFlipped: Bool { true }
 }
 
+/// The line about what changed on the page: a link when there is somewhere to go, else plain text.
+final class ChangeLine: NSTextField {
+    private var url: URL?
+
+    func show(_ line: String?, url: URL?) {
+        self.url = line == nil ? nil : url
+        stringValue = line.map { self.url == nil ? $0 : "\($0)  ↗" } ?? ""
+        toolTip = line
+        // The line itself, not its cell, so that VoiceOver can press it.
+        cell?.setAccessibilityElement(false)
+        setAccessibilityElement(true)
+        setAccessibilityRole(self.url == nil ? .staticText : .link)
+        setAccessibilityLabel(line)
+        restyle()
+        window?.invalidateCursorRects(for: self)
+    }
+
+    var color: NSColor { url == nil ? Theme.dim : Theme.link }
+
+    func restyle() {
+        font = Theme.code
+        textColor = color
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if let url { NSWorkspace.shared.open(url) } else { super.mouseDown(with: event) }
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        guard let url else { return false }
+        return NSWorkspace.shared.open(url)
+    }
+
+    override func resetCursorRects() {
+        if url != nil { addCursorRect(bounds, cursor: .pointingHand) }
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override var mouseDownCanMoveWindow: Bool { url == nil }
+}
+
 /// The window's content.
 final class ConversationContentView: NSView {
     static var titleHeight: CGFloat { Theme.scaled(48) }
@@ -587,7 +628,7 @@ final class ConversationContentView: NSView {
     let sessions = SessionListView()
     let suggestions = SuggestionsView()
     let promptView = PromptTextView(frame: NSRect(x: 0, y: 0, width: 620, height: 18))
-    private let change = label(Theme.code, Theme.link)
+    private let change = ChangeLine(labelWithString: "")
     private let reason = label(Theme.small, Theme.dim, lines: 3)
     private var newSessionButton: OptionButton!
     private var sessionsButton: NSButton!
@@ -639,12 +680,13 @@ final class ConversationContentView: NSView {
     }
 
     /// What changed on the page since the last visit.
-    var changeLine: String? {
-        didSet {
-            change.stringValue = changeLine ?? ""
-            change.toolTip = changeLine
-            needsLayout = true
-        }
+    private(set) var changeLine: String?
+
+    /// `url` is where the change can be seen, if anywhere.
+    func setChange(_ line: String?, url: URL?) {
+        changeLine = line
+        change.show(line, url: url)
+        needsLayout = true
     }
 
     /// That a session on another page waits for an answer.
@@ -701,6 +743,7 @@ final class ConversationContentView: NSView {
             TrafficLight(Theme.color(0xF4BF4F), label: "Shrink to the prompt") { [weak self] in self?.onShrink() },
             TrafficLight(Theme.color(0x61C554), label: "Full height") { [weak self] in self?.onZoom() },
         ]
+        change.lineBreakMode = .byTruncatingTail
         titleLabel.alignment = .center
         titleLabel.lineBreakMode = .byTruncatingTail
         hints.alignment = .right
@@ -776,6 +819,8 @@ final class ConversationContentView: NSView {
 
     func setStatus(_ left: String, hints right: String) {
         status.stringValue = left
+        // Only the hints' width moves anything; the time of a running turn changes every second.
+        guard hints.stringValue != right else { return }
         hints.stringValue = right
         needsLayout = true
     }
@@ -797,8 +842,7 @@ final class ConversationContentView: NSView {
 
     /// Re-applies fonts and colors after a text size or appearance change.
     func restyle() {
-        change.font = Theme.code
-        change.textColor = Theme.link
+        change.restyle()
         waiting.font = Theme.code
         waiting.textColor = Theme.yellow
         pinButton.needsDisplay = true
@@ -1041,9 +1085,10 @@ final class ConversationContentView: NSView {
         bottom -= cardsHeight
 
         change.isHidden = changeLine == nil
+        // No wider than its text, so that only the text is clicked.
+        let changeWidth = min(ceil(change.attributedStringValue.size().width) + 6, width - Theme.scaled(58))
         change.frame = NSRect(
-            x: Theme.scaled(38), y: bottom - Theme.scaled(29), width: width - Theme.scaled(58),
-            height: Theme.scaled(17))
+            x: Theme.scaled(38), y: bottom - Theme.scaled(29), width: changeWidth, height: Theme.scaled(17))
         bottom -= changeSpace
         waiting.isHidden = waitingLine == nil
         waiting.frame = NSRect(
@@ -1069,7 +1114,7 @@ final class ConversationContentView: NSView {
             NSRect(x: Self.margin, y: y, width: bounds.width - Self.margin * 2, height: 1).fill()
         }
         if changeLine != nil, !showsMenu {
-            Theme.link.setFill()
+            change.color.setFill()
             let dot = Theme.scaled(8)
             NSBezierPath(ovalIn: NSRect(x: Theme.scaled(22), y: change.frame.midY - dot / 2, width: dot, height: dot))
                 .fill()

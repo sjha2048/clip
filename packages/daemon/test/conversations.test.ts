@@ -139,9 +139,10 @@ class Window {
 
   /** Items as one line each. */
   lines(id: string): string[] {
-    return (this.items.get(id) ?? []).map((item) =>
-      item.kind === "tool" ? `tool: ${item.tool.title}` : `${item.kind}: ${item.text}`,
-    );
+    return (this.items.get(id) ?? []).map((item) => {
+      if (item.kind === "tool") return `tool: ${item.tool.title}`;
+      return `${item.kind}: ${item.kind === "summary" ? item.parts.map((part) => part.text).join(" · ") : item.text}`;
+    });
   }
 
   async page(url: string, title: string, text?: string, sourceLinks?: Array<{ url: string }>) {
@@ -846,6 +847,13 @@ describe("conversations", () => {
     const joined = await second.next("conversation_opened");
     expect(joined.state.status).toBe("working");
     expect(second.lines(id)).toEqual(["message: STREAM", "reply: working"]);
+    // Whoever opens it later is told since when the turn runs and what it was last doing.
+    const { startedAt, activeAt, step } = joined.state.progress!;
+    expect(step).toBe("Replying");
+    expect(startedAt).toBeLessThanOrEqual(activeAt);
+    expect(startedAt).toBe((await second.list(task.taskId)).page[0]!.startedAt!);
+    const progress = first.messages.filter((message) => message.type === "conversation_progress");
+    expect(progress.at(-1)?.progress).toMatchObject({ startedAt, step: "Replying" });
 
     first.send({ type: "conversation_leave", conversationId: id });
     let from = first.messages.length;
@@ -1580,7 +1588,8 @@ describe("conversations", () => {
       expect(fs.readFileSync(path.join(worktree, "app.ts"), "utf8")).toBe("export const v = 3;\n");
       expect(fs.readFileSync(path.join(checkout, "app.ts"), "utf8")).toBe("export const v = 1;\n");
       expect(edited()).toMatchObject([{ added: 1, removed: 1 }]);
-      expect(window.lines(id).at(-1)).toBe("reply: Reviewed.");
+      const ended = ["reply: Reviewed.", "summary: 1 file changed +1 −1 · rm gone.txt passed"];
+      expect(window.lines(id).slice(-2)).toEqual(ended);
       expect(window.states.get(id)!.model).toBe("Probe");
 
       await daemon!.stop();
@@ -1590,7 +1599,8 @@ describe("conversations", () => {
 
       expect(window.lines(id)[0]).toBe("message: REMOVE-AND-EDIT please");
       expect(edited()).toMatchObject([{ added: 1, removed: 1 }]);
-      expect(window.lines(id).at(-1)).toBe("reply: Reviewed.");
+      // The replayed history is summed up as the turn was.
+      expect(window.lines(id).slice(-2)).toEqual(ended);
       await window.prompt(id, "CONTINUE-NOW");
       expect(window.lines(id).at(-1)).toBe("reply: Second reply.");
       for (const earlier of ["PAGE-MARKER", "REMOVE-AND-EDIT", "rm gone.txt", "Reviewed."]) {

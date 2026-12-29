@@ -420,7 +420,40 @@ struct RenderStates {
     }
 
     private static func commits() -> [String: Any] {
-        ["pendingChanges": [["id": "x", "kind": "commits-added", "summary": "3 new commits", "confidence": "verified"]]]
+        ["pendingChanges": [[
+            "id": "x", "kind": "commits-added", "summary": "3 new commits", "confidence": "verified",
+            "openUrl": "https://github.com/example/clip/compare/1111111...2222222",
+        ]]]
+    }
+
+    /// A turn that has run for `seconds`, and was last heard from `idle` seconds ago.
+    private static func progress(_ seconds: Double, step: String? = nil, idle: Double = 0) -> [String: Any] {
+        let now = listNow.timeIntervalSince1970
+        var progress: [String: Any] = ["startedAt": (now - seconds) * 1000, "activeAt": (now - idle) * 1000]
+        progress["step"] = step
+        return ["progress": progress]
+    }
+
+    /// A turn that has ended, as the daemon folds and sums it up.
+    private static func finishedTurn(failing: Bool) -> [[String: Any]] {
+        func folded(_ item: [String: Any]) -> [String: Any] { item.merging(["fold": "r0"]) { $1 } }
+        var parts: [[String: Any]] = [
+            ["text": "1 file changed +1 −1"],
+            ["text": "bun run typecheck passed", "tone": "passed"],
+        ]
+        var items = reads().map(folded) + [
+            folded(tool("x1", "$ bun run typecheck", "execute", ["command": "bun run typecheck", "output": "Exited with code 0"])),
+            smallEdit(),
+        ]
+        if failing {
+            items.append(tool("x2", "$ bun test picker", "execute", status: "failed", [
+                "command": "bun test picker", "output": "error: expect(received).toBe(expected)\n 29 pass\n 1 fail",
+            ]))
+            parts.insert(["text": "bun test picker failed", "tone": "failed"], at: 1)
+        }
+        items.append(reply("p1", "Tab now only moves the highlight." + (failing ? " One picker test still fails." : "")))
+        items.append(["id": "s1", "kind": "summary", "parts": parts])
+        return items
     }
 
     private static func manySessions() -> [[String: Any]] {
@@ -745,6 +778,56 @@ struct RenderStates {
                         "text": String(repeating: line, count: 24) + "\n\nLast line of the comment.",
                         "note": "clip#11, packages/macos/Sources/ClipApp/ModelPicker.swift:356", "action": "Post",
                     ]],
+                ])
+            }),
+            ("31-step-reading", { scene in
+                scene.open("working", reads(), progress(18, step: "Reading auth.ts"))
+            }),
+            ("32-step-command", { scene in
+                scene.open(
+                    "working",
+                    reads() + [tool("x1", "$ bun test", "execute", status: "running", ["command": "bun test"])],
+                    progress(102, step: "Running bun test"))
+            }),
+            ("33-step-none-yet", { scene in
+                scene.open("starting", [], progress(3))
+            }),
+            ("34-no-activity", { scene in
+                let command = "bun test packages/daemon/test/conversations.test.ts"
+                scene.open(
+                    "working", [tool("x1", "$ \(command)", "execute", status: "running", ["command": command])],
+                    progress(3725, step: "Running bun test packages/daemon/test/…", idle: 75))
+            }),
+            ("35-waiting-time", { scene in
+                var extra = progress(102, step: "Running rm -rf build", idle: 90)
+                extra["requests"] = [approval("rm -rf ~/Library/Caches/picker", "Deletes files outside this project")]
+                scene.open("waiting", reads(), extra)
+            }),
+            // As it happens live: the lines are on screen before the turn ends and folds them.
+            ("36-turn-folded", { scene in
+                let finished = finishedTurn(failing: true)
+                let running = finished.dropLast().map { $0.filter { $0.key != "fold" } }
+                scene.open("working", running, progress(40, step: "Replying"))
+                scene.deliver([
+                    "type": "conversation_items", "conversationId": scene.daemon.conversationId, "changes": finished,
+                ])
+                scene.deliver(["type": "conversation_state", "state": scene.state("idle")])
+            }),
+            ("37-turn-expanded", { scene in
+                scene.open("idle", finishedTurn(failing: false))
+                scene.controller.view.layoutSubtreeIfNeeded()
+                scene.controller.view.transcript.toggle("r0#steps")
+            }),
+            ("38-turn-stopped", { scene in
+                scene.open("stopped", [
+                    tool("x1", "$ bun test", "execute", status: "failed", ["command": "bun test"]),
+                    ["id": "s1", "kind": "summary", "parts": [
+                        ["text": "3 files changed +120 −44"],
+                        ["text": "bun test did not finish"],
+                        ["text": "bun run typecheck passed", "tone": "passed"],
+                        ["text": "+2 more"],
+                    ]],
+                    ["id": "n1", "kind": "note", "text": "Stopped"],
                 ])
             }),
             ("30-command-refused", { scene in

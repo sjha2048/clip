@@ -53,6 +53,7 @@ struct ChangeEntry: Decodable, Sendable {
     let section: String?
     let before: String?
     let after: String?
+    let openUrl: String?
 }
 
 struct DurableTask: Decodable, Sendable {
@@ -299,6 +300,7 @@ enum ServerMessage: Sendable {
     case conversationItems(conversationId: String, changes: [ItemChange])
     case conversationState(ConversationState)
     case conversationTakenBack(conversationId: String, held: String?)
+    case conversationProgress(conversationId: String, progress: TurnProgress)
     case conversationList(taskId: String?, page: [ConversationSummary], elsewhere: [ConversationSummary])
     case taskFolder(FolderReply)
     /// Traffic meant for other clients.
@@ -307,7 +309,8 @@ enum ServerMessage: Sendable {
 
 extension ServerMessage: Decodable {
     private enum Key: String, CodingKey {
-        case type, result, taskId, status, notification, state, items, conversationId, changes, page, elsewhere, held
+        case type, result, taskId, status, notification, state, items, conversationId, changes, page, elsewhere
+        case held, progress
     }
 
     init(from decoder: Decoder) throws {
@@ -339,6 +342,10 @@ extension ServerMessage: Decodable {
             self = .conversationTakenBack(
                 conversationId: try c.decode(String.self, forKey: .conversationId),
                 held: try c.decodeIfPresent(String.self, forKey: .held))
+        case "conversation_progress":
+            self = .conversationProgress(
+                conversationId: try c.decode(String.self, forKey: .conversationId),
+                progress: try c.decode(TurnProgress.self, forKey: .progress))
         case "conversation_list":
             self = .conversationList(
                 taskId: try c.decodeIfPresent(String.self, forKey: .taskId),

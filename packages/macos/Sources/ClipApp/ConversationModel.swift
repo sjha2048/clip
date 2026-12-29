@@ -38,31 +38,43 @@ struct ToolItem: Decodable, Equatable, Sendable {
     var diffs: [FileDiff]?
 }
 
+struct SummaryPart: Decodable, Equatable, Sendable {
+    let text: String
+    /// "passed" or "failed".
+    let tone: String?
+}
+
 struct ConversationItem: Decodable, Equatable, Sendable {
     enum Content: Equatable, Sendable {
         case message(String)
         case reply(String)
         case tool(ToolItem)
         case note(String)
+        /// What a finished turn changed and ran.
+        case summary([SummaryPart])
         /// A kind this build does not know; drawn as a plain tool line.
         case unknown(String)
     }
 
     let id: String
     var content: Content
+    /// Tool lines with the same value show as one row that opens.
+    let fold: String?
 
     init(id: String, content: Content) {
         self.id = id
         self.content = content
+        fold = nil
     }
 
-    private enum Key: String, CodingKey { case id, kind, text, title, tool }
+    private enum Key: String, CodingKey { case id, kind, text, title, tool, parts, fold }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Key.self)
         id = try c.decode(String.self, forKey: .id)
         let kind = try c.decode(String.self, forKey: .kind)
         let text = try? c.decode(String.self, forKey: .text)
+        fold = try? c.decode(String.self, forKey: .fold)
         switch (kind, text) {
         case let ("message", text?): content = .message(text)
         case let ("reply", text?): content = .reply(text)
@@ -70,6 +82,8 @@ struct ConversationItem: Decodable, Equatable, Sendable {
         default:
             if let tool = try? c.decode(ToolItem.self, forKey: .tool), kind == "tool" {
                 content = .tool(tool)
+            } else if let parts = try? c.decode([SummaryPart].self, forKey: .parts), kind == "summary" {
+                content = .summary(parts)
             } else {
                 content = .unknown(text ?? (try? c.decode(String.self, forKey: .title)) ?? kind)
             }
@@ -133,6 +147,14 @@ struct ConversationRequest: Decodable, Sendable {
     var isApproval: Bool { kind == "approval" }
 }
 
+/// How the running turn is going; the times are milliseconds since 1970.
+struct TurnProgress: Decodable, Sendable {
+    let startedAt: Double
+    /// What the agent last reported doing; nil before it has.
+    let step: String?
+    let activeAt: Double
+}
+
 struct ConversationState: Decodable, Sendable {
     let conversationId: String
     let taskId: String
@@ -145,6 +167,7 @@ struct ConversationState: Decodable, Sendable {
     let requests: [ConversationRequest]
     let read: PageRead?
     let folder: SessionFolder?
+    var progress: TurnProgress?
 }
 
 /// One row in the list of sessions.

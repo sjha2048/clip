@@ -22,9 +22,18 @@ export type ConversationItem =
   | { id: string; kind: "message"; text: string }
   /** Markdown. */
   | { id: string; kind: "reply"; text: string }
-  | { id: string; kind: "tool"; tool: ToolItem }
+  /** Those of a finished turn with the same `fold` show as one row ("12 steps") that opens. */
+  | { id: string; kind: "tool"; tool: ToolItem; fold?: string }
   /** A line from Clip itself, e.g. "Stopped". */
-  | { id: string; kind: "note"; text: string };
+  | { id: string; kind: "note"; text: string }
+  /** The files a finished turn changed and the commands it ran, as one line. */
+  | { id: string; kind: "summary"; parts: SummaryPart[] };
+
+export interface SummaryPart {
+  text: string;
+  /** How a command ended, when it did. */
+  tone?: "passed" | "failed";
+}
 
 /** An item to add (new id) or replace (known id), or more text for a reply. */
 export type ConversationItemChange = ConversationItem | { id: string; append: string };
@@ -93,6 +102,15 @@ export interface QuestionField {
 
 export type QuestionValue = string | number | boolean | string[];
 
+/** How the running turn is going. */
+export interface TurnProgress {
+  startedAt: number;
+  /** What the agent last reported doing; absent before it has. */
+  step?: string;
+  /** When the agent was last heard from; the start before that. */
+  activeAt: number;
+}
+
 export interface ConversationState {
   /** Clip's own ID. The agent's session ID only exists once its process is ready. */
   conversationId: string;
@@ -110,6 +128,8 @@ export interface ConversationState {
   read?: PageRead;
   /** Absent until the session has a folder. */
   folder?: SessionFolder;
+  /** While a turn runs. */
+  progress?: TurnProgress;
 }
 
 /** One row in the list of sessions. */

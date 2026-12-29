@@ -416,7 +416,7 @@ interface Program {
 }
 
 /** The program a command runs, behind the words that only say how. */
-function program(words: string[]): Program {
+export function program(words: string[]): Program {
   let at = 0;
   let admin = false;
   let open = false;

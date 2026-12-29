@@ -66,6 +66,8 @@ export interface ChangeEntry {
   section?: string;
   revision?: string;
   sourceUrl?: string;
+  /** Where to see what changed: for a pull request, the comparison with what was last seen. */
+  openUrl?: string;
   confidence: "verified" | "partial";
 }
 

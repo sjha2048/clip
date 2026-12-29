@@ -4,7 +4,7 @@
  * what is dropped here is loaded again.
  */
 import fs from "node:fs";
-import type { ContentBlock } from "@agentclientprotocol/sdk";
+import type { ContentBlock, SessionUpdate } from "@agentclientprotocol/sdk";
 import {
   parseArtifact,
   type ClientMessage,
@@ -19,6 +19,7 @@ import {
   type PendingApproval,
   type ServerMessage,
   type SourceSnapshot,
+  type TurnProgress,
 } from "@clip/shared";
 import type { AcpClient, AcpEvent, AcpOpenOptions, AcpSession } from "./acp.ts";
 import { decideApproval, draftCard } from "./approvals.ts";
@@ -46,6 +47,15 @@ const LATEST_LIMIT = 10;
 /** How often to look whether a terminal still has a session, while one does. */
 const TERMINAL_CHECK_MS = 3_000;
 const TITLE_CHARS = 120;
+/** The updates of an agent that say what a turn is doing. */
+const STEPS: Record<string, true> = {
+  agent_message_chunk: true,
+  agent_thought_chunk: true,
+  tool_call: true,
+  tool_call_update: true,
+  plan: true,
+  compaction_update: true,
+};
 const ACTIVE: Partial<Record<ConversationStatus, true>> = { starting: true, working: true, waiting: true };
 const RUNNING_ELSEWHERE = "Another session on this page is still running";
 const IN_TERMINAL = "This session is open in your terminal.";
@@ -63,6 +73,8 @@ interface Conversation {
   connecting?: { done: Promise<void>; abort: AbortController };
   /** From a message being accepted until the agent is done with it. */
   turn?: AbortController;
+  /** How the turn is going, and when its viewers were last told. */
+  progress?: TurnProgress & { sentAt: number };
   /** `transcript` holds a message the agent may not have, so nothing else does. */
   unsent?: boolean;
   /** Being opened in the terminal. */
@@ -374,6 +386,9 @@ export class Conversations {
     if (request.kind === "approval") {
       if (msg.optionId === undefined) throw new Error("Choose one of the options.");
       session.approve(request.id, msg.optionId);
+      if (request.options.some((option) => option.id === msg.optionId && option.kind.startsWith("allow"))) {
+        conversation!.transcript.allowed(request.id);
+      }
     } else if (msg.decline) {
       session.answer(request.id, null);
     } else {
@@ -460,6 +475,7 @@ export class Conversations {
     if (!conversation?.turn) return;
     conversation.held = undefined;
     conversation.turn.abort();
+    conversation.transcript.interrupt();
     // Ends a process that has not answered yet; the next message waits until it is gone.
     conversation.connecting?.abort.abort();
     this.publish(conversation);
@@ -543,6 +559,7 @@ export class Conversations {
     row.error = undefined;
     row.status = conversation.session ? "working" : "starting";
     row.turnStartedAt = row.lastActiveAt = Date.now();
+    conversation.progress = { startedAt: row.turnStartedAt, activeAt: row.turnStartedAt, sentAt: 0 };
     // A history still to be loaded has to come before the new message.
     const added = conversation.session !== undefined || row.sessionId === undefined;
     if (added) this.push(conversation, conversation.transcript.addMessage(prompt));
@@ -630,6 +647,7 @@ export class Conversations {
     if (note) this.push(conversation, conversation.transcript.setNote(`clip-turn-${row.turns}`, note));
 
     conversation.turn = undefined;
+    conversation.progress = undefined;
     conversation.requests = [];
     row.status = status;
     row.error = failure;
@@ -777,6 +795,7 @@ export class Conversations {
         const { update } = event;
         if (event.replay) {
           history.apply(update);
+          this.heard(conversation);
           return;
         }
         // Clip has added the prompt itself; what an agent sends this way live are its own notices.
@@ -787,6 +806,7 @@ export class Conversations {
           this.store.upsertConversation(row);
         }
         this.push(conversation, conversation.transcript.apply(update));
+        this.heard(conversation, update);
         return;
       }
       case "approval": {
@@ -802,13 +822,17 @@ export class Conversations {
           reason: event.reason,
           options: event.options.map((option) => ({ id: option.optionId, name: option.name, kind: option.kind })),
         });
+        conversation.transcript.asked(event.requestId, event.toolCall.toolCallId);
+        this.heard(conversation);
         this.requestsChanged(conversation);
         return;
       }
       case "refused": {
         const { toolCall, reason } = event;
         this.refusalsOf(row.id).set(toolCall.toolCallId, reason);
-        this.push(conversation, conversation.transcript.apply({ ...toolCall, sessionUpdate: "tool_call_update" }));
+        const update = { ...toolCall, sessionUpdate: "tool_call_update" as const };
+        this.push(conversation, conversation.transcript.apply(update));
+        this.heard(conversation, update);
         return;
       }
       case "question":
@@ -818,10 +842,13 @@ export class Conversations {
           message: event.message,
           fields: event.fields,
         });
+        this.heard(conversation);
         this.requestsChanged(conversation);
         return;
       case "request_closed":
         conversation.requests = conversation.requests.filter((open) => open.id !== event.requestId);
+        // Silence counts from the answer, not from when the question was asked.
+        this.heard(conversation);
         this.requestsChanged(conversation);
         return;
       case "model":
@@ -829,6 +856,31 @@ export class Conversations {
         this.publish(conversation);
         return;
       // "exited": the session starts a new process for the next prompt.
+    }
+  }
+
+  /**
+   * The agent said something during a turn: `update` may move the step that is under way. Viewers
+   * are told at once of a new step, and otherwise once a second, which is all that shows.
+   */
+  private heard(conversation: Conversation, update?: SessionUpdate): void {
+    const { progress } = conversation;
+    if (!progress) return;
+    let { step } = progress;
+    if (update && STEPS[update.sessionUpdate]) {
+      step =
+        update.sessionUpdate === "compaction_update" && update.status === "in_progress"
+          ? "Compacting context"
+          : (conversation.transcript.step ?? "Working");
+    }
+    const moved = step !== progress.step;
+    progress.step = step;
+    progress.activeAt = Date.now();
+    if (conversation.viewers.size === 0 || (!moved && progress.activeAt - progress.sentAt < 1000)) return;
+    progress.sentAt = progress.activeAt;
+    const { startedAt, activeAt } = progress;
+    for (const viewer of conversation.viewers) {
+      viewer({ type: "conversation_progress", conversationId: conversation.row.id, progress: { startedAt, step, activeAt } });
     }
   }
 
@@ -923,7 +975,7 @@ export class Conversations {
     return { type: "conversation_opened", state: this.state(conversation), items };
   }
 
-  private state({ row, model, held, requests, read }: Conversation): ConversationState {
+  private state({ row, model, held, requests, read, progress }: Conversation): ConversationState {
     const { id: conversationId, taskId, title, agent, status, error, cwd } = row;
     const folder = cwd === undefined ? undefined : sessionFolder(this.opts.stateDir, cwd);
     const { runtime } = this.opts;
@@ -935,8 +987,18 @@ export class Conversations {
         .map(({ id, text, rationale }): ConversationRequest => ({ id, kind: "decision", text, rationale })),
     ];
     return {
-      conversationId, taskId, title, agent, model, status, error, held, read, folder,
+      conversationId,
+      taskId,
+      title,
+      agent,
+      model,
+      status,
+      error,
+      held,
+      read,
+      folder,
       requests: [...requests, ...added],
+      progress: progress && { startedAt: progress.startedAt, step: progress.step, activeAt: progress.activeAt },
     };
   }
 

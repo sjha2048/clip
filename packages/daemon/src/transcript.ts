@@ -12,6 +12,7 @@ import type {
   ToolKind,
 } from "@agentclientprotocol/sdk";
 import type { ConversationItem, ConversationItemChange, DiffLine, FileDiff, ToolItem } from "@clip/shared";
+import { readResult, stepLabel, turnSummary, type TurnCall } from "./turn.ts";
 
 export const CONTEXT_OPEN = "<clip-context>";
 export const CONTEXT_CLOSE = "</clip-context>";
@@ -42,7 +43,7 @@ export function stripContext(message: string): string {
 }
 
 /** The fields of a tool call that show, as far as the updates so far have said. */
-interface Call {
+interface Call extends Omit<TurnCall, "tool" | "refused"> {
   kind?: ToolKind;
   status: ToolItem["status"];
   title?: string;
@@ -52,6 +53,12 @@ interface Call {
   rawInput?: unknown;
   /** Why Clip rejected the call, which then never ran. */
   refused?: string;
+}
+
+interface Entry {
+  /** Of its item. */
+  index: number;
+  call: Call;
 }
 
 /** The text item that further chunks still belong to. Any item added after it closes it. */
@@ -102,7 +109,14 @@ export class Transcript {
   #open?: Open;
   /** Index of this turn's plan line. */
   #plan?: number;
-  #calls = new Map<string, { index: number; call: Call }>();
+  #calls = new Map<string, Entry>();
+  /** The calls still pending or running, in the order they began. */
+  #running = new Set<Entry>();
+  /** The calls of this turn, and where its items begin. */
+  #turn: Entry[] = [];
+  #turnStart = 0;
+  /** The calls the user was asked about, by the request's ID. */
+  #asked = new Map<string, Entry>();
   #notes = new Map<string, number>();
   /** Why calls were rejected, by their ID. The agent's history does not say, so it is kept outside. */
   readonly #refusals?: ReadonlyMap<string, string>;
@@ -113,6 +127,36 @@ export class Transcript {
 
   get items(): readonly ConversationItem[] {
     return this.#items;
+  }
+
+  /** What is under way: the latest open call, else what the agent is writing. */
+  get step(): string | undefined {
+    let entry: Entry | undefined;
+    for (const running of this.#running) entry = running;
+    if (entry) {
+      const { tool } = this.#items[entry.index] as Extract<ConversationItem, { kind: "tool" }>;
+      return stepLabel({ ...entry.call, tool }, entry.call.rawInput);
+    }
+    if (this.#open?.kind === "reply") return "Replying";
+    return this.#open?.kind === "thought" ? "Thinking" : undefined;
+  }
+
+  /** The user stopped the turn: how the open calls end from here says nothing about them. */
+  interrupt(): void {
+    for (const { call } of this.#running) call.interrupted = true;
+  }
+
+  /** The call waits for the user: until allowed, it has not started. */
+  asked(requestId: string, toolCallId: string): void {
+    const entry = this.#calls.get(toolCallId);
+    if (!entry) return;
+    entry.call.unstarted = true;
+    this.#asked.set(requestId, entry);
+  }
+
+  allowed(requestId: string): void {
+    const entry = this.#asked.get(requestId);
+    if (entry) entry.call.unstarted = false;
   }
 
   /** The user's own message. */
@@ -179,21 +223,59 @@ export class Transcript {
     }
   }
 
-  /** Tools still pending or running become failed, and the reply is complete. */
+  /**
+   * Tools still pending or running become failed, the reply is complete, the turn's finished lines
+   * fold into one, and what it changed and ran is summed up.
+   */
   endTurn(): ConversationItemChange[] {
     this.#open = undefined;
     this.#plan = undefined;
     const changes: ConversationItemChange[] = [];
-    for (const { index, call } of this.#calls.values()) {
-      if (call.status !== "pending" && call.status !== "running") continue;
+    for (const { index, call } of this.#running) {
       call.status = "failed";
+      call.interrupted = true;
       const before = this.#items[index] as Extract<ConversationItem, { kind: "tool" }>;
       const item: ConversationItem = { ...before, tool: toolItem(call, before.tool, true) };
       forget(call);
       this.#items[index] = item;
       changes.push(item);
     }
+    this.#running.clear();
+    this.#fold(changes);
+    const parts = turnSummary(
+      this.#turn.map(({ index, call }) => ({
+        ...call,
+        tool: (this.#items[index] as Extract<ConversationItem, { kind: "tool" }>).tool,
+      })),
+    );
+    if (parts.length > 0) changes.push(...this.#add({ id: this.#id(), kind: "summary", parts }));
+    this.#turn = [];
+    this.#turnStart = this.#items.length;
+    this.#asked.clear();
     return changes;
+  }
+
+  /**
+   * Marks the lines of the turn that went well and changed no file to show as one. A single line
+   * stays as it is.
+   */
+  #fold(changes: ConversationItemChange[]): void {
+    const finished: number[] = [];
+    for (let index = this.#turnStart; index < this.#items.length; index++) {
+      const item = this.#items[index]!;
+      if (item.kind !== "tool") continue;
+      const { status, action, diffs } = item.tool;
+      if (status === "done" && !diffs && action !== "edit" && action !== "delete" && action !== "move") {
+        finished.push(index);
+      }
+    }
+    if (finished.length < 2) return;
+    const fold = this.#items[finished[0]!]!.id;
+    for (const index of finished) {
+      const item = { ...(this.#items[index] as Extract<ConversationItem, { kind: "tool" }>), fold };
+      this.#items[index] = item;
+      changes.push(item);
+    }
   }
 
   #id(): string {
@@ -236,8 +318,10 @@ export class Transcript {
     if (CONTEXT_OPEN.startsWith(text) || (text.startsWith(CONTEXT_OPEN) && !text.includes(CONTEXT_CLOSE))) text = "";
     if (open.index === undefined) {
       if (!text) return [];
+      // A replayed history says a turn is over only by the message that starts the next one.
+      const changes = this.endTurn();
       open.index = this.#items.length;
-      const changes = this.#add({ id: this.#id(), kind: "message", text });
+      changes.push(...this.#add({ id: this.#id(), kind: "message", text }));
       this.#open = open;
       return changes;
     }
@@ -261,10 +345,25 @@ export class Transcript {
       locations: update.locations ?? last?.locations,
       rawInput: update.rawInput ?? last?.rawInput,
       refused: this.#refusals?.get(update.toolCallId),
+      path: last?.path,
+      command: last?.command,
+      hasInput: last?.hasInput,
+      result: readResult(update.rawOutput) ?? last?.result,
+      interrupted: last?.interrupted,
+      unstarted: last?.unstarted,
     };
+    const input = update.rawInput as { command?: unknown; path?: unknown } | null | undefined;
+    if (input !== undefined) call.hasInput = true;
+    if (typeof input?.command === "string") call.command = input.command;
+    const file = update.locations?.[0]?.path ?? input?.path;
+    if (typeof file === "string") call.path = file;
+    const entry = known ?? { index: this.#items.length, call };
+    const running = call.status === "pending" || call.status === "running";
+    if (running) this.#running.add(entry);
+    else this.#running.delete(entry);
     if (!known) {
-      const index = this.#items.length;
-      this.#calls.set(update.toolCallId, { index, call });
+      this.#calls.set(update.toolCallId, entry);
+      this.#turn.push(entry);
       const changes = this.#add({ id: this.#id(), kind: "tool", tool: toolItem(call) });
       forget(call);
       return changes;
@@ -276,6 +375,8 @@ export class Transcript {
     forget(call);
     if (Bun.deepEquals(before.tool, tool)) return [];
     const item: ConversationItem = { ...before, tool };
+    // A failure shows on its own.
+    if (tool.status === "failed") delete item.fold;
     this.#items[known.index] = item;
     return [item];
   }

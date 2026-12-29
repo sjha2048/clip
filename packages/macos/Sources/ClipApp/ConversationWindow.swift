@@ -497,12 +497,16 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         guard !offscreen else { return }
         panel.makeKeyAndOrderFront(nil)
         panel.makeFirstResponder(textView)
-        // "running · 3m" and "2h ago" move on by themselves.
+        // A running turn's time, "running · 3m" and "2h ago" move on by themselves.
         clock?.cancel()
         clock = Task { [weak self] in
+            var seconds = 0
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(30))
+                try? await Task.sleep(for: .seconds(1))
                 guard let self, !Task.isCancelled else { return }
+                seconds += 1
+                if self.state?.progress != nil { self.renderStatus() }
+                guard seconds % 30 == 0 else { continue }
                 if self.view.showsList || self.view.showsMenu { self.renderList() }
                 // So do the ages the page's details tell.
                 if self.page.expanded { self.renderPageBar() }
@@ -1432,6 +1436,11 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
             returnHeld(held, for: takeBack)
             if id == conversationId { render() }
 
+        case let .conversationProgress(id, progress):
+            guard id == conversationId, state != nil else { return }
+            state?.progress = progress
+            renderStatus()
+
         case let .conversationList(taskId, page, others):
             // Any list will do: it says the terminal has the session, so ⌘T is answered.
             for row in [page, others].joined() where row.readOnly == ConversationMessage.inTerminal {
@@ -1483,6 +1492,8 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
             return
         }
         listPending = false
+        // How the turn goes on is not known either.
+        state?.progress = nil
         // No answer is coming for a ⌘T, and states may be missed.
         terminalAsked = []
         heldSeen = [:]
@@ -1611,7 +1622,11 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         renderCards()
         let held = loaded ? state?.held : nil
         view.setHeld(held == returnedHeld ? nil : held)
-        view.changeLine = loaded || !candidates.isEmpty ? nil : changeLine
+        let links = changes.compactMap { ReturnLink.url($0.openUrl) }
+        // A look that saw only part of the page may have kept an older comparison behind a newer entry.
+        view.setChange(
+            loaded || !candidates.isEmpty ? nil : changeLine,
+            url: links.first { $0.path.contains("/compare/") } ?? links.first)
         view.readOnlyReason = readOnly
         if readOnly != nil, panel.firstResponder === textView { focusInput() }
         renderNotice()
@@ -1621,8 +1636,11 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
 
     private var changeLine: String? {
         guard !changes.isEmpty else { return nil }
-        if changes.count == 1, changes[0].kind == "commits-added" { return "\(changes[0].summary) since you were last here" }
-        return changes.map { change in
+        // New commits say more than the name of the newest one.
+        let told = changes.contains { $0.kind == "commits-added" }
+            ? changes.filter { $0.kind != "revision-updated" } : changes
+        if told.count == 1, told[0].kind == "commits-added" { return "\(told[0].summary) since you were last here" }
+        return told.map { change in
             if change.section == "status", let before = change.before, let after = change.after {
                 return "Status changed: \(before) → \(after)"
             }
@@ -1870,6 +1888,11 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
             nil
         }
         if let word { line += " · \(word)" }
+        // A running turn says what it is doing and for how long, not which agent does it.
+        if loaded, let state, state.status.isRunning, let progress = state.progress {
+            line = ProgressLine.text(
+                progress, waiting: state.status == .waiting, now: now().timeIntervalSince1970 * 1000)
+        }
 
         if view.showsList {
             // Under a list the status line says what Return will do instead.
