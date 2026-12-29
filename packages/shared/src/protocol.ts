@@ -474,6 +474,11 @@ export type ClientMessage =
       conversationId: string;
     }
   | {
+      /** Drops the held message and returns it to this client, if it is still held. */
+      type: "conversation_take_back";
+      conversationId: string;
+    }
+  | {
       type: "conversation_list";
       taskId?: string;
     }
@@ -592,6 +597,12 @@ export type ServerMessage =
   | {
       type: "conversation_state";
       state: ConversationState;
+    }
+  | {
+      /** The held message dropped for a `conversation_take_back`; absent if it was already sent. */
+      type: "conversation_taken_back";
+      conversationId: string;
+      held?: string;
     }
   | {
       type: "conversation_list";
@@ -808,6 +819,7 @@ export function isClientMessage(value: unknown): value is ClientMessage {
     case "conversation_open":
     case "conversation_leave":
     case "conversation_stop":
+    case "conversation_take_back":
     case "conversation_terminal":
       return isUuid(v.conversationId);
     case "conversation_answer":
@@ -877,6 +889,8 @@ export function isServerMessage(value: unknown): value is ServerMessage {
       return typeof v.conversationId === "string" && Array.isArray(v.changes);
     case "conversation_state":
       return typeof v.state === "object" && v.state !== null;
+    case "conversation_taken_back":
+      return typeof v.conversationId === "string" && (v.held === undefined || typeof v.held === "string");
     case "conversation_list":
       return Array.isArray(v.page) && Array.isArray(v.elsewhere);
     case "error":

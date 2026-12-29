@@ -150,7 +150,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             settings?.choiceRejected(error.message)
         case let .error(error) where error.message == ConversationMessage.removed:
             if let id = error.conversationId { monitor.removed(id) }
-        case .invoked, .error, .conversationOpened, .conversationItems, .conversationState, .conversationList, .other:
+        case .invoked, .error, .conversationOpened, .conversationItems, .conversationState, .conversationTakenBack,
+             .conversationList, .other:
             break
         }
         // A list without a task is the monitor's; one with a task is the window's.

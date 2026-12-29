@@ -85,6 +85,8 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
     /// In the order sent: a refusal is of the oldest one for its conversation.
     private var unconfirmed: [Sent] = []
     private var returnedHeld: String?
+    /// Held messages asked back from the daemon, until its reply or a lost connection.
+    private var takeBacks = TakeBacks()
     /// The held text of each conversation's last state, whose messages are already accounted for.
     private var heldSeen: [String: String] = [:]
     /// ⌘T was pressed for it and may still be refused.
@@ -811,9 +813,10 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         focusInput()
     }
 
-    /// Puts text the daemon did not keep back where it can be sent again.
-    private func giveBack(_ sent: Sent, first: Bool, wasShown: Bool) {
-        let here = wasShown || (conversationId == nil && current.task?.taskId == sent.taskId)
+    /// Puts text the daemon did not keep back where it can be sent again. `samePage` is false for
+    /// text that belongs to one session, which must not land in another session's prompt.
+    private func giveBack(_ sent: Sent, first: Bool, wasShown: Bool, samePage: Bool = true) {
+        let here = wasShown || (samePage && conversationId == nil && current.task?.taskId == sent.taskId)
         func joined(_ kept: String) -> String {
             if kept.isBlank { return sent.text }
             return first ? "\(sent.text)\n\n\(kept)" : "\(kept)\n\n\(sent.text)"
@@ -824,6 +827,18 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
             drafts[sent.taskId] = Draft(
                 text: joined(drafts[sent.taskId]?.text ?? ""),
                 session: sent.start == nil ? sent.conversationId : nil, chosen: true)
+        }
+    }
+
+    /// Returns the held text a take-back released to its prompt or its page's draft.
+    private func returnHeld(_ text: String, for takeBack: TakeBack) {
+        giveBack(
+            Sent(conversationId: takeBack.conversationId, taskId: takeBack.taskId, text: text, start: nil),
+            first: false,
+            wasShown: conversationId == takeBack.conversationId,
+            samePage: conversationId == takeBack.conversationId)
+        if conversationId == takeBack.conversationId, state?.held == text {
+            returnedHeld = text
         }
     }
 
@@ -901,12 +916,31 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         return conversationId.map(isStarting) ?? false
     }
 
+    /// Up on an empty prompt takes the held message back to edit instead of sending it next.
+    private func takeBackHeld() -> Bool {
+        guard loaded, readOnly == nil, let id = conversationId, let state, let held = state.held,
+              held != returnedHeld, !held.isEmpty, textView.string.isEmpty
+        else { return false }
+        guard takeBacks.begin(conversationId: id, taskId: state.taskId, text: held) else { return true }
+        daemon.send(.conversationTakeBack(conversationId: id)) { [weak self] ok in
+            guard let self, !ok, let takeBack = self.takeBacks.finish(conversationId: id) else { return }
+            self.takeBacks.restore(conversationId: id, text: takeBack.text)
+            self.returnHeld(takeBack.text, for: takeBack)
+            guard self.conversationId == id else { return }
+            self.notice = (Helpers.unreachableMessage, true)
+            self.render()
+            self.focusInput()
+        }
+        return true
+    }
+
     private func stop() {
         guard let id = conversationId, isRunning else { return }
         onStop(id)
         send(.conversationStop(conversationId: id), for: id)
-        // Stopping drops the held message, so it goes back into the prompt, each part of it once.
-        let held = state?.held
+        // Stopping drops the held message, so it goes back into the prompt, each part of it once,
+        // unless a take-back already asked for it and will return it.
+        let held = takeBacks.isPending(conversationId: id) ? nil : state?.held
         let added = held.map { Self.added(to: returnedHeld, in: $0) }
         // A message an earlier ⌘. still waits on comes back with the held text if it is in it now.
         if let added {
@@ -998,6 +1032,11 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
             menuOpen = false
             heldByTerminal = false
             requestCards = [:]
+            if new.held == nil { returnedHeld = nil }
+            if takeBacks.stillHeld(conversationId: new.conversationId, held: new.held) {
+                returnedHeld = new.held
+                daemon.send(.conversationTakeBack(conversationId: new.conversationId))
+            }
             view.transcript.show(new.conversationId, items)
             render()
             if arriving { focusInput() }
@@ -1025,6 +1064,16 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
             state = new
             if new.held == nil { returnedHeld = nil }
             render()
+
+        case let .conversationTakenBack(id, held):
+            guard let takeBack = takeBacks.finish(conversationId: id), let held else { return }
+            // Prompts this window still thought in flight came back with it; drop them so a stop or
+            // refusal cannot give them back a second time. An absent `held` means it was sent already.
+            for index in matched(in: held[...], where: { $0.conversationId == id }).reversed() {
+                unconfirmed.remove(at: index)
+            }
+            returnHeld(held, for: takeBack)
+            if id == conversationId { render() }
 
         case let .conversationList(taskId, page, others):
             // Any list will do: it says the terminal has the session, so ⌘T is answered.
@@ -1064,6 +1113,11 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         // No answer is coming for a ⌘T, and states may be missed.
         terminalAsked = []
         heldSeen = [:]
+        // The daemon may have released a held message before the reply was lost.
+        for takeBack in takeBacks.dropConnection() {
+            takeBacks.restore(conversationId: takeBack.conversationId, text: takeBack.text)
+            returnHeld(takeBack.text, for: takeBack)
+        }
         guard isShown else { return }
         if current.result == nil, current.task == nil {
             bindingFailed(current, "Clip stopped responding. Try again.")
@@ -1106,9 +1160,12 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
                 submit()
             }
             return true
-        case #selector(NSResponder.moveUp(_:)) where view.showsList && caretIsOnEdgeLine(first: true):
-            moveSelection(-1)
-            return true
+        case #selector(NSResponder.moveUp(_:)):
+            if view.showsList, caretIsOnEdgeLine(first: true) {
+                moveSelection(-1)
+                return true
+            }
+            return takeBackHeld()
         case #selector(NSResponder.moveDown(_:)) where view.showsList && caretIsOnEdgeLine(first: false):
             moveSelection(1)
             return true
@@ -1379,7 +1436,7 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
 
     /// Always names the session the text will go to.
     private var placeholder: String {
-        if loaded { return isRunning ? "Reply or steer…" : "Reply…" }
+        if loaded { return isRunning ? "Reply when this turn ends…" : "Reply…" }
         if view.showsList {
             guard let session = selected else { return "Ask in a new session…" }
             let title = session.title.count > 52 ? session.title.prefix(51) + "…" : session.title[...]

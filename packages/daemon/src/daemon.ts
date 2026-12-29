@@ -265,6 +265,7 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<StartD
       case "conversation_leave":
       case "conversation_answer":
       case "conversation_stop":
+      case "conversation_take_back":
       case "conversation_list":
       case "conversation_terminal":
         conversations.handle(sink, msg);

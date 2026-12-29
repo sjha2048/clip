@@ -157,6 +157,7 @@ enum ClientMessage: Sendable {
     case conversationLeave(conversationId: String)
     case conversationAnswer(conversationId: String, requestId: String, answer: ConversationAnswer)
     case conversationStop(conversationId: String)
+    case conversationTakeBack(conversationId: String)
     /// Without a task: what is going on anywhere, for the menu bar.
     case conversationList(taskId: String?)
     case conversationTerminal(conversationId: String)
@@ -217,6 +218,9 @@ extension ClientMessage: Encodable {
         case let .conversationStop(conversationId):
             try c.encode("conversation_stop", forKey: .type)
             try c.encode(conversationId, forKey: .conversationId)
+        case let .conversationTakeBack(conversationId):
+            try c.encode("conversation_take_back", forKey: .type)
+            try c.encode(conversationId, forKey: .conversationId)
         case let .conversationList(taskId):
             try c.encode("conversation_list", forKey: .type)
             try c.encodeIfPresent(taskId, forKey: .taskId)
@@ -243,6 +247,7 @@ enum ServerMessage: Sendable {
     case conversationOpened(state: ConversationState, items: [ConversationItem])
     case conversationItems(conversationId: String, changes: [ItemChange])
     case conversationState(ConversationState)
+    case conversationTakenBack(conversationId: String, held: String?)
     case conversationList(taskId: String?, page: [ConversationSummary], elsewhere: [ConversationSummary])
     /// Traffic meant for other clients.
     case other
@@ -250,7 +255,7 @@ enum ServerMessage: Sendable {
 
 extension ServerMessage: Decodable {
     private enum Key: String, CodingKey {
-        case type, result, taskId, status, notification, state, items, conversationId, changes, page, elsewhere
+        case type, result, taskId, status, notification, state, items, conversationId, changes, page, elsewhere, held
     }
 
     init(from decoder: Decoder) throws {
@@ -276,6 +281,10 @@ extension ServerMessage: Decodable {
                 changes: try c.decode([ItemChange].self, forKey: .changes))
         case "conversation_state":
             self = .conversationState(try c.decode(ConversationState.self, forKey: .state))
+        case "conversation_taken_back":
+            self = .conversationTakenBack(
+                conversationId: try c.decode(String.self, forKey: .conversationId),
+                held: try c.decodeIfPresent(String.self, forKey: .held))
         case "conversation_list":
             self = .conversationList(
                 taskId: try c.decodeIfPresent(String.self, forKey: .taskId),

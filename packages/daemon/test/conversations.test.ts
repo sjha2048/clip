@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { Socket, Subprocess } from "bun";
 import {
+  isServerMessage,
   keyToSessionId,
   type ClientMessage,
   type ConversationItem,
@@ -376,6 +377,13 @@ function open(window: Window, id: string, requestId: string): boolean {
 }
 
 describe("conversations", () => {
+  test("a take-back reply is a server message, with or without returned text", () => {
+    expect(isServerMessage({ type: "conversation_taken_back", conversationId: "c" })).toBe(true);
+    expect(isServerMessage({ type: "conversation_taken_back", conversationId: "c", held: "text" })).toBe(true);
+    expect(isServerMessage({ type: "conversation_taken_back", conversationId: 1 })).toBe(false);
+    expect(isServerMessage({ type: "conversation_taken_back", conversationId: "c", held: 1 })).toBe(false);
+  });
+
   test("ordinary commands run unasked, and a refused push says why, also once loaded again", async () => {
     const { start, log } = await setup();
     const window = await start();
@@ -756,6 +764,72 @@ describe("conversations", () => {
     expect(stopped.held).toBeUndefined();
     expect(window.lines(id).slice(-2)).toEqual(["reply: working", "note: Stopped"]);
     expect(log("prompt").map((record) => record.text)).toEqual(["APPROVE", "and this\n\nand that", "STREAM"]);
+  });
+
+  test("a held message can be taken back, and taking it back after the turn sent it returns nothing", async () => {
+    const { start, log } = await setup();
+    const window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    const id = await window.start(task.taskId, "APPROVE", "waiting");
+
+    window.send({ type: "conversation_prompt", conversationId: id, prompt: "held once" });
+    await window.until(() => window.states.get(id)!.held === "held once");
+    let from = window.messages.length;
+    window.send({ type: "conversation_take_back", conversationId: id });
+    const taken = await window.next("conversation_taken_back", from, (m) => m.conversationId === id);
+    expect(taken.held).toBe("held once");
+    await window.until(() => window.states.get(id)!.held === undefined);
+
+    await answer(window, id, "allow_once");
+    expect(log("prompt").map((record) => record.text)).toEqual(["APPROVE"]);
+    expect(window.lines(id)).toEqual(["message: APPROVE", "reply: Chose allow_once"]);
+
+    // Once a turn ends, the held message has already started the next one.
+    await window.prompt(id, "APPROVE", "waiting");
+    window.send({ type: "conversation_prompt", conversationId: id, prompt: "held twice" });
+    await window.until(() => window.states.get(id)!.held === "held twice");
+    window.send({
+      type: "conversation_answer",
+      conversationId: id,
+      requestId: firstRequest(window, id).id,
+      optionId: "allow_once",
+    });
+    await until(() => log("prompt").some((record) => record.text === "held twice"));
+    from = window.messages.length;
+    window.send({ type: "conversation_take_back", conversationId: id });
+    const late = await window.next("conversation_taken_back", from, (m) => m.conversationId === id);
+    expect(late.held).toBeUndefined();
+    expect(log("prompt").filter((record) => record.text === "held twice")).toHaveLength(1);
+    expect(window.lines(id).filter((line) => line === "message: held twice")).toHaveLength(1);
+  });
+
+  test("taking a held message back as the turn ends either sends or returns it, never both", async () => {
+    const { start, log } = await setup();
+    const window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    const id = await window.start(task.taskId, "APPROVE", "waiting");
+
+    window.send({ type: "conversation_prompt", conversationId: id, prompt: "held race" });
+    await window.until(() => window.states.get(id)!.held === "held race");
+    const from = window.messages.length;
+    window.send({
+      type: "conversation_answer",
+      conversationId: id,
+      requestId: firstRequest(window, id).id,
+      optionId: "allow_once",
+    });
+    window.send({ type: "conversation_take_back", conversationId: id });
+    const taken = await window.next("conversation_taken_back", from, (m) => m.conversationId === id);
+
+    await window.until(() => window.states.get(id)!.status === "idle");
+    if (taken.held === undefined) {
+      expect(log("prompt").filter((record) => record.text === "held race")).toHaveLength(1);
+      expect(window.lines(id).filter((line) => line === "message: held race")).toHaveLength(1);
+    } else {
+      expect(taken.held).toBe("held race");
+      expect(log("prompt").filter((record) => record.text === "held race")).toHaveLength(0);
+      expect(window.lines(id).filter((line) => line === "message: held race")).toHaveLength(0);
+    }
   });
 
   test("another window joins mid-turn, and leaving and opening again show the same", async () => {

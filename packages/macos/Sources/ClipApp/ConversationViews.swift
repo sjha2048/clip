@@ -615,7 +615,7 @@ final class ConversationContentView: NSView {
 
     /// The message waiting for the turn to end.
     func setHeld(_ text: String?) {
-        held.stringValue = text.map { "Held until this turn ends: \($0)" } ?? ""
+        held.stringValue = text.map { "Held until this turn ends (↑ to edit): \($0)" } ?? ""
         held.toolTip = text
         needsLayout = true
     }

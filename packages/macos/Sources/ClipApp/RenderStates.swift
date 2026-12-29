@@ -474,6 +474,18 @@ struct RenderStates {
                 scene.send("Also check that Shift-Tab goes back.")
                 scene.deliver(["type": "conversation_state", "state": scene.state("working", ["held": "Also check that Shift-Tab goes back."])])
             }),
+            ("31-taken-back", { scene in
+                scene.open("working", reads() + [tool("x1", "bun test picker", "execute", status: "running", ["command": "bun test picker"])])
+                scene.send("Also check that Shift-Tab goes back.")
+                scene.deliver(["type": "conversation_state", "state": scene.state("working", ["held": "Also check that Shift-Tab goes back."])])
+                _ = scene.controller.textView(
+                    scene.controller.view.promptView, doCommandBy: #selector(NSResponder.moveUp(_:)))
+                scene.deliver(["type": "conversation_state", "state": scene.state("working")])
+                scene.deliver([
+                    "type": "conversation_taken_back", "conversationId": scene.daemon.conversationId,
+                    "held": "Also check that Shift-Tab goes back.",
+                ])
+            }),
             ("12-failed", { scene in
                 scene.open("failed", reads(), ["error": "omp exited: no API key is set up for this model."])
             }),

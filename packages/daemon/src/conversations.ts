@@ -262,6 +262,8 @@ export class Conversations {
         return this.answer(msg);
       case "conversation_stop":
         return this.stop(msg.conversationId);
+      case "conversation_take_back":
+        return this.takeBack(sink, msg.conversationId);
       case "conversation_terminal":
         return this.terminal(msg.conversationId);
       case "conversation_list": {
@@ -430,6 +432,17 @@ export class Conversations {
       this.deciding.delete(draft.id);
       if (!this.lifetime.signal.aborted) this.publishTask(taskId);
     }
+  }
+
+  /** Hands the held message back to the client that asked, unless the turn already sent it. */
+  private takeBack(sink: ClientSink, id: string): void {
+    const conversation = this.live.get(id);
+    const held = conversation?.held;
+    if (conversation && held !== undefined) {
+      conversation.held = undefined;
+      this.publish(conversation);
+    }
+    sink({ type: "conversation_taken_back", conversationId: id, held });
   }
 
   private async stop(id: string): Promise<void> {
