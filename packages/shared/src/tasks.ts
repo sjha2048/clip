@@ -217,6 +217,15 @@ export interface TaskFolder {
   suggestion?: string;
 }
 
+/** A next step taken from what is on the page. Choosing it puts `text` in the prompt; nothing is sent. */
+export interface Suggestion {
+  /** The rule that made it; a page is offered at most one of each. */
+  id: string;
+  text: string;
+  /** Hashes of what it was taken from. Once dismissed, it returns only for one not dismissed. */
+  signals: string[];
+}
+
 /** One target the user can pick when the page alone does not identify the task. */
 export interface BindingCandidate {
   task: DurableTask;
@@ -225,6 +234,8 @@ export interface BindingCandidate {
   read?: PageRead;
   /** Text that tells the choices apart. */
   label: string;
+  /** As `InvocationResult.suggestions`, for this choice. */
+  suggestions?: Suggestion[];
 }
 
 export interface InvocationResult {
@@ -238,6 +249,8 @@ export interface InvocationResult {
   /** What `snapshot` gives a session. */
   read?: PageRead;
   pendingChanges: ChangeEntry[];
+  /** At most three, and none unless the page was just read and has a real signal. */
+  suggestions: Suggestion[];
 }
 
 export interface MenuStatus {

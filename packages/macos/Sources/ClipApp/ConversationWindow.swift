@@ -67,6 +67,7 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
     private var candidates: [BindingCandidate] = []
     private var candidateCard: CardView?
     private var changes: [ChangeEntry] = []
+    private var suggestions: [Suggestion] = []
 
     // The sessions of the page.
     /// The task whose list was asked for.
@@ -208,6 +209,8 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
             guard let self else { return }
             if self.page.isPicking { self.page.use(id) } else { self.pickSession(id) }
         }
+        view.suggestions.onUse = { [weak self] index in self?.useSuggestion(index) }
+        view.suggestions.onDismiss = { [weak self] id in self?.dismissSuggestion(id) }
         view.sessions.onShowAll = { [weak self] in
             self?.showAll = true
             self?.render()
@@ -326,6 +329,7 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         candidates = []
         candidateCard = nil
         changes = []
+        suggestions = []
         listTask = nil
         listPending = false
         listShown = false
@@ -520,10 +524,11 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         let visible = visibleFrame
         let width = min(userWidth.map { max($0, panel.minSize.width) } ?? defaultWidth, visible.width - 24)
         let expanded = view.showsTranscript || view.showsMenu
+        let usual = WindowPolicy.usual(screen: visible.height)
         // The conversation, also behind its menu and while one picked there opens.
         let conversation = !shrunk && (loaded || (menuOpen && conversationId != nil))
         if conversation, !menuOpen {
-            let around = view.naturalHeight(width: width)
+            let around = view.naturalHeight(width: width, maxHeight: usual)
             if view.hasCards { grown = max(grown, around + Theme.scaled(Self.cardContext)) }
             if !roomy {
                 roomy = WindowPolicy.needsRoom(
@@ -534,7 +539,7 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
             screen: visible.height, expanded: expanded, full: fullHeight,
             chosen: userHeight.map { max($0, panel.minSize.height) },
             conversation: conversation, roomy: roomy || menuOpen,
-            content: conversation ? grown : view.naturalHeight(width: width))
+            content: conversation ? grown : view.naturalHeight(width: width, maxHeight: usual))
         let ceiling = expanded && fullHeight ? visible.maxY - 12 : top
         let y = max(ceiling - height, visible.minY + 12)
         let x = min(max(panel.frame.midX - width / 2, visible.minX + 12), visible.maxX - 12 - width)
@@ -651,7 +656,9 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
             render()
             return
         }
-        bound(result.task, snapshot: result.snapshot, read: result.read, changes: result.pendingChanges)
+        bound(
+            result.task, snapshot: result.snapshot, read: result.read, changes: result.pendingChanges,
+            suggestions: result.suggestions)
     }
 
     private func choose(_ index: Int) {
@@ -660,16 +667,22 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         candidates = []
         candidateCard = nil
         notice = nil
-        bound(candidate.task, snapshot: candidate.snapshot, read: candidate.read, changes: candidate.task.pendingChanges)
+        bound(
+            candidate.task, snapshot: candidate.snapshot, read: candidate.read,
+            changes: candidate.task.pendingChanges, suggestions: candidate.suggestions)
     }
 
-    private func bound(_ task: DurableTask, snapshot: JSONValue?, read: PageRead?, changes: [ChangeEntry]) {
+    private func bound(
+        _ task: DurableTask, snapshot: JSONValue?, read: PageRead?, changes: [ChangeEntry],
+        suggestions: SuggestionList?
+    ) {
         current.task = task
         if case .object(let fields) = snapshot, case .string("revoked") = fields["accessState"] {
             drafts[task.taskId] = nil
         }
         self.snapshot = snapshot
         self.changes = changes
+        self.suggestions = suggestions?.items ?? []
         page.bound(taskId: task.taskId, read: read)
         labels[task.taskId] = switch task.kind {
         case "scratch": current.appName
@@ -783,6 +796,30 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         current.queued = false
         // With sessions on the page the text waits: the user has not seen where it would go.
         if selection == nil || pageSessions.isEmpty { submit() }
+    }
+
+    // MARK: - Suggestions
+
+    /// Puts the step in the prompt to be edited. Nothing is sent.
+    private func useSuggestion(_ index: Int) {
+        view.layoutSubtreeIfNeeded()
+        guard view.showsSuggestions, suggestions.indices.contains(index),
+              index < view.suggestions.visibleCount else { return }
+        // A new question about the page, not a reply to whichever session happens to be selected.
+        (selection, userChose) = (nil, true)
+        openSelected = false
+        notice = nil
+        setText(suggestions[index].text)
+        render()
+        panel.makeFirstResponder(textView)
+    }
+
+    private func dismissSuggestion(_ id: String) {
+        guard let taskId = current.task?.taskId, let index = suggestions.firstIndex(where: { $0.id == id })
+        else { return }
+        let dismissed = suggestions.remove(at: index)
+        daemon.send(.dismissSuggestion(taskId: taskId, suggestionId: dismissed.id, signals: dismissed.signals))
+        render()
     }
 
     private var selected: ConversationSummary? {
@@ -1028,8 +1065,9 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
             // Nothing read from a revoked page stays; what the user typed does.
             if message == ConversationMessage.removed,
                pageSessions.contains(where: { $0.conversationId == id })
-               || (state?.taskId ?? summary?.taskId) == current.task?.taskId {
-                (changes, pageTitle, snapshot) = ([], nil, nil)
+               || (state?.taskId ?? summary?.taskId ?? unconfirmed.first { $0.conversationId == id }?.taskId)
+                   == current.task?.taskId {
+                (changes, pageTitle, snapshot, suggestions) = ([], nil, nil, [])
                 page.read = PageRead(state: "nothing")
                 page.expanded = false
                 // The daemon offers no folder for a removed page.
@@ -1262,15 +1300,18 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         send(.conversationAnswer(conversationId: id, requestId: requestId, answer: answer), for: id)
     }
 
-    /// ⌘1…⌘9: the targets of an ambiguous page, else the options of the first approval.
+    /// ⌘1…⌘9: the targets of an ambiguous page, else the options of the first approval, else a suggestion.
     private func pick(_ index: Int) {
         // Never answer something the menu hides.
         guard !menuOpen, !page.isPicking else { return }
         if !candidates.isEmpty, conversationId == nil {
             choose(index)
-        } else if loaded, let request = state?.requests.first(where: \.isApproval),
-                  let options = request.options, options.indices.contains(index) {
-            answer(request.id, .option(options[index].id))
+        } else if loaded, let request = state?.requests.first(where: \.isApproval) {
+            if let options = request.options, options.indices.contains(index) {
+                answer(request.id, .option(options[index].id))
+            }
+        } else {
+            useSuggestion(index)
         }
     }
 
@@ -1478,7 +1519,8 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
 
     func textDidChange(_ notification: Notification) {
         saveDrafts()
-        if notice != nil || view.showsList {
+        // Suggestions show only while nothing is typed.
+        if notice != nil || view.showsList || (conversationId == nil && !suggestions.isEmpty) {
             notice = nil
             render()
         } else {
@@ -1549,6 +1591,10 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
             onViewed(id)
         }
         view.showsList = !view.showsMenu && !loaded && candidates.isEmpty && !pageSessions.isEmpty && returning == nil
+        // Only on the start screen, once the sessions are known, and never over text being typed.
+        view.showsSuggestions = !view.showsMenu && conversationId == nil && candidates.isEmpty && listShown
+            && !suggestions.isEmpty && textView.string.isBlank
+        view.suggestions.show(suggestions)
         // On the start screen a session waiting on another page must not go unnoticed.
         let waiting = loaded || menuOpen || conversationId != nil
             ? 0 : otherSessions.count { $0.status == .waiting }

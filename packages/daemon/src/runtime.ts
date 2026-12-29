@@ -24,6 +24,7 @@ import {
   type RecallResultItem,
   type ServerMessage,
   type SourceSnapshot,
+  type Suggestion,
 } from "@clip/shared";
 import { failInterrupted, loadApprovals, taskApprovalKey } from "./approvals.ts";
 import { buildBrief } from "./brief.ts";
@@ -48,6 +49,7 @@ import { copyPin } from "./pins.ts";
 import { dirOwner, recallView } from "./recall.ts";
 import { detectChanges, resolveSourceInvocation, type SourceCaptureInput } from "./sources/index.ts";
 import { ClipStore, decisionSources } from "./store.ts";
+import { suggest } from "./suggestions.ts";
 import { getWorkstreamForArtifact } from "./workstreams.ts";
 
 const MAX_SNAPSHOTS = 50;
@@ -130,7 +132,11 @@ export class TaskRuntime {
     // Opened from a notification or the menu bar: the page in front is irrelevant.
     if (input.taskId) {
       const task = this.requireTask(input.taskId);
-      return this.describe(invocationId, { task, snapshot: this.snapshotOf(task), earlier: true });
+      // Nothing was read now, so nothing is suggested.
+      return {
+        ...this.describe(invocationId, { task, snapshot: this.snapshotOf(task), earlier: true }),
+        suggestions: [],
+      };
     }
 
     const captured = input.text || input.selection || input.structured;
@@ -363,12 +369,14 @@ export class TaskRuntime {
       candidates: choice?.candidates.map((candidate) => ({
         ...candidate,
         read: candidate.read ?? this.readOf(candidate.task, candidate.snapshot, { missing }),
+        suggestions: this.suggestions(candidate.task, candidate.snapshot),
       })),
       task,
       snapshot,
       read: this.readOf(task, snapshot, { earlier, missing }),
       // Changes quote the page, so removed access withholds them.
       pendingChanges: this.store.revocations()([task.scopedKey]) ? [] : task.pendingChanges,
+      suggestions: this.suggestions(task, snapshot),
     };
   }
 
@@ -379,6 +387,23 @@ export class TaskRuntime {
   ): PageRead {
     if (this.store.revocations()([task.scopedKey])) return { state: "nothing", readAt: snapshot.capturedAt };
     return pageRead(this.stateDir, task.taskId, snapshot, options);
+  }
+
+  /** A removed page was never read into `snapshot`, so it gets none. */
+  private suggestions(task: DurableTask, snapshot: SourceSnapshot): Suggestion[] {
+    const page = withoutProfile(task.scopedKey);
+    return suggest({
+      snapshot,
+      changes: task.pendingChanges,
+      reviewedAt: task.reviewedState?.observedAt,
+      now: Date.now(),
+      dismissed: (id) => this.store.dismissedSignals(page, id),
+    });
+  }
+
+  dismissSuggestion(taskId: string, suggestionId: string, signals: string[]): void {
+    const task = this.store.getTask(taskId);
+    if (task) this.store.addDismissedSignals(withoutProfile(task.scopedKey), suggestionId, signals);
   }
 
   /** Directory for an item's memory.md. The side panel uses the same one for the same profile. */

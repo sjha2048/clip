@@ -20,6 +20,9 @@ enum WindowPolicy {
         return running || hiddenFor < returnWithin
     }
 
+    /// The most height a window takes unless the user or a card asks for more.
+    static func usual(screen: CGFloat) -> CGFloat { (screen * share).rounded(.down) }
+
     /// Whether a conversation needs its usual height: what it holds does not fit the short one.
     static func needsRoom(screen: CGFloat, content: CGFloat) -> Bool {
         content > (screen * shortShare).rounded(.down)
@@ -35,7 +38,7 @@ enum WindowPolicy {
         let most = screen - 24
         if expanded, full { return most }
         if expanded, let chosen { return min(chosen, most) }
-        let usual = (screen * share).rounded(.down)
+        let usual = usual(screen: screen)
         guard conversation else { return min(content(), usual) }
         return min(max(roomy ? usual : (screen * shortShare).rounded(.down), content()), most)
     }

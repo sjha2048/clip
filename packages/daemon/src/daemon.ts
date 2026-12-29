@@ -250,6 +250,9 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<StartD
       case "notification_dismiss":
         runtime.dismissNotification(msg.notificationId);
         break;
+      case "dismiss_suggestion":
+        runtime.dismissSuggestion(msg.taskId, msg.suggestionId, msg.signals);
+        break;
       case "recall_query":
         void respond(sink, { taskId: msg.taskId }, () => {
           const results = runtime.searchRecall(msg.query, msg.taskId, msg.limit, msg.linkedOnly);

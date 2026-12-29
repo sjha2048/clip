@@ -38,6 +38,9 @@ export interface MessageField {
   id?: string;
   author?: string;
   text: string;
+  /** Of a review comment whose page says whether its thread is resolved. */
+  resolved?: boolean;
+  thread?: string;
 }
 
 export interface CommitField {
@@ -67,6 +70,8 @@ export type StructuredFields = {
   status?: string;
   acceptanceCriteria?: string[];
   comments?: MessageField[];
+  /** The message a Slack thread answers. */
+  root?: MessageField;
   replies?: MessageField[];
   reviewComments?: MessageField[];
   commits?: CommitField[];

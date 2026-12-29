@@ -65,7 +65,12 @@ function toMessage(item: unknown): MessageField | undefined {
   const r = record(item);
   const text = r ? str(r.text ?? r.body) : str(item);
   if (!text) return undefined;
-  return { id: str(r?.id ?? r?.ts), author: str(r?.author), text };
+  const message: MessageField = { id: str(r?.id ?? r?.ts), author: str(r?.author), text };
+  if (typeof r?.resolved === "boolean") {
+    message.resolved = r.resolved;
+    message.thread = str(r.thread);
+  }
+  return message;
 }
 
 function toSection(item: unknown): SectionField | undefined {
@@ -109,6 +114,7 @@ function normalizeStructured(raw: Record<string, unknown> | undefined): Structur
     status: str(raw.status),
     acceptanceCriteria: list(raw.acceptanceCriteria, (i) => str(record(i)?.text ?? i)),
     comments: list(raw.comments, toMessage),
+    root: toMessage(raw.root),
     replies: list(raw.replies, toMessage),
     reviewComments: list(raw.reviewComments, toMessage),
     commits: list(raw.commits, toCommit),

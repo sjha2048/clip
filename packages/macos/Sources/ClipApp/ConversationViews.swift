@@ -585,6 +585,7 @@ final class ConversationContentView: NSView {
     let transcript = TranscriptView()
     let pageBar = PageBarView()
     let sessions = SessionListView()
+    let suggestions = SuggestionsView()
     let promptView = PromptTextView(frame: NSRect(x: 0, y: 0, width: 620, height: 18))
     private let change = label(Theme.code, Theme.link)
     private let reason = label(Theme.small, Theme.dim, lines: 3)
@@ -624,6 +625,11 @@ final class ConversationContentView: NSView {
 
     /// The page's sessions under the prompt.
     var showsList = false {
+        didSet { needsLayout = true }
+    }
+
+    /// Next steps under the prompt and the sessions, in whatever room those leave.
+    var showsSuggestions = false {
         didSet { needsLayout = true }
     }
 
@@ -740,7 +746,7 @@ final class ConversationContentView: NSView {
         transcript.onScroll = { [weak self] in self?.needsDisplay = true }
         let views: [NSView] = [
             transcript, pageBar, cardScroll, waiting, change, held, notice, chevron, promptScroll, reason,
-            newSessionButton, sessions, status, hints, titleLabel, sessionsButton, pinButton,
+            newSessionButton, sessions, suggestions, status, hints, titleLabel, sessionsButton, pinButton,
         ]
         (views + lights).forEach(addSubview)
     }
@@ -820,6 +826,7 @@ final class ConversationContentView: NSView {
         promptView.insertionPointColor = Theme.text
         pageBar.restyle()
         sessions.restyle()
+        suggestions.restyle()
         transcript.restyle()
         cards.forEach { $0.restyle() }
         needsLayout = true
@@ -896,16 +903,21 @@ final class ConversationContentView: NSView {
 
     /// The height at which everything is visible without scrolling, not counting the transcript,
     /// which takes what is left and scrolls.
-    func naturalHeight(width: CGFloat) -> CGFloat {
+    func naturalHeight(width: CGFloat, maxHeight: CGFloat) -> CGFloat {
         if showsMenu {
             return Self.titleHeight + sessions.contentHeight + lineHeights(width: width)[0].block
                 + Theme.scaled(4) + Self.footerHeight
         }
-        return Self.titleHeight + pageBar.height(width: width)
+        let base = Self.titleHeight + pageBar.height(width: width)
             + changeSpace + waitingSpace
             + arrangeCards(width: width)
             + lineHeights(width: width).reduce(0) { $0 + $1.block }
-            + promptHeight(width: width) + (showsList ? sessions.contentHeight : 0) + Self.footerHeight
+            + promptHeight(width: width) + (showsList ? sessions.contentHeight : 0)
+            + Self.footerHeight
+        // Suggestions show together or not at all, and only in room the sessions leave.
+        guard showsSuggestions, suggestions.contentHeight > 0,
+              base + suggestions.contentHeight <= maxHeight else { return base }
+        return base + suggestions.contentHeight
     }
 
     override func layout() {
@@ -947,6 +959,7 @@ final class ConversationContentView: NSView {
             width: max(0, inner - hintsWidth - Theme.scaled(8)), height: footerLine)
 
         sessions.isHidden = !(showsMenu || showsList)
+        suggestions.isHidden = showsMenu || !showsSuggestions
         for view: NSView in [
             pageBar, waiting, change, held, notice, chevron, promptScroll, reason, newSessionButton, cardScroll,
         ] {
@@ -975,8 +988,16 @@ final class ConversationContentView: NSView {
         let top = Self.titleHeight + barHeight
         let listHeight = showsList
             ? max(0, min(sessions.contentHeight, footerY - top - linesSpace - promptHeight)) : 0
-        let promptY = footerY - listHeight - promptHeight
+        // The sessions come first: suggestions get only the room left over.
+        let suggestionsHeight = showsSuggestions
+            ? suggestions.height(
+                fitting: footerY - top - linesSpace - promptHeight - listHeight
+                    - lineHeights(width: width).reduce(0) { $0 + $1.block })
+            : 0
+        let promptY = footerY - suggestionsHeight - listHeight - promptHeight
         sessions.frame = NSRect(x: 0, y: promptY + promptHeight, width: width, height: listHeight)
+        suggestions.frame = NSRect(x: 0, y: sessions.frame.maxY, width: width, height: suggestionsHeight)
+        suggestions.isHidden = showsMenu || !showsSuggestions || suggestionsHeight == 0
 
         let readOnly = readOnlyReason != nil
         chevron.isHidden = readOnly
@@ -1031,8 +1052,9 @@ final class ConversationContentView: NSView {
         bottom -= waitingSpace
 
         transcript.frame = NSRect(x: 0, y: top, width: width, height: max(0, bottom - top))
-        // The list needs no line above the status line.
-        dividers = showsList ? [promptY, promptY + promptHeight] : [promptY, footerY]
+        // The list and the suggestions need no line above the status line.
+        dividers = showsList || suggestionsHeight > 0 ? [promptY, promptY + promptHeight] : [promptY, footerY]
+        if listHeight > 0, suggestionsHeight > 0 { dividers.append(sessions.frame.maxY + Theme.scaled(4)) }
         needsDisplay = true
     }
 

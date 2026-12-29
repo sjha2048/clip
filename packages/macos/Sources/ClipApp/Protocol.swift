@@ -103,6 +103,27 @@ struct PendingApproval: Decodable, Sendable {
     let summary: String
 }
 
+/// A next step taken from what is on the page.
+struct Suggestion: Decodable, Sendable {
+    let id: String
+    let text: String
+    let signals: [String]
+}
+
+/// Entries this build cannot read are left out, never failing the reply they came with.
+struct SuggestionList: Decodable, Sendable {
+    private struct Entry: Decodable {
+        let suggestion: Suggestion?
+        init(from decoder: Decoder) throws { suggestion = try? Suggestion(from: decoder) }
+    }
+
+    let items: [Suggestion]
+
+    init(from decoder: Decoder) throws {
+        items = ((try? [Entry](from: decoder)) ?? []).compactMap(\.suggestion)
+    }
+}
+
 /// One target the user can pick when the page alone does not identify the task.
 struct BindingCandidate: Decodable, Sendable {
     let task: DurableTask
@@ -110,6 +131,7 @@ struct BindingCandidate: Decodable, Sendable {
     let snapshot: JSONValue
     let read: PageRead?
     let label: String
+    let suggestions: SuggestionList?
 }
 
 struct InvocationResult: Decodable, Sendable {
@@ -121,6 +143,7 @@ struct InvocationResult: Decodable, Sendable {
     let snapshot: JSONValue?
     let read: PageRead?
     let pendingChanges: [ChangeEntry]
+    let suggestions: SuggestionList?
 }
 
 struct ClipNotification: Decodable, Sendable {
@@ -160,6 +183,7 @@ enum ClientMessage: Sendable {
     case invoke(invocationId: String, url: String?, title: String?, taskId: String?)
     case taskFolder(taskId: String, change: FolderChange, list: Bool)
     case menuStatus
+    case dismissSuggestion(taskId: String, suggestionId: String, signals: [String])
     case notificationOpen(notificationId: String)
     case modelState(refresh: Bool?)
     case setModelChoice(harness: String?, model: String?)
@@ -178,7 +202,7 @@ enum ClientMessage: Sendable {
 extension ClientMessage: Encodable {
     private enum Key: String, CodingKey {
         case type, invocationId, url, title, taskId, snapshot, prompt, requestId, notificationId
-        case harness, refresh, model, conversationId, optionId, values, decline, path, list
+        case harness, refresh, model, conversationId, optionId, values, decline, path, list, suggestionId, signals
     }
 
     func encode(to encoder: Encoder) throws {
@@ -201,6 +225,11 @@ extension ClientMessage: Encodable {
             if list { try c.encode(true, forKey: .list) }
         case .menuStatus:
             try c.encode("menu_status", forKey: .type)
+        case let .dismissSuggestion(taskId, suggestionId, signals):
+            try c.encode("dismiss_suggestion", forKey: .type)
+            try c.encode(taskId, forKey: .taskId)
+            try c.encode(suggestionId, forKey: .suggestionId)
+            try c.encode(signals, forKey: .signals)
         case let .notificationOpen(notificationId):
             try c.encode("notification_open", forKey: .type)
             try c.encode(notificationId, forKey: .notificationId)

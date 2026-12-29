@@ -427,6 +427,13 @@ export type ClientMessage =
       type: "menu_status";
     }
   | {
+      /** The user does not want this suggestion on the task's page. No reply. */
+      type: "dismiss_suggestion";
+      taskId: string;
+      suggestionId: string;
+      signals: string[];
+    }
+  | {
       type: "get_task";
       taskId: string;
     }
@@ -778,6 +785,8 @@ export function isClientMessage(value: unknown): value is ClientMessage {
         (v.path === undefined || v.path === null || (typeof v.path === "string" && v.path.startsWith("/"))) &&
         (v.list === undefined || typeof v.list === "boolean")
       );
+    case "dismiss_suggestion":
+      return isId(v.taskId) && isId(v.suggestionId) && Array.isArray(v.signals) && v.signals.every(isId);
     case "companion_hello":
       return typeof v.profile === "string" && v.profile.length > 0;
     case "capture_result":

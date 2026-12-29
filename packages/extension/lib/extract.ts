@@ -21,6 +21,9 @@ export interface RawMessage {
   id?: string;
   author?: string;
   text: string;
+  /** Set where the page says whether the comment's thread is resolved. */
+  resolved?: boolean;
+  thread?: string;
 }
 
 export type RawSlackRow =
@@ -149,12 +152,21 @@ export function collectPage(selectionOnly = false): RawPage {
   const main = () =>
     document.querySelector("main, [role='main'], article, #files, #discussion_bucket") ?? document.body;
   const comments = (root: ParentNode, selector: string, author: string, body: string): RawMessage[] =>
-    all(root, selector).map((el) => ({
-      id: el.getAttribute("data-comment-id") || el.getAttribute("data-testid")?.match(/\d.*/)?.[0] || el.id ||
-        el.closest("[id^='discussion_r']")?.id || el.querySelector("[id^='discussion_r']")?.id,
-      author: pick(el, author),
-      text: read(el.querySelector(body)),
-    }));
+    all(root, selector).map((el) => {
+      const thread = el.closest("[data-resolved]");
+      return {
+        id: el.getAttribute("data-comment-id") || el.getAttribute("data-testid")?.match(/\d.*/)?.[0] || el.id ||
+          el.closest("[id^='discussion_r']")?.id || el.querySelector("[id^='discussion_r']")?.id,
+        author: pick(el, author),
+        text: read(el.querySelector(body)),
+        resolved: thread ? thread.getAttribute("data-resolved") === "true" : undefined,
+        thread:
+          thread?.id ||
+          thread?.closest("turbo-frame[id^='review-thread']")?.id ||
+          thread?.querySelector("[id^='discussion_r']")?.id ||
+          undefined,
+      };
+    });
   const outline = (root: ParentNode, selector: string, skip?: string): RawBlock[] =>
     all(root, selector, 1_000)
       .filter((el) => {
@@ -309,15 +321,31 @@ export function collectPage(selectionOnly = false): RawPage {
           !a.closest(".comment-body, .markdown-body"),
       )
       .map((a) => [a.getAttribute("href")!, read(a, 300)]);
-    raw.checks = all(root, ".merge-status-item, .checks-list-item, [data-testid='check-run-row']").map((el) => ({
-      name: read(el.querySelector("[data-testid='check-run-name'], .checks-list-item-name, strong"), 300),
+    const check = (el: Element, name: string) => ({
+      name: read(el.querySelector(name), 300),
       icon:
         el
           .querySelector(
             "svg.octicon-check, svg.octicon-check-circle-fill, svg.octicon-x, svg.octicon-x-circle-fill, svg.octicon-dot-fill, svg.octicon-skip",
           )
           ?.getAttribute("class") ?? "",
-    }));
+    });
+    raw.checks = all(root, ".merge-status-item, .checks-list-item, [data-testid='check-run-row']").map((el) =>
+      check(el, "[data-testid='check-run-name'], .checks-list-item-name, strong"),
+    );
+    if (/\/actions\/runs\/\d+/.test(path)) {
+      // A run draws its jobs in a graph, and names failed ones in annotations when a matrix hides them.
+      const jobs = all(root, "streaming-graph-job").map((el) => check(el, "[data-target='streaming-graph-job.name']"));
+      const named = new Set(jobs.map((job) => job.name.trim()));
+      for (const el of all(root, "annotation-message")) {
+        if (!el.querySelector("svg.octicon-x-circle-fill")) continue;
+        const failed = check(el, "strong");
+        if (named.has(failed.name.trim())) continue;
+        named.add(failed.name.trim());
+        jobs.push(failed);
+      }
+      raw.checks.push(...jobs);
+    }
     raw.headShas = all(document, "[data-head-sha], [src*='head_sha='], [data-url*='head_sha=']", 20).map(
       (el) =>
         el.getAttribute("data-head-sha") ?? el.getAttribute("src") ?? el.getAttribute("data-url") ?? "",
@@ -394,8 +422,9 @@ export function parsePage(raw: RawPage): PageCapture {
     capped(
       (list ?? []).flatMap((m) => {
         const text = clean(m.text);
+        const state = m.resolved === undefined ? undefined : { resolved: m.resolved, thread: m.thread };
         return text
-          ? [{ id: m.id?.match(/(\d+)(?!.*\d)/)?.[1], author: line(m.author) || undefined, text }]
+          ? [{ id: m.id?.match(/(\d+)(?!.*\d)/)?.[1], author: line(m.author) || undefined, text, ...state }]
           : [];
       }),
     );
@@ -504,6 +533,8 @@ export function parsePage(raw: RawPage): PageCapture {
       const rootTs = linked ?? first ?? (named ? dotted(named) : undefined);
       if (!rootTs) break;
       const replies = posted.filter((m) => m.ts !== rootTs);
+      const opening = posted.find((m) => m.ts === rootTs);
+      if (opening?.text) fields.root = { id: opening.ts, author: opening.author, text: opening.text };
       fields.replies = capped(
         replies.filter((m) => m.text).map((m) => ({ id: m.ts, author: m.author, text: m.text })),
       );

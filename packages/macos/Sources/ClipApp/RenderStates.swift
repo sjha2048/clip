@@ -55,7 +55,7 @@ struct RenderStates {
         "01-new-page", "04-conversation", "05-long-reply", "07-diff-expanded", "08-command-output",
         "09-approval-long", "10-question", "15-list-pull-request", "18-menu", "20-show-all-open",
         "21-read-only", "26-decision", "29-draft-long", "31-pinned", "33-waiting-elsewhere-list",
-        "33-read-partial-open", "35-folder-picker",
+        "33-read-partial-open", "35-folder-picker", "31-suggestions-new-page", "32-suggestions-under-sessions",
     ]
 
     func run() {
@@ -67,6 +67,7 @@ struct RenderStates {
             exit(1)
         }
         let scenes = Self.windowScenes() + Self.listScenes() + Self.returnScenes() + Self.pageScenes()
+            + Self.suggestionScenes()
         func render(_ selected: [(String, (WindowScene) -> Void)], suffix: String) {
             for (name, fill) in selected {
                 let daemon = Recorder()
@@ -781,6 +782,59 @@ struct RenderStates {
         row.layoutSubtreeIfNeeded()
         row.frame = NSRect(origin: .zero, size: row.fittingSize)
         return row
+    }
+
+    private static func suggested(_ items: [(String, String)]) -> [String: Any] {
+        ["suggestions": items.map { ["id": $0.0, "text": $0.1, "signals": ["a"]] as [String: Any] }]
+    }
+
+    private static func suggestionScenes() -> [(String, (WindowScene) -> Void)] {
+        let pullRequest = suggested([
+            ("why", "Why was this changed, and what else uses it?"),
+            ("checks", "Find why test (ubuntu-latest, node-22) and 2 other checks failed"),
+            ("unresolved", "Address 3 unresolved comments"),
+        ])
+        let ticket = suggested([
+            ("changes", "What changed since Tuesday?"),
+            ("criteria", "Check the code against the acceptance criteria"),
+        ])
+        return [
+            ("31-suggestions-new-page", { $0.bind(pullRequest) }),
+            ("32-suggestions-under-sessions", { scene in
+                scene.bind(ticket, kind: "jira", label: "PAY-214", title: "[PAY-214] Retry failed payments - Jira", sessions: [
+                    session("j2", "Turn the criteria into tests", at: date(12, 22, 9), turns: 5),
+                    session("j1", "Does the plan cover declined cards?", at: date(12, 20, 9), turns: 2),
+                ])
+            }),
+            ("33-suggestion-used", { scene in
+                scene.bind(pullRequest, sessions: Array(pullRequestSessions().prefix(2)))
+                scene.controller.view.suggestions.onUse(1)
+            }),
+            ("34-suggestion-dismissed", { scene in
+                scene.bind(pullRequest)
+                scene.controller.view.suggestions.onDismiss("checks")
+            }),
+            ("35-suggestions-many-sessions", { $0.bind(pullRequest, sessions: manySessions()) }),
+            ("36-suggestions-yield-to-sessions", { scene in
+                scene.bind(pullRequest, sessions: manySessions() + [
+                    session("c9", "Check the VoiceOver labels", at: date(11, 1, 9), turns: 2),
+                    session("c10", "Where is the harness saved?", at: date(10, 30, 9), turns: 1),
+                ])
+                scene.controller.view.sessions.onShowAll()
+            }),
+            ("37-suggestion-long", { scene in
+                scene.bind(
+                    suggested([("selection", "Work on the selected section “Offline downloads resume after…”"),
+                               ("checks", "Find why build and test the macOS applica… and 4 other checks failed")]),
+                    kind: "notion", label: "Downloads Spec", title: "Downloads Spec")
+            }),
+            ("38-suggestions-no-room", { scene in
+                scene.bind(pullRequest, sessions: manySessions() + (9...14).map {
+                    session("c\($0)", "Session \($0)", at: date(10, $0, 9), turns: 1)
+                })
+                scene.controller.view.sessions.onShowAll()
+            }),
+        ]
     }
 
     private func write(_ view: NSView, background: NSColor, margin: CGFloat, _ name: String) {
