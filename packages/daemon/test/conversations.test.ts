@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { Socket, Subprocess } from "bun";
 import {
+  isServerMessage,
   keyToSessionId,
   type ClientMessage,
   type ConversationItem,
@@ -138,9 +139,10 @@ class Window {
 
   /** Items as one line each. */
   lines(id: string): string[] {
-    return (this.items.get(id) ?? []).map((item) =>
-      item.kind === "tool" ? `tool: ${item.tool.title}` : `${item.kind}: ${item.text}`,
-    );
+    return (this.items.get(id) ?? []).map((item) => {
+      if (item.kind === "tool") return `tool: ${item.tool.title}`;
+      return `${item.kind}: ${item.kind === "summary" ? item.parts.map((part) => part.text).join(" · ") : item.text}`;
+    });
   }
 
   async page(url: string, title: string, text?: string, sourceLinks?: Array<{ url: string }>) {
@@ -225,6 +227,7 @@ async function setup(opts: { mode?: string; command?: string } = {}) {
     const checkout = path.join(root, "checkout");
     fs.mkdirSync(checkout);
     Bun.spawnSync(["git", "init", "-q", checkout]);
+    Bun.spawnSync(["git", "-C", checkout, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "one"]);
     setPinnedRepo(stateDir, scopedKey, checkout);
   };
 
@@ -371,11 +374,123 @@ async function draftComment(window: Window, stateDir: string, id: string, body: 
   return draft;
 }
 
+/** A checkout whose `feature` branch is two commits ahead of the one its remote has. */
+function pushRepo(root: string) {
+  const bare = path.join(root, "remote.git");
+  const work = path.join(root, "work");
+  const git = (cwd: string, ...args: string[]): string => {
+    const result = Bun.spawnSync(["git", "-C", cwd, "-c", "user.name=T", "-c", "user.email=t@example.com", ...args]);
+    if (!result.success) throw new Error(`git ${args.join(" ")}: ${result.stderr.toString()}`);
+    return result.stdout.toString().trim();
+  };
+  const commit = (file: string, text: string, subject: string): void => {
+    fs.writeFileSync(path.join(work, file), `${text}\n`);
+    git(work, "add", file);
+    git(work, "commit", "-qm", subject);
+  };
+  git(root, "init", "-q", "--bare", bare);
+  git(root, "init", "-q", "-b", "feature", work);
+  git(work, "remote", "add", "origin", bare);
+  commit("app.txt", "one", "Initial");
+  commit("app.txt", "two", "Already there");
+  git(work, "push", "-q", "origin", "feature");
+  commit("app.txt", "three", "First change");
+  commit("more.txt", "more", "Second change");
+  return {
+    work,
+    commit,
+    head: () => git(work, "rev-parse", "HEAD"),
+    remote: (branch: string) => git(bare, "rev-parse", branch),
+    rewind: (branch: string) => git(bare, "update-ref", `refs/heads/${branch}`, `${branch}~1`),
+  };
+}
+
+/** What `clip draft push` does from inside a session; settles once the card says what it sends. */
+async function draftPush(
+  window: Window,
+  stateDir: string,
+  id: string,
+  worktreePath: string,
+  branch: string,
+  commitSha: string,
+) {
+  const { taskId } = window.states.get(id)!;
+  const key = taskApprovalKey(taskId);
+  const item = enqueueApproval(stateDir, {
+    key,
+    taskId,
+    kind: "git-push",
+    summary: `Push to origin/${branch}`,
+    payload: { worktreePath, branch, commitSha },
+  });
+  window.send({ type: "notify_approvals", key });
+  const card = () =>
+    window.states
+      .get(id)!
+      .requests.find((request): request is Extract<typeof request, { kind: "draft" }> => request.id === item.id)!;
+  await window.until(() => card()?.push !== undefined);
+  return { id: item.id, card };
+}
+
 function open(window: Window, id: string, requestId: string): boolean {
   return window.states.get(id)!.requests.some((request) => request.id === requestId);
 }
 
 describe("conversations", () => {
+  test("a take-back reply is a server message, with or without returned text", () => {
+    expect(isServerMessage({ type: "conversation_taken_back", conversationId: "c" })).toBe(true);
+    expect(isServerMessage({ type: "conversation_taken_back", conversationId: "c", held: "text" })).toBe(true);
+    expect(isServerMessage({ type: "conversation_taken_back", conversationId: 1 })).toBe(false);
+    expect(isServerMessage({ type: "conversation_taken_back", conversationId: "c", held: 1 })).toBe(false);
+  });
+
+  test("ordinary commands run unasked, and a refused push says why, also once loaded again", async () => {
+    const { start, log, pin } = await setup();
+    const window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    pin(task.scopedKey);
+    const id = await window.start(task.taskId, "RUN ls\ngit push\nwc -l notes");
+
+    expect(window.messages.filter((m) => m.type === "conversation_state" && m.state.status === "waiting")).toEqual([]);
+    const refused = {
+      title: "git push",
+      action: "execute",
+      status: "failed",
+      output: "Not run: pushes need your approval as a draft",
+    } as const;
+    const tools = () => window.items.get(id)!.flatMap((item) => (item.kind === "tool" ? [item.tool] : []));
+    // What the agent said of the call afterwards did not replace the reason.
+    expect(tools()[1]).toEqual(refused);
+    expect(tools().map((tool) => tool.status)).toEqual(["done", "failed", "done"]);
+    expect(window.lines(id).at(-1)).toBe("reply: Chose allow_once reject_once allow_once");
+
+    window.send({ type: "conversation_leave", conversationId: id });
+    const from = window.messages.length;
+    window.send({ type: "conversation_open", conversationId: id });
+    await window.next("conversation_opened", from);
+    expect(log("load")).toHaveLength(1);
+    expect(tools()[1]).toEqual(refused);
+    expect(tools().map((tool) => tool.status)).toEqual(["done", "failed", "done"]);
+  });
+
+  test("a risky command waits on a card each time", async () => {
+    const { start } = await setup();
+    const window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    const id = await window.start(task.taskId, "RUN sudo true\nsudo true", "waiting");
+
+    const first = firstRequest(window, id);
+    expect(first).toMatchObject({ kind: "approval", command: "sudo true", reason: "Runs as administrator" });
+    window.send({ type: "conversation_answer", conversationId: id, requestId: first.id, optionId: "allow_once" });
+    await window.until(() => {
+      const [request] = window.states.get(id)!.requests;
+      return request !== undefined && request.id !== first.id;
+    });
+    expect(window.states.get(id)!.status).toBe("waiting");
+    await answer(window, id, "reject_once");
+    expect(window.lines(id).at(-1)).toBe("reply: Chose allow_once reject_once");
+  });
+
   test("a start is shown at once, then the approval is answered and the turn finishes", async () => {
     const { stateDir, start, log, received } = await setup();
     const window = await start();
@@ -391,9 +506,10 @@ describe("conversations", () => {
     expect(firstRequest(window, id)).toMatchObject({
       kind: "approval",
       title: "Run rm",
+      command: "sudo rm",
+      reason: "Runs as administrator",
       options: [
         { id: "allow_once", name: "Allow once", kind: "allow_once" },
-        { id: "allow_always", name: "Always allow", kind: "allow_always" },
         { id: "reject_once", name: "Reject", kind: "reject_once" },
       ],
     });
@@ -401,7 +517,7 @@ describe("conversations", () => {
       type: "conversation_answer",
       conversationId: id,
       requestId: firstRequest(window, id).id,
-      optionId: "reject_always",
+      optionId: "allow_always",
     });
     expect(wrong).toContain("not offered");
 
@@ -615,6 +731,146 @@ describe("conversations", () => {
     expect(gh.calls()).toEqual([]);
   });
 
+  test("saying what to do instead rejects the command and is heard at once, not as a stop", async () => {
+    const { start, log, received } = await setup();
+    const window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    const id = await window.start(task.taskId, "CARRYON", "waiting");
+
+    const from = window.messages.length;
+    const request = firstRequest(window, id).id;
+    window.send({ type: "conversation_prompt", conversationId: id, prompt: "Move it to the trash", rejects: request });
+    await window.until(() => window.lines(id).includes("reply: Answer to: Move it to the trash"));
+    await window.reaches(id, from, "idle");
+
+    expect(window.lines(id)).toEqual(["message: CARRYON", "message: Move it to the trash", "reply: Answer to: Move it to the trash"]);
+    expect(received(id).at(-1)).toBe("Move it to the trash");
+    expect(log("outcome")).toMatchObject([{ outcome: { outcome: "selected", optionId: "reject_once" } }]);
+    expect(log("cancel")).toHaveLength(1);
+  });
+
+  test("what was to be done instead can be taken back, which leaves the turn stopped and says so", async () => {
+    const { start } = await setup();
+    const window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    const id = await window.start(task.taskId, "CARRYON", "waiting");
+
+    const from = window.messages.length;
+    const request = firstRequest(window, id).id;
+    window.send({ type: "conversation_prompt", conversationId: id, prompt: "Move it", rejects: request });
+    window.send({ type: "conversation_take_back", conversationId: id });
+    expect((await window.next("conversation_taken_back", from)).held).toBe("Move it");
+    await window.reaches(id, from, "stopped");
+    expect(window.lines(id)).toEqual(["message: CARRYON", "note: Stopped"]);
+  });
+
+  test("what was to be done instead still arrives when the turn fails or has already ended", async () => {
+    const { start, log } = await setup();
+    const window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    const id = await window.start(task.taskId, "ASKFAIL", "waiting");
+
+    const request = firstRequest(window, id).id;
+    window.send({ type: "conversation_prompt", conversationId: id, prompt: "Try another way", rejects: request });
+    await window.until(() => window.lines(id).includes("reply: Answer to: Try another way"));
+    await window.until(() => window.states.get(id)!.status === "idle");
+
+    // Sent from a card whose turn is over: an ordinary message, which rejects and cancels nothing.
+    const cancels = log("cancel").length;
+    window.send({ type: "conversation_prompt", conversationId: id, prompt: "And this", rejects: request });
+    await window.until(() => window.lines(id).includes("reply: Answer to: And this"));
+    expect(log("cancel")).toHaveLength(cancels);
+    expect(log("outcome")).toHaveLength(1);
+  });
+
+  test("a changed draft is kept, and exactly the approved text is posted, never an empty one", async () => {
+    const { stateDir, root, start } = await setup();
+    const gh = fakeGh(root);
+    const window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    const id = await window.start(task.taskId, "hello");
+    const draft = await draftComment(window, stateDir, id, "Drafted by the agent");
+    const stored = () => loadApprovals(stateDir, taskApprovalKey(task.taskId))[0]!;
+    const card = () => window.states.get(id)!.requests[0] as { text: string; editable?: boolean };
+    expect(card().editable).toBe(true);
+    const answered = { type: "conversation_answer", conversationId: id, requestId: draft } as const;
+
+    window.send({ ...answered, text: "Half changed" });
+    await window.until(() => card().text === "Half changed");
+    expect(stored()).toMatchObject({ status: "pending", edited: true, payload: { body: "Half changed" } });
+
+    expect(await window.refused({ ...answered, optionId: "accept", text: " \n " })).toBe("An empty text cannot be posted.");
+    expect(stored().status).toBe("pending");
+    expect(gh.calls()).toEqual([]);
+
+    window.send({ ...answered, optionId: "accept", text: "@final, as I wrote it " });
+    await window.until(() => window.lines(id).includes("note: Posted inline comment on app.ts:7"));
+    expect(fs.readFileSync(path.join(root, "gh.log"), "utf8")).toContain("-f body=@final, as I wrote it  -f commit_id=");
+    expect(stored()).toMatchObject({ status: "approved", edited: true, payload: { body: "@final, as I wrote it " } });
+  });
+
+  test("a push card shows what git says is sent, and sends exactly the drafted commit", async () => {
+    const { stateDir, root, start } = await setup();
+    const repo = pushRepo(root);
+    const window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    const id = await window.start(task.taskId, "hello");
+    const drafted = repo.head();
+    const first = await draftPush(window, stateDir, id, repo.work, "feature", drafted);
+
+    expect(first.card().title).toBe("Push these 2 commits?");
+    expect(first.card().push).toMatchObject({
+      changes: { commits: ["Second change", "First change"], commitCount: 2, files: 2, added: 2, removed: 1 },
+    });
+    expect(first.card().push!.changes!.diff).toContain("+more");
+    expect(first.card().push!.blocked).toBeUndefined();
+
+    // Committed after the draft: it stays here.
+    repo.commit("late.txt", "late", "Committed afterwards");
+    window.send({ type: "conversation_answer", conversationId: id, requestId: first.id, optionId: "accept" });
+    await window.until(() => window.lines(id).some((line) => line.startsWith("note: Pushed ")));
+    expect(repo.remote("feature")).toBe(drafted);
+
+    // A branch the remote does not have gains what the remote has nowhere.
+    const second = await draftPush(window, stateDir, id, repo.work, "topic", repo.head());
+    expect(second.card().push).toMatchObject({
+      changes: { commits: ["Committed afterwards"], commitCount: 1, files: 1, added: 1, removed: 0 },
+    });
+
+    // Only the start of a very large diff is read. Drafts show one at a time, so the last one goes first.
+    window.send({ type: "conversation_answer", conversationId: id, requestId: second.id, decline: true });
+    repo.commit("big.txt", "a line\n".repeat(200_000), "Big file");
+    const third = await draftPush(window, stateDir, id, repo.work, "big", repo.head());
+    const { diff, diffCut, added } = third.card().push!.changes!;
+    expect(diffCut).toBe(true);
+    // With the line of the commit before it, which was not sent, and the file's last, empty one.
+    expect(added).toBe(200_002);
+    expect(diff.length).toBeLessThanOrEqual(48 * 1024);
+  });
+
+  test("a push is not made over a remote branch that moved, even back to an older commit", async () => {
+    const { stateDir, root, start } = await setup();
+    const repo = pushRepo(root);
+    const window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    const id = await window.start(task.taskId, "hello");
+    const draft = await draftPush(window, stateDir, id, repo.work, "feature", repo.head());
+
+    // Someone removed a commit from the branch: a plain push would put it back.
+    repo.rewind("feature");
+    const rewound = repo.remote("feature");
+    window.send({ type: "conversation_leave", conversationId: id });
+    window.send({ type: "conversation_open", conversationId: id });
+    const moved = "origin/feature moved since this was drafted, so Clip won't push over it.";
+    await window.until(() => draft.card()?.push?.blocked === moved);
+
+    // Approved all the same, as by a client that did not look.
+    window.send({ type: "conversation_answer", conversationId: id, requestId: draft.id, optionId: "accept" });
+    await window.until(() => window.lines(id).some((line) => line.startsWith("note: Not pushed ")));
+    expect(window.lines(id).at(-1)).toEndWith(moved);
+    expect(repo.remote("feature")).toBe(rewound);
+  });
+
   test("removing access to a page withdraws its drafts from the menu", async () => {
     const { stateDir, start } = await setup();
     const window = await start();
@@ -711,6 +967,72 @@ describe("conversations", () => {
     expect(log("prompt").map((record) => record.text)).toEqual(["APPROVE", "and this\n\nand that", "STREAM"]);
   });
 
+  test("a held message can be taken back, and taking it back after the turn sent it returns nothing", async () => {
+    const { start, log } = await setup();
+    const window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    const id = await window.start(task.taskId, "APPROVE", "waiting");
+
+    window.send({ type: "conversation_prompt", conversationId: id, prompt: "held once" });
+    await window.until(() => window.states.get(id)!.held === "held once");
+    let from = window.messages.length;
+    window.send({ type: "conversation_take_back", conversationId: id });
+    const taken = await window.next("conversation_taken_back", from, (m) => m.conversationId === id);
+    expect(taken.held).toBe("held once");
+    await window.until(() => window.states.get(id)!.held === undefined);
+
+    await answer(window, id, "allow_once");
+    expect(log("prompt").map((record) => record.text)).toEqual(["APPROVE"]);
+    expect(window.lines(id)).toEqual(["message: APPROVE", "reply: Chose allow_once"]);
+
+    // Once a turn ends, the held message has already started the next one.
+    await window.prompt(id, "APPROVE", "waiting");
+    window.send({ type: "conversation_prompt", conversationId: id, prompt: "held twice" });
+    await window.until(() => window.states.get(id)!.held === "held twice");
+    window.send({
+      type: "conversation_answer",
+      conversationId: id,
+      requestId: firstRequest(window, id).id,
+      optionId: "allow_once",
+    });
+    await until(() => log("prompt").some((record) => record.text === "held twice"));
+    from = window.messages.length;
+    window.send({ type: "conversation_take_back", conversationId: id });
+    const late = await window.next("conversation_taken_back", from, (m) => m.conversationId === id);
+    expect(late.held).toBeUndefined();
+    expect(log("prompt").filter((record) => record.text === "held twice")).toHaveLength(1);
+    expect(window.lines(id).filter((line) => line === "message: held twice")).toHaveLength(1);
+  });
+
+  test("taking a held message back as the turn ends either sends or returns it, never both", async () => {
+    const { start, log } = await setup();
+    const window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    const id = await window.start(task.taskId, "APPROVE", "waiting");
+
+    window.send({ type: "conversation_prompt", conversationId: id, prompt: "held race" });
+    await window.until(() => window.states.get(id)!.held === "held race");
+    const from = window.messages.length;
+    window.send({
+      type: "conversation_answer",
+      conversationId: id,
+      requestId: firstRequest(window, id).id,
+      optionId: "allow_once",
+    });
+    window.send({ type: "conversation_take_back", conversationId: id });
+    const taken = await window.next("conversation_taken_back", from, (m) => m.conversationId === id);
+
+    await window.until(() => window.states.get(id)!.status === "idle");
+    if (taken.held === undefined) {
+      expect(log("prompt").filter((record) => record.text === "held race")).toHaveLength(1);
+      expect(window.lines(id).filter((line) => line === "message: held race")).toHaveLength(1);
+    } else {
+      expect(taken.held).toBe("held race");
+      expect(log("prompt").filter((record) => record.text === "held race")).toHaveLength(0);
+      expect(window.lines(id).filter((line) => line === "message: held race")).toHaveLength(0);
+    }
+  });
+
   test("another window joins mid-turn, and leaving and opening again show the same", async () => {
     const { start, connect, log } = await setup();
     const first = await start();
@@ -723,6 +1045,13 @@ describe("conversations", () => {
     const joined = await second.next("conversation_opened");
     expect(joined.state.status).toBe("working");
     expect(second.lines(id)).toEqual(["message: STREAM", "reply: working"]);
+    // Whoever opens it later is told since when the turn runs and what it was last doing.
+    const { startedAt, activeAt, step } = joined.state.progress!;
+    expect(step).toBe("Replying");
+    expect(startedAt).toBeLessThanOrEqual(activeAt);
+    expect(startedAt).toBe((await second.list(task.taskId)).page[0]!.startedAt!);
+    const progress = first.messages.filter((message) => message.type === "conversation_progress");
+    expect(progress.at(-1)?.progress).toMatchObject({ startedAt, step: "Replying" });
 
     first.send({ type: "conversation_leave", conversationId: id });
     let from = first.messages.length;
@@ -813,6 +1142,28 @@ describe("conversations", () => {
     expect(log("prompt")[0]!.text).toStartWith("<clip-context>\n");
   });
 
+  test("a session says what it was sent of its page and where it runs, whatever is chosen later", async () => {
+    const env = await setup();
+    const window = await env.start();
+    const { task } = await window.page(TICKET, "PAY-214", "Retry failed payments");
+    const id = await window.start(task.taskId, "plan it");
+    expect(window.states.get(id)).toMatchObject({ read: { state: "partial", chars: 21 }, folder: {} });
+
+    const chosen = path.join(env.root, "billing");
+    fs.mkdirSync(chosen);
+    const from = window.messages.length;
+    window.send({ type: "task_folder", taskId: task.taskId, path: chosen });
+    expect((await window.next("task_folder", from)).folder).toEqual({ path: chosen, chosen: true });
+
+    // A later read without text: the session has what it was sent, in the folder it had.
+    await window.page(TICKET, "PAY-214");
+    const state = await window.prompt(id, "go on");
+    expect(state).toMatchObject({ read: { state: "partial", chars: 21 }, folder: {} });
+
+    const next = await window.start(task.taskId, "again");
+    expect(window.states.get(next)).toMatchObject({ read: { state: "saved", chars: 21 }, folder: { path: chosen } });
+  });
+
   test("one conversation runs per page, and different pages run at once", async () => {
     const { start } = await setup();
     const window = await start();
@@ -855,6 +1206,79 @@ describe("conversations", () => {
     await window.next("conversation_list", from, (message) =>
       message.taskId === task.taskId && message.page.some((row) => row.conversationId === id && row.status === "idle"),
     );
+  });
+
+  test("a pinned folder that is gone refuses a new session before it is created", async () => {
+    const env = await setup();
+    const window = await env.start();
+    const { task } = await window.page(TICKET, "PAY-214", "Refunds fail");
+    const checkout = path.join(env.root, "gone-checkout");
+    fs.mkdirSync(checkout);
+    setPinnedRepo(env.stateDir, task.scopedKey, checkout);
+    fs.rmSync(checkout, { recursive: true });
+
+    const id = crypto.randomUUID();
+    const refused = `The checkout at ${checkout} is gone. Choose another folder for this page, then try again.`;
+    expect(
+      await window.refused({ type: "conversation_start", conversationId: id, taskId: task.taskId, prompt: "try" }),
+    ).toBe(refused);
+    expect(window.states.has(id)).toBe(false);
+    expect(env.daemon.runtime.store.getConversation(id)).toBeNull();
+    expect((await window.list(task.taskId)).page).toEqual([]);
+    expect(env.log("new")).toEqual([]);
+
+    const chosen = path.join(env.root, "good-checkout");
+    fs.mkdirSync(chosen);
+    const from = window.messages.length;
+    window.send({ type: "task_folder", taskId: task.taskId, path: chosen });
+    expect((await window.next("task_folder", from)).folder).toMatchObject({ path: chosen, chosen: true });
+    const started = await window.start(task.taskId, "try");
+    expect(window.states.get(started)?.status).toBe("idle");
+  });
+
+  test("a refused start changes nothing about the page's earlier sessions", async () => {
+    const env = await setup();
+    const window = await env.start();
+    const { runtime } = env.daemon;
+    const { task } = await window.page(TICKET, "PAY-214", "Refunds fail");
+    const earlier = await window.start(task.taskId, "hello");
+    const checkout = path.join(env.root, "gone-checkout");
+    fs.mkdirSync(checkout);
+    setPinnedRepo(env.stateDir, task.scopedKey, checkout);
+    fs.rmSync(checkout, { recursive: true });
+
+    // The same page in a Chrome profile, where the user picks the work done before it was known.
+    const known = await runtime.invoke("inv", { url: TICKET, title: "PAY-214", text: "Refunds fail", scope: { profile: "work" } });
+    expect(known.bindingStatus).toBe("ambiguous");
+    const start = { type: "conversation_start", taskId: task.taskId, prompt: "try", snapshot: known.snapshot } as const;
+    expect(await window.refused({ ...start, conversationId: crypto.randomUUID() })).toContain("is gone");
+    expect(runtime.store.getTask(task.taskId)!.scopedKey).toBe(task.scopedKey);
+    expect(runtime.store.listConversations(task.scopedKey).map((row) => row.id)).toEqual([earlier]);
+
+    fs.mkdirSync(checkout);
+    const id = crypto.randomUUID();
+    const from = window.messages.length;
+    window.send({ ...start, conversationId: id });
+    await window.reaches(id, from, "idle");
+    const { scopedKey } = runtime.store.getTask(task.taskId)!;
+    expect(scopedKey).not.toBe(task.scopedKey);
+    expect(runtime.store.listConversations(scopedKey).map((row) => row.id).sort()).toEqual([earlier, id].sort());
+  });
+
+  test("a session on an address-only page keeps its read line after being left and reopened", async () => {
+    const { start, log } = await setup();
+    const window = await start();
+    const { task } = await window.page(TICKET, "PAY-214");
+    const id = await window.start(task.taskId, "what happens next?");
+    expect(window.states.get(id)).toMatchObject({ read: { state: "url-only", url: TICKET } });
+
+    window.send({ type: "conversation_leave", conversationId: id });
+    await until(() => !alive(log("new")[0]!.pid));
+    await window.page(NOTION, "Launch plan", "body");
+    const from = window.messages.length;
+    window.send({ type: "conversation_open", conversationId: id });
+    const opened = await window.next("conversation_opened", from);
+    expect(opened.state.read).toMatchObject({ state: "url-only", url: TICKET });
   });
 
   test("a session whose folder is gone can be read but not continued, and the folder stays gone", async () => {
@@ -997,12 +1421,32 @@ describe("conversations", () => {
     expect(log("prompt")).toHaveLength(1);
   });
 
+  test("a start without its agent is refused and keeps nothing, so the window keeps the text", async () => {
+    const world = await setup({ command: "/nonexistent/agent" });
+    const { start, configure, log } = world;
+    const window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    const id = crypto.randomUUID();
+    const message = { type: "conversation_start", conversationId: id, taskId: task.taskId, prompt: "hello" } as const;
+    expect(await window.refused(message)).toBe(
+      "Clip can't find /nonexistent/agent, so this wasn't sent. Choose Set Up Clip… in the menu bar.",
+    );
+    expect(world.daemon.runtime.store.getConversation(id)).toBeNull();
+    expect((await window.list(task.taskId)).page).toEqual([]);
+
+    configure(process.execPath);
+    const from = window.messages.length;
+    window.send(message);
+    await window.reaches(id, from, "idle");
+    expect(log("new")).toHaveLength(1);
+  });
+
   test("a start that fails is tried again by the next message", async () => {
-    const { start, configure, log } = await setup({ command: "/nonexistent/agent" });
+    const { start, configure, log } = await setup({ command: "/usr/bin/false" });
     const window = await start();
     const { task } = await window.page(NOTION, "Launch plan", "body");
     const id = await window.start(task.taskId, "hello", "failed");
-    expect(window.states.get(id)!.error).toBe("Agent command not found: /nonexistent/agent");
+    expect(window.states.get(id)!.error).toBe("Agent omp exited with code 1");
 
     configure(process.execPath);
     await window.prompt(id, "try again");
@@ -1379,14 +1823,11 @@ describe("conversations", () => {
       let window = await boot();
       const url = "https://github.com/acme/demo-repo/pull/42";
       const { task } = await window.page(url, "The change", "PAGE-MARKER");
-      const id = await window.start(task.taskId, "REMOVE-AND-EDIT please", "waiting", "failed");
+      const id = await window.start(task.taskId, "REMOVE-AND-EDIT please", "idle", "failed");
       const worktree = daemon!.runtime.store.getConversation(id)!.cwd!;
       expect(worktree).toStartWith(path.join(stateDir, "worktrees"));
-      const request = firstRequest(window, id);
-      expect(request).toMatchObject({ kind: "approval", command: "rm gone.txt" });
-      if (request.kind !== "approval") throw new Error("not an approval");
-      expect(fs.existsSync(path.join(worktree, "gone.txt"))).toBe(true);
-      await answer(window, id, request.options.find((option) => option.kind === "allow_once")!.id);
+      // Removing a file in the worktree is ordinary.
+      expect(window.messages.filter((m) => m.type === "conversation_state" && m.state.status === "waiting")).toEqual([]);
 
       const edited = () =>
         window.items.get(id)!.flatMap((item) => (item.kind === "tool" ? (item.tool.diffs ?? []) : []));
@@ -1394,7 +1835,8 @@ describe("conversations", () => {
       expect(fs.readFileSync(path.join(worktree, "app.ts"), "utf8")).toBe("export const v = 3;\n");
       expect(fs.readFileSync(path.join(checkout, "app.ts"), "utf8")).toBe("export const v = 1;\n");
       expect(edited()).toMatchObject([{ added: 1, removed: 1 }]);
-      expect(window.lines(id).at(-1)).toBe("reply: Reviewed.");
+      const ended = ["reply: Reviewed.", "summary: 1 file changed +1 −1 · rm gone.txt passed"];
+      expect(window.lines(id).slice(-2)).toEqual(ended);
       expect(window.states.get(id)!.model).toBe("Probe");
 
       await daemon!.stop();
@@ -1404,7 +1846,8 @@ describe("conversations", () => {
 
       expect(window.lines(id)[0]).toBe("message: REMOVE-AND-EDIT please");
       expect(edited()).toMatchObject([{ added: 1, removed: 1 }]);
-      expect(window.lines(id).at(-1)).toBe("reply: Reviewed.");
+      // The replayed history is summed up as the turn was.
+      expect(window.lines(id).slice(-2)).toEqual(ended);
       await window.prompt(id, "CONTINUE-NOW");
       expect(window.lines(id).at(-1)).toBe("reply: Second reply.");
       for (const earlier of ["PAGE-MARKER", "REMOVE-AND-EDIT", "rm gone.txt", "Reviewed."]) {

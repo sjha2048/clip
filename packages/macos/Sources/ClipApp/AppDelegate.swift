@@ -11,6 +11,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var notifier: Notifier?
     private var hotKey: HotKeyController?
     private var settings: SettingsController?
+    private var diagnostics: DiagnosticsController?
+    private var setup: SetupController?
     private var benchmark: WarmBenchmark?
 
     init(benchmarkIterations: Int?) {
@@ -32,6 +34,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.menuBar?.setConnected(connected)
                 self?.window.connectionChanged(connected)
                 self?.monitor.connectionChanged(connected)
+                self?.setup?.connectionChanged(connected)
                 if connected {
                     self?.refreshMenu()
                     self?.daemon?.send(.modelState(refresh: true))
@@ -41,6 +44,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let window = ConversationController(daemon: daemon)
         window.onStop = { [weak self] id in self?.monitor.userStopped(id) }
+        window.onViewed = { [weak self] id in self?.monitor.viewed(id) }
         window.onBackgroundFailure = { [weak self] message, taskId in
             self?.notifier?.deliverFailure(message: message, taskId: taskId)
         }
@@ -48,30 +52,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         monitor.daemon = daemon
         monitor.isViewing = { [weak window] id in window?.isViewing(conversationId: id) ?? false }
-        monitor.onNotify = { [weak self] id, taskId, title, body in
-            self?.notifier?.deliverConversation(conversationId: id, taskId: taskId, title: title, body: body)
+        monitor.onNotify = { [weak self] id, taskId, title, body, kind in
+            self?.notifier?.deliverConversation(
+                conversationId: id, taskId: taskId, title: title, body: body, kind: kind)
         }
         monitor.onWithdraw = { [weak self] ids in self?.notifier?.withdrawConversations(ids) }
         monitor.onChange = { [weak self] conversations in self?.menuBar?.update(conversations) }
+        monitor.onFinishedChange = { [weak self] count in self?.menuBar?.setFinishedUnseen(count) }
 
         let hotKey = HotKeyController { [weak self] in self?.window.toggle() }
         hotKey.register(hotKey.shortcut)
+        hotKey.setDoubleShift(hotKey.doubleShift)
         self.hotKey = hotKey
 
         let settings = SettingsController(hotKey: hotKey)
         settings.daemon = daemon
+        settings.onStyleChanged = { [weak window] in window?.applyStyleChange() }
+        window.onStyleChanged = { [weak settings] in settings?.styleChanged() }
         self.settings = settings
+
+        let setup = SetupController(hotKey: hotKey, settings: settings)
+        setup.daemon = daemon
+        setup.onSettings = { [weak settings] in settings?.show() }
+        settings.onSetup = { [weak setup] in setup?.show() }
+        self.setup = setup
 
         let menuBar = MenuBarController()
         menuBar.onOpenPanel = { [weak self] in self?.window.present() }
         menuBar.onOpenTask = { [weak self] task in self?.open(task, notificationId: nil) }
         menuBar.onSettings = { [weak settings] in settings?.show() }
+        let diagnostics = DiagnosticsController()
+        self.diagnostics = diagnostics
+        menuBar.onDiagnostics = { [weak self, weak diagnostics] in
+            guard let self, let hotKey = self.hotKey else { return }
+            diagnostics?.show(
+                shortcut: hotKey.shortcut.display, shortcutStatus: hotKey.status,
+                sessions: self.menuBar?.sessionCounts ?? (open: 0, waiting: 0))
+        }
+        menuBar.onSetup = { [weak setup] in setup?.show() }
         menuBar.onWillOpen = { [weak self] in self?.refreshMenu() }
         menuBar.hotKeyDescription = { [weak hotKey] in
             guard let hotKey else { return ("", nil) }
-            if case .conflict(let reason) = hotKey.status { return (hotKey.shortcut.display, reason) }
+            if case .failed(let reason) = hotKey.status { return (hotKey.shortcut.display, reason) }
             return (hotKey.shortcut.display, nil)
         }
+        menuBar.setFinishedUnseen(monitor.finishedUnseenCount)
         menuBar.updateBadge()
         settings.onShortcutChanged = { [weak menuBar] in menuBar?.updateBadge() }
         self.menuBar = menuBar
@@ -79,11 +104,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let notifier = Notifier()
         notifier.onOpen = { [weak self] task, notificationId in self?.open(task, notificationId: notificationId) }
         self.notifier = notifier
+        window.onHideWhileRunning = { [weak notifier] in notifier?.requestPermission() }
 
         settings.repairCompanionIfMoved()
         if !UserDefaults.standard.bool(forKey: "didShowSetup") {
             UserDefaults.standard.set(true, forKey: "didShowSetup")
-            settings.show()
+            setup.show()
         }
 
         // Connects (starting the daemon) up front, then keeps the menu and notifications current.
@@ -133,11 +159,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             refreshMenu()
         case .modelState(let state):
             settings?.updateModelState(state)
-        case let .error(error) where error.invocationId == nil && error.conversationId == nil:
+        case .setupCheck(let check):
+            setup?.update(check)
+        case let .error(error) where error.invocationId == nil && error.conversationId == nil && error.taskId == nil:
             settings?.choiceRejected(error.message)
         case let .error(error) where error.message == ConversationMessage.removed:
             if let id = error.conversationId { monitor.removed(id) }
-        case .invoked, .error, .conversationOpened, .conversationItems, .conversationState, .conversationList, .other:
+        case .invoked, .error, .conversationOpened, .conversationItems, .conversationState, .conversationProgress,
+             .conversationTakenBack, .conversationList, .taskFolder, .other:
             break
         }
         // A list without a task is the monitor's; one with a task is the window's.

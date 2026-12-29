@@ -2,9 +2,10 @@ import fs from "node:fs";
 import type { Socket } from "bun";
 import { isClientMessage, type ClientMessage, type ServerMessage } from "@clip/shared";
 import { AcpClient } from "./acp.ts";
-import { approvalTaskId, loadApprovals } from "./approvals.ts";
-import { resolveShellEnv } from "./config.ts";
+import { loadApprovals } from "./approvals.ts";
+import { refreshShellPath, resolveShellEnv } from "./config.ts";
 import { Conversations } from "./conversations.ts";
+import { folderReply } from "./folder.ts";
 import { refreshHostLauncher } from "./install-host.ts";
 import { ModelStateController } from "./model-state.ts";
 import type { HarnessLaunchOverrides } from "./model-launch.ts";
@@ -13,7 +14,9 @@ import { ensureDir, getStateDir, pidPath, socketPath } from "./paths.ts";
 import { listLocalRepos } from "./repo-match.ts";
 import { TaskRuntime } from "./runtime.ts";
 import { SessionManager, type ClientSink } from "./sessions.ts";
+import { checkSetup } from "./setup-check.ts";
 import { listWorkstreams } from "./workstreams.ts";
+import pkg from "../package.json" with { type: "json" };
 
 interface SocketState {
   buffer: string;
@@ -137,6 +140,7 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<StartD
   fs.writeFileSync(pidFile, `${process.pid}\n`, { mode: 0o600 });
 
   const env = opts.shellEnv ?? resolveShellEnv();
+  const relook = opts.shellEnv ? undefined : () => refreshShellPath(env);
   const manager = new SessionManager(stateDir, opts.modelLaunch, env);
   refreshHostLauncher(stateDir);
   const modelState = new ModelStateController(stateDir, env);
@@ -148,6 +152,7 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<StartD
     runtime,
     acp,
     shellEnv: env,
+    relook,
     openTerminal: opts.openTerminal,
     terminalCheckMs: opts.terminalCheckMs,
   });
@@ -170,12 +175,6 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<StartD
   /** Report a failed request about one session. */
   const fail = (sink: ClientSink, key: string) => (err: unknown): void => {
     sink({ type: "error", key, message: err instanceof Error ? err.message : String(err) });
-  };
-
-  /** Show or drop the cards of a task's drafts. */
-  const publishDrafts = (key: string): void => {
-    const taskId = approvalTaskId(key);
-    if (taskId) conversations.publishTask(taskId);
   };
 
   const closeClient = (sink: ClientSink): void => {
@@ -248,6 +247,9 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<StartD
       case "notification_dismiss":
         runtime.dismissNotification(msg.notificationId);
         break;
+      case "dismiss_suggestion":
+        runtime.dismissSuggestion(msg.taskId, msg.suggestionId, msg.signals);
+        break;
       case "recall_query":
         void respond(sink, { taskId: msg.taskId }, () => {
           const results = runtime.searchRecall(msg.query, msg.taskId, msg.limit, msg.linkedOnly);
@@ -264,6 +266,7 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<StartD
       case "conversation_leave":
       case "conversation_answer":
       case "conversation_stop":
+      case "conversation_take_back":
       case "conversation_list":
       case "conversation_terminal":
         conversations.handle(sink, msg);
@@ -280,6 +283,12 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<StartD
           }
           return { type: "menu_status", status: runtime.getMenuStatus() };
         });
+        break;
+      case "setup_check":
+        void respond(sink, {}, async () => ({
+          type: "setup_check",
+          check: await checkSetup({ stateDir, env, relook, companion: runtime.companions.connected }),
+        }));
         break;
       case "companion_hello":
         runtime.companions.register(sink, msg.profile);
@@ -336,6 +345,9 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<StartD
       case "repos":
         sink({ type: "repos", repos: listLocalRepos(stateDir) });
         break;
+      case "task_folder":
+        void respond(sink, { taskId: msg.taskId }, () => folderReply(runtime, msg));
+        break;
       case "pin_repo":
         void manager.pinRepo(sink, msg).catch(fail(sink, msg.key));
         break;
@@ -369,21 +381,21 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<StartD
         break;
       case "notify_approvals":
         manager.broadcastApprovals(msg.key);
-        publishDrafts(msg.key);
+        conversations.draftsChanged(msg.key);
         runtime.announceApprovals(msg.key);
         break;
       case "approval_decide":
         void manager
           .decideApproval(msg.key, msg.id, msg.decision)
           .then((approvals) => {
-            publishDrafts(msg.key);
+            conversations.draftsChanged(msg.key);
             runtime.announceApprovals(msg.key);
             sink({ type: "approvals", key: msg.key, approvals });
           })
           .catch(fail(sink, msg.key));
         break;
       case "ping":
-        sink({ type: "pong" });
+        sink({ type: "pong", version: pkg.version });
         break;
     }
   };

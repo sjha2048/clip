@@ -32,6 +32,7 @@ import {
   type ToolCallUpdate,
 } from "@agentclientprotocol/sdk";
 import pkg from "../package.json" with { type: "json" };
+import { decidePermission, readCheckout } from "./permission.ts";
 
 const DEFAULT_IDLE_MS = 120_000;
 const DEFAULT_KILL_GRACE_MS = 5_000;
@@ -52,7 +53,10 @@ export interface AcpAgent {
 export type AcpEvent =
   /** `replay` marks the history an agent sends while `load` runs. */
   | { type: "update"; update: SessionUpdate; replay: boolean }
-  | { type: "approval"; requestId: string; toolCall: ToolCallUpdate; options: PermissionOption[] }
+  /** A tool call that waits for the user, with why. The options only allow or reject it this once. */
+  | { type: "approval"; requestId: string; toolCall: ToolCallUpdate; options: PermissionOption[]; reason: string }
+  /** A tool call Clip rejected itself, with why. */
+  | { type: "refused"; toolCall: ToolCallUpdate; reason: string }
   | { type: "question"; requestId: string; message: string; fields: QuestionField[] }
   /** An approval or question was answered or cancelled, or the process ended. */
   | { type: "request_closed"; requestId: string }
@@ -441,6 +445,19 @@ export class AcpSession {
     this.closeRequest(requestId);
   }
 
+  /** Rejects the call and ends the turn, so that what the user says instead is heard at once. */
+  async redirect(requestId: string): Promise<void> {
+    const request = this.requests.get(requestId);
+    if (request?.kind !== "approval") throw new Error(`No open approval ${requestId}`);
+    const turn = this.turn;
+    const reject = request.options.find(({ kind }) => kind === "reject_once");
+    // Without a way to say no, cancelling the turn answers for it.
+    if (reject) this.approve(requestId, reject.optionId);
+    // The SDK writes the answer a few microtasks on, and the cancel must not overtake it.
+    await Bun.sleep(0);
+    if (turn && this.turn === turn && !turn.cancelled) this.cancel(turn);
+  }
+
   /** `null` declines. A wrong or missing value throws and leaves the question open. */
   answer(requestId: string, values: Record<string, QuestionValue> | null): void {
     const request = this.requests.get(requestId);
@@ -606,15 +623,36 @@ export class AcpSession {
     return link.failure;
   }
 
-  /** The agent asks before a tool call. Resolves when the user answers or the request is moot. */
-  private askApproval(params: RequestPermissionRequest, signal: AbortSignal): Promise<RequestPermissionResponse> {
+  /**
+   * The agent asks before a tool call. Ordinary ones are allowed and some refused at once (see
+   * permission.ts); for the rest, resolves when the user answers or the request is moot.
+   */
+  private askApproval(
+    params: RequestPermissionRequest,
+    signal: AbortSignal,
+  ): RequestPermissionResponse | Promise<RequestPermissionResponse> {
     // A cancelled turn answers every request, including ones that were already on their way.
-    if (this.turn?.cancelled || this.closing) return Promise.resolve({ outcome: CANCELLED });
-    const { toolCall, options } = params;
+    if (this.turn?.cancelled || this.closing) return { outcome: CANCELLED };
+    const { toolCall } = params;
+    const verdict = decidePermission(params, {
+      cwd: this.opts.cwd,
+      home: this.settings.shellEnv.HOME,
+      env: this.opts.env,
+      checkout: (dir) => readCheckout(dir, { ...this.settings.shellEnv, ...this.opts.env }),
+    });
+    // Only this once: after "always" the agent would stop asking, and Clip would see nothing more.
+    const options = params.options.filter(({ kind }) => kind === "allow_once" || kind === "reject_once");
+    if (verdict.action !== "ask") {
+      const wanted = verdict.action === "allow" ? "allow_once" : "reject_once";
+      const option = options.find(({ kind }) => kind === wanted);
+      if (verdict.action === "refuse") this.emit({ type: "refused", toolCall, reason: verdict.reason });
+      return { outcome: option ? { outcome: "selected", optionId: option.optionId } : CANCELLED };
+    }
+    if (options.length === 0) return { outcome: CANCELLED };
     const requestId = crypto.randomUUID();
     const { promise, resolve } = Promise.withResolvers<RequestPermissionResponse>();
     this.holdRequest(requestId, { kind: "approval", options, reply: resolve }, signal);
-    this.emit({ type: "approval", requestId, toolCall, options });
+    this.emit({ type: "approval", requestId, toolCall, options, reason: verdict.reason });
     return promise;
   }
 

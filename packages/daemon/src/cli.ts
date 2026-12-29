@@ -742,6 +742,7 @@ export async function main(args: string[]): Promise<void> {
       }
       for (const a of list) {
         console.log(`[${a.status}] ${a.id} (${a.kind}): ${a.summary}`);
+        if (a.edited) console.log(`  text as the user changed it: ${a.payload.body}`);
         if (a.result) console.log(`  result: ${a.result}`);
         if (a.error) console.log(`  error:  ${a.error}`);
       }

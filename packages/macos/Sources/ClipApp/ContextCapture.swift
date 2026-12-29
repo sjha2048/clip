@@ -24,6 +24,11 @@ enum BrowserCapture {
         chromium.contains(bundleId) || safari.contains(bundleId) || bundleId == arc
     }
 
+    /// Whether the Clip extension can be installed in it.
+    static func takesExtension(_ bundleId: String) -> Bool {
+        chromium.contains(bundleId) || bundleId == arc
+    }
+
     private static func script(for bundleId: String) -> String {
         let incognitoGuard = chromium.contains(bundleId)
             ? "if mode of front window is \"incognito\" then return \"incognito\""

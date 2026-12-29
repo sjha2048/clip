@@ -48,7 +48,7 @@ function waitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T
   return result.promise;
 }
 
-async function runGit(
+export async function runGit(
   cwd: string,
   args: string[],
   env: Record<string, string>,
@@ -364,7 +364,7 @@ async function listRemoteUrls(
   return entries;
 }
 
-async function matchingRemoteName(
+export async function matchingRemoteName(
   repoRoot: string,
   repo: RepoRef | undefined,
   env: Record<string, string>,

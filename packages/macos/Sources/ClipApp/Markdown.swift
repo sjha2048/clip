@@ -5,41 +5,122 @@ import AppKit
 /// Colors and type of the conversation window, taken from docs/adr/0005/*.svg.
 @MainActor
 enum Theme {
+    typealias Appearance = WindowStyle.Appearance
+    static let scaleSteps = WindowStyle.scaleSteps
+
+    /// Multiplier of every font size and the spacing that depends on text height.
+    private(set) static var scale: CGFloat = WindowStyle.savedScale()
+    private(set) static var appearance: Appearance = WindowStyle.savedAppearance()
+
+    @MainActor
+    private struct Pair {
+        let dark: NSColor
+        let light: NSColor
+
+        init(_ dark: UInt32, _ light: UInt32) {
+            self.dark = Theme.color(dark)
+            self.light = Theme.color(light)
+        }
+
+        var current: NSColor { Theme.isLight ? light : dark }
+    }
+
+    private static let palette = (
+        background: Pair(0x25282F, 0xF7F8FA),
+        border: Pair(0x3F444E, 0xC8CDD5),
+        divider: Pair(0x4A505B, 0xD4D8DF),
+        text: Pair(0xE6E6E6, 0x1E2126),
+        dim: Pair(0xA0A6B1, 0x565C67),
+        link: Pair(0x7FB4E8, 0x12599C),
+        green: Pair(0x9CC27E, 0x2E6B34),
+        yellow: Pair(0xF4BF4F, 0x8C5600),
+        amber: Pair(0xF4BF4F, 0xB87400),
+        red: Pair(0xF58378, 0xB0231B),
+        removeFill: Pair(0x45282C, 0xFBE7E6),
+        removeText: Pair(0xE8CBCB, 0x7A1D1A),
+        addFill: Pair(0x263B2A, 0xE4F3E5),
+        addText: Pair(0xCDE8CB, 0x1B5A25),
+        codeFill: Pair(0x1D2026, 0xECEEF2),
+        selection: Pair(0x343944, 0xDFE6F1),
+        hover: Pair(0x2D313A, 0xEDEFF3),
+        chipBorder: Pair(0x5A606C, 0x9AA1AC),
+        purple: Pair(0xBE9CF5, 0x5B3A8E)
+    )
+
+    static var isLight: Bool {
+        switch appearance {
+        case .light: true
+        case .dark: false
+        case .system: NSApp.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .aqua
+        }
+    }
+
+    static var background: NSColor { palette.background.current }
+    static var border: NSColor { palette.border.current }
+    static var divider: NSColor { palette.divider.current }
+    static var text: NSColor { palette.text.current }
+    static var dim: NSColor { palette.dim.current }
+    static var link: NSColor { palette.link.current }
+    static var green: NSColor { palette.green.current }
+    static var yellow: NSColor { palette.yellow.current }
+    static var amber: NSColor { palette.amber.current }
+    static var red: NSColor { palette.red.current }
+    static var removeFill: NSColor { palette.removeFill.current }
+    static var removeText: NSColor { palette.removeText.current }
+    static var addFill: NSColor { palette.addFill.current }
+    static var addText: NSColor { palette.addText.current }
+    static var codeFill: NSColor { palette.codeFill.current }
+    static var selection: NSColor { palette.selection.current }
+    static var hover: NSColor { palette.hover.current }
+    static var chipBorder: NSColor { palette.chipBorder.current }
+    static var purple: NSColor { palette.purple.current }
+
     static func color(_ hex: UInt32) -> NSColor {
         NSColor(
             srgbRed: CGFloat(hex >> 16 & 0xFF) / 255, green: CGFloat(hex >> 8 & 0xFF) / 255,
             blue: CGFloat(hex & 0xFF) / 255, alpha: 1)
     }
 
-    static let background = color(0x25282F)
-    static let border = color(0x3F444E)
-    static let divider = color(0x4A505B)
-    static let text = color(0xE6E6E6)
-    static let dim = color(0x9298A3)
-    static let link = color(0x7FB4E8)
-    static let green = color(0x9CC27E)
-    static let yellow = color(0xF4BF4F)
-    static let red = color(0xED6A5E)
-    static let removeFill = color(0x45282C)
-    static let removeText = color(0xE8CBCB)
-    static let addFill = color(0x263B2A)
-    static let addText = color(0xCDE8CB)
-    static let codeFill = color(0x1D2026)
-    static let selection = color(0x343944)
-    static let hover = color(0x2D313A)
-    static let chipBorder = color(0x5A606C)
-    static let purple = color(0xB28CF0)
+    static func scaled(_ value: CGFloat) -> CGFloat { value * scale }
 
-    static func font(_ size: CGFloat, _ weight: NSFont.Weight = .regular) -> NSFont {
-        .monospacedSystemFont(ofSize: size, weight: weight)
+    @discardableResult
+    static func setScale(_ new: CGFloat, persist: Bool = true) -> Bool {
+        let clamped = WindowStyle.clamp(new)
+        guard clamped != scale else { return false }
+        scale = clamped
+        if persist { WindowStyle.save(clamped) }
+        return true
     }
 
-    static let body = font(14)
-    static let bodyBold = font(14, .semibold)
-    static let code = font(13)
-    static let small = font(12)
+    static func increaseScale() -> Bool { setScale(WindowStyle.larger(than: scale)) }
+    static func decreaseScale() -> Bool { setScale(WindowStyle.smaller(than: scale)) }
+    static func resetScale() -> Bool { setScale(WindowStyle.defaultScale) }
+
+    static func setAppearance(_ new: Appearance, persist: Bool = true) {
+        guard new != appearance else { return }
+        appearance = new
+        if persist { WindowStyle.save(new) }
+    }
+
+    static func font(_ size: CGFloat, _ weight: NSFont.Weight = .regular) -> NSFont {
+        .monospacedSystemFont(ofSize: size * scale, weight: weight)
+    }
+
+    static var body: NSFont { font(14) }
+    static var bodyBold: NSFont { font(14, .semibold) }
+    static var code: NSFont { font(13) }
+    static var small: NSFont { font(12) }
+
+    private static var cellScale: CGFloat = 0
+    private static var cellWidth: CGFloat = 0
     /// Advance of one character of `body`.
-    static let cell = ("0" as NSString).size(withAttributes: [.font: body]).width
+    static var cell: CGFloat {
+        if cellScale != scale {
+            cellScale = scale
+            cellWidth = ("0" as NSString).size(withAttributes: [.font: body]).width
+        }
+        return cellWidth
+    }
 
     static func paragraph(
         indent: CGFloat, hanging: CGFloat = 0, tail: CGFloat = 0, before: CGFloat = 0, spacing: CGFloat = 0,
@@ -49,10 +130,11 @@ enum Theme {
         style.firstLineHeadIndent = indent
         style.headIndent = indent + hanging
         style.tailIndent = tail
-        style.paragraphSpacingBefore = before
-        style.lineSpacing = spacing
-        style.minimumLineHeight = height
-        style.maximumLineHeight = height
+        style.paragraphSpacingBefore = scaled(before)
+        style.lineSpacing = scaled(spacing)
+        let lineHeight = scaled(height)
+        style.minimumLineHeight = lineHeight
+        style.maximumLineHeight = lineHeight
         style.tabStops = []
         style.defaultTabInterval = cell * 4
         return style
@@ -75,8 +157,23 @@ final class TextFill: NSObject {
 
 extension NSAttributedString.Key {
     static let clipFill = NSAttributedString.Key("clip.fill")
-    /// The color of the status dot in front of a tool line.
+    /// The status dot in front of a tool line.
     static let clipDot = NSAttributedString.Key("clip.dot")
+}
+
+/// A status dot with the geometry the layout manager draws it with.
+final class ClipDot: NSObject {
+    let color: NSColor
+    let size: CGFloat
+    let x: CGFloat
+    let offset: CGFloat
+
+    init(color: NSColor, size: CGFloat, x: CGFloat, offset: CGFloat) {
+        self.color = color
+        self.size = size
+        self.x = x
+        self.offset = offset
+    }
 }
 
 /// Renders a reply that arrives in pieces. Everything up to the last finished block is final; only
@@ -162,7 +259,8 @@ struct MarkdownStream {
                     afterCode = code.hasLines
                 } else {
                     let style = Theme.paragraph(
-                        indent: indent + 10, tail: -10, before: code.hasLines ? 0 : before(10) + 6)
+                        indent: indent + Theme.scaled(10), tail: -Theme.scaled(10),
+                        before: code.hasLines ? 0 : before(10) + 6)
                     code.hasLines = true
                     fence = code
                     out.append(NSAttributedString(
@@ -180,7 +278,7 @@ struct MarkdownStream {
                 flush()
                 fence = Fence(
                     marker: first, count: trimmed.prefix { $0 == first }.count,
-                    fill: TextFill(Theme.codeFill, indent: indent, padding: 6))
+                    fill: TextFill(Theme.codeFill, indent: indent, padding: Theme.scaled(6)))
                 if complete { mark(next) }
             } else if let (level, text) = Self.heading(trimmed) {
                 flush()

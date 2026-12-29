@@ -18,11 +18,13 @@ import {
   type InvocationResult,
   type MemoryEntryInput,
   type MenuStatus,
+  type PageRead,
   type PendingApproval,
   type ObservedSourceState,
   type RecallResultItem,
   type ServerMessage,
   type SourceSnapshot,
+  type Suggestion,
 } from "@clip/shared";
 import { failInterrupted, loadApprovals, taskApprovalKey } from "./approvals.ts";
 import { buildBrief } from "./brief.ts";
@@ -41,10 +43,13 @@ import {
   recallAcrossState,
   writeMemoryView,
 } from "./memory.ts";
+import { pageRead } from "./page-read.ts";
 import { artifactDir, memoryMarkdownPath, workspaceDir } from "./paths.ts";
+import { copyPin } from "./pins.ts";
 import { dirOwner, recallView } from "./recall.ts";
 import { detectChanges, resolveSourceInvocation, type SourceCaptureInput } from "./sources/index.ts";
 import { ClipStore, decisionSources } from "./store.ts";
+import { suggest } from "./suggestions.ts";
 import { getWorkstreamForArtifact } from "./workstreams.ts";
 
 const MAX_SNAPSHOTS = 50;
@@ -61,6 +66,10 @@ interface Binding {
   snapshot: SourceSnapshot;
   /** Set when the user has to choose, with the reason why. */
   choice?: { reason: string; candidates: BindingCandidate[] };
+  /** The snapshot was not captured now. */
+  earlier?: boolean;
+  /** Why the browser gave no page text, should it turn out that there is none. */
+  missing?: PageRead["missing"];
 }
 
 function makeId(prefix: string): string {
@@ -123,21 +132,31 @@ export class TaskRuntime {
     // Opened from a notification or the menu bar: the page in front is irrelevant.
     if (input.taskId) {
       const task = this.requireTask(input.taskId);
-      return this.describe(invocationId, { task, snapshot: this.snapshotOf(task) });
+      // Nothing was read now, so nothing is suggested.
+      return {
+        ...this.describe(invocationId, { task, snapshot: this.snapshotOf(task), earlier: true }),
+        suggestions: [],
+      };
     }
 
     const captured = input.text || input.selection || input.structured;
-    const captures = input.url && !captured ? await this.companions.request(input.url) : [];
-    if (captures.length === 0) return this.describe(invocationId, this.bind(input));
+    const asked = Boolean(input.url) && !captured;
+    const captures = asked ? await this.companions.request(input.url!) : [];
+    if (captures.length === 0) {
+      const missing = !asked ? undefined : this.companions.connected ? "no-reply" : "no-extension";
+      return this.describe(invocationId, { ...this.bind(input), missing });
+    }
 
-    const bindings = captures.map(({ profile, capture }) =>
-      this.bind({ ...input, ...capture, scope: { ...input.scope, profile } }),
-    );
+    const bindings = captures.map(({ profile, capture }): Binding => ({
+      ...this.bind({ ...input, ...capture, scope: { ...input.scope, profile } }),
+      missing: capture.accessState === "denied" ? "not-allowed" : "no-text",
+    }));
     const [first] = bindings;
     if (bindings.length === 1) return this.describe(invocationId, first!);
-    const candidates = bindings.map(({ task, snapshot }, index) => {
+    const candidates = bindings.map(({ task, snapshot, missing }, index) => {
       const work = this.hasHistory(task) ? `continue "${task.objective ?? task.decisions[0]?.text}"` : "no earlier work";
-      return { task, snapshot, label: `Chrome profile ${index + 1}: ${work}` };
+      const read = this.readOf(task, snapshot, { missing });
+      return { task, snapshot, read, label: `Chrome profile ${index + 1}: ${work}` };
     });
     return this.describe(invocationId, {
       ...first!,
@@ -342,17 +361,52 @@ export class TaskRuntime {
     return task.decisions.filter((d) => d.status === "proposed" && !revoked([task.scopedKey, ...decisionSources(d)]));
   }
 
-  private describe(invocationId: string, { task, snapshot, choice }: Binding): InvocationResult {
+  private describe(invocationId: string, { task, snapshot, choice, earlier, missing }: Binding): InvocationResult {
+    const revoked = this.store.revocations();
+    // Changes quote the page, so removed access withholds them.
+    const shown = (of: DurableTask): DurableTask => (revoked([of.scopedKey]) ? { ...of, pendingChanges: [] } : of);
     return {
       invocationId,
       bindingStatus: choice ? "ambiguous" : task.kind === "scratch" ? "scratch" : "bound",
       ambiguityReason: choice?.reason,
-      candidates: choice?.candidates,
-      task,
+      candidates: choice?.candidates.map((candidate) => ({
+        ...candidate,
+        task: shown(candidate.task),
+        read: candidate.read ?? this.readOf(candidate.task, candidate.snapshot, { missing }),
+        suggestions: this.suggestions(candidate.task, candidate.snapshot),
+      })),
+      task: shown(task),
       snapshot,
-      // Changes quote the page, so removed access withholds them.
-      pendingChanges: this.store.revocations()([task.scopedKey]) ? [] : task.pendingChanges,
+      read: this.readOf(task, snapshot, { earlier, missing }),
+      pendingChanges: shown(task).pendingChanges,
+      suggestions: this.suggestions(task, snapshot),
     };
+  }
+
+  private readOf(
+    task: DurableTask,
+    snapshot: SourceSnapshot,
+    options: { earlier?: boolean; missing?: PageRead["missing"] },
+  ): PageRead {
+    if (this.store.revocations()([task.scopedKey])) return { state: "nothing", readAt: snapshot.capturedAt };
+    return pageRead(this.stateDir, task.taskId, snapshot, options);
+  }
+
+  /** A removed page was never read into `snapshot`, so it gets none. */
+  private suggestions(task: DurableTask, snapshot: SourceSnapshot): Suggestion[] {
+    const page = withoutProfile(task.scopedKey);
+    return suggest({
+      snapshot,
+      changes: task.pendingChanges,
+      reviewedAt: task.reviewedState?.observedAt,
+      now: Date.now(),
+      dismissed: (id) => this.store.dismissedSignals(page, id),
+    });
+  }
+
+  dismissSuggestion(taskId: string, suggestionId: string, signals: string[]): void {
+    const task = this.store.getTask(taskId);
+    if (task) this.store.addDismissedSignals(withoutProfile(task.scopedKey), suggestionId, signals);
   }
 
   /** Directory for an item's memory.md. The side panel uses the same one for the same profile. */
@@ -605,8 +659,14 @@ export class TaskRuntime {
    * the task.
    */
   acceptSnapshot(task: DurableTask, snapshot: SourceSnapshot): void {
+    this.adoptProfile(task, snapshot, this.keyWith(task, snapshot));
+  }
+
+  /** The key the task will have once the snapshot is accepted. Throws if the snapshot is not its own. */
+  keyWith(task: DurableTask, snapshot: SourceSnapshot): string {
     this.requireOwnSnapshot(task, snapshot);
-    this.adoptProfile(task, snapshot);
+    const { scope, scopedKey } = snapshot.artifact;
+    return scope?.profile && scopedKey && !task.scope?.profile ? scopedKey : task.scopedKey;
   }
 
   /** What the browser showed of the task's page, if this daemon has seen it. */
@@ -624,9 +684,8 @@ export class TaskRuntime {
   }
 
   /** History made before the profile was known moves to the profile the user chose it from. */
-  private adoptProfile(task: DurableTask, snapshot: SourceSnapshot): void {
-    const { scope, scopedKey } = snapshot.artifact;
-    if (!scope?.profile || !scopedKey || task.scope?.profile || scopedKey === task.scopedKey) return;
+  private adoptProfile(task: DurableTask, { artifact: { scope } }: SourceSnapshot, scopedKey: string): void {
+    if (scopedKey === task.scopedKey) return;
     for (const other of this.store.findTasksByScopedKey(scopedKey)) {
       if (!this.hasHistory(other)) this.store.deleteTask(other.taskId);
     }
@@ -645,6 +704,8 @@ export class TaskRuntime {
     task.scopedKey = scopedKey;
     task.scope = scope;
     task.memoryId = this.openMemory(scopedKey, { label: task.label, kind: task.kind, url: task.returnUrl });
+    // The folder chosen for the page comes along.
+    copyPin(this.stateDir, previousKey, scopedKey);
 
     const target = memoryMarkdownPath(task.memoryId, this.stateDir);
     if (!fs.existsSync(target)) {

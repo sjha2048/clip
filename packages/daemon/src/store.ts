@@ -155,6 +155,14 @@ export class ClipStore {
       );
       CREATE INDEX IF NOT EXISTS idx_notifications_task_id ON notifications(task_id);
 
+      -- What each suggestion the user dismissed on a page was made of, as hashes.
+      CREATE TABLE IF NOT EXISTS dismissed_suggestions (
+        page_key TEXT NOT NULL,
+        suggestion TEXT NOT NULL,
+        signals TEXT NOT NULL,
+        PRIMARY KEY (page_key, suggestion)
+      );
+
       CREATE TABLE IF NOT EXISTS revoked_sources (
         source_key TEXT PRIMARY KEY,
         revoked_at INTEGER NOT NULL,
@@ -496,6 +504,23 @@ export class ClipStore {
     return rows.map((r) => JSON.parse(r.data) as ClipNotification);
   }
 
+  // ---- Suggestions ----
+
+  dismissedSignals(pageKey: string, suggestion: string): string[] {
+    const row = this.db
+      .prepare("SELECT signals FROM dismissed_suggestions WHERE page_key = ? AND suggestion = ?")
+      .get(pageKey, suggestion) as { signals: string } | null;
+    return row ? (JSON.parse(row.signals) as string[]) : [];
+  }
+
+  /** Added to what was dismissed before, as a partial capture shows only some of it. */
+  addDismissedSignals(pageKey: string, suggestion: string, signals: string[]): void {
+    const all = [...new Set([...this.dismissedSignals(pageKey, suggestion), ...signals])].slice(-200);
+    this.db
+      .prepare("INSERT OR REPLACE INTO dismissed_suggestions (page_key, suggestion, signals) VALUES (?, ?, ?)")
+      .run(pageKey, suggestion, JSON.stringify(all));
+  }
+
   // ---- Revocation ----
 
   /**
@@ -508,6 +533,12 @@ export class ClipStore {
       this.db
         .prepare("INSERT OR REPLACE INTO revoked_sources (source_key, revoked_at) VALUES (?, ?)")
         .run(key, Date.now());
+      const matches = this.sourceMatcher(key);
+      const dismissed = this.db
+        .prepare("SELECT DISTINCT page_key FROM dismissed_suggestions")
+        .all() as Array<{ page_key: string }>;
+      const forget = this.db.prepare("DELETE FROM dismissed_suggestions WHERE page_key = ?");
+      for (const { page_key } of dismissed) if (matches(page_key)) forget.run(page_key);
       const touched = this.tasksTouching(key);
       for (const task of touched) {
         task.sessionTainted = true;

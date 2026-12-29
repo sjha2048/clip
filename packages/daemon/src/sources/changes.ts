@@ -26,6 +26,20 @@ function linesMissing(from: string, other: string): string[] {
 }
 
 /**
+ * The page that shows a change: for a pull request, the comparison of the commit last seen with the
+ * current one when both are known, else the pull request. Other sources have no such place.
+ */
+function whereToLook(url: string, seen: string | undefined, current: string | undefined): string | undefined {
+  const { kind, repo, number } = parseArtifact(url);
+  if (kind !== "github-pr" || !repo) return undefined;
+  const base = `https://${repo.host}/${repo.owner}/${repo.repo}`;
+  const commit = /^[0-9a-f]{7,40}$/i;
+  return seen && current && seen !== current && commit.test(seen) && commit.test(current)
+    ? `${base}/compare/${seen}...${current}`
+    : `${base}/pull/${number}`;
+}
+
+/**
  * Compare two observations. Absence is only reported as removal when the new
  * observation has full coverage.
  */
@@ -40,6 +54,7 @@ export function detectChanges(
   const complete = observed.coverage === "full";
   const confidence: ChangeEntry["confidence"] =
     complete && reviewed.coverage === "full" ? "verified" : "partial";
+  const openUrl = observed.url ? whereToLook(observed.url, reviewed.revision, observed.revision) : undefined;
   const changes: ChangeEntry[] = [];
   const add = (
     kind: ChangeEntry["kind"],
@@ -53,6 +68,7 @@ export function detectChanges(
       ...extra,
       revision: observed.revision,
       sourceUrl: observed.url,
+      openUrl,
       confidence,
     });
   };

@@ -8,10 +8,10 @@ final class TranscriptView: NSScrollView, NSTextViewDelegate {
     private static let diffLimit = 20
     /// Command output shows this many of its last lines until expanded.
     private static let outputTail = 8
-    private static let indent: CGFloat = 20
-    private static let inset = NSSize(width: 20, height: 8)
+    private static var indent: CGFloat { Theme.scaled(20) }
+    private static var inset: NSSize { NSSize(width: Theme.scaled(20), height: Theme.scaled(8)) }
     /// Below the last line, so that it is as far from the prompt's divider as in the screens.
-    private static let bottomSpace: CGFloat = 8
+    private static var bottomSpace: CGFloat { Theme.scaled(8) }
 
     /// The line that opens or closes a long diff or output.
     private final class Toggle: NSObject {
@@ -23,6 +23,17 @@ final class TranscriptView: NSScrollView, NSTextViewDelegate {
         let range: Range<Int>
         let ids: [String]
         let gap: CGFloat
+        /// The row the lines of a finished turn fold into; `ids` are theirs, wherever they are.
+        var fold: String?
+    }
+
+    /// Where the user was reading a conversation, to put it back after the window was hidden.
+    struct Place {
+        /// The block at the top of the view: its first item, how far into it, and how far above the
+        /// edge that line starts. Nil follows the end.
+        let top: (item: String, character: Int, offset: CGFloat)?
+        /// The diffs and outputs opened up.
+        let expanded: Set<String>
     }
 
     private struct Block {
@@ -130,6 +141,43 @@ final class TranscriptView: NSScrollView, NSTextViewDelegate {
         rebuild(dirty: dirty, appended: appended)
     }
 
+    var place: Place {
+        guard !followsEnd, let anchor = readingAnchor() else { return Place(top: nil, expanded: expanded) }
+        var start = 0
+        for block in blocks {
+            if anchor.index < start + block.length {
+                return Place(top: (block.ids[0], anchor.index - start, anchor.offset), expanded: expanded)
+            }
+            start += block.length
+        }
+        return Place(top: nil, expanded: expanded)
+    }
+
+    /// Opens up what was open at a remembered place, before its height is asked for.
+    func expand(_ keys: Set<String>) {
+        let changed = keys.symmetricDifference(expanded)
+        guard !changed.isEmpty else { return }
+        expanded = keys
+        rebuild(dirty: Set(changed.map(Self.itemId)), appended: [:])
+    }
+
+    /// Goes back to a remembered place. The view must be laid out.
+    func scroll(to place: Place) {
+        followsEnd = place.top == nil
+        var anchor: (index: Int, offset: CGFloat)?
+        if let top = place.top {
+            var start = 0
+            for block in blocks {
+                if block.ids.contains(top.item) {
+                    anchor = (start + min(top.character, max(block.length - 1, 0)), top.offset)
+                    break
+                }
+                start += block.length
+            }
+        }
+        settle(anchor)
+    }
+
     /// Goes back to the end, as after sending a message.
     func follow() {
         followsEnd = true
@@ -154,17 +202,30 @@ final class TranscriptView: NSScrollView, NSTextViewDelegate {
 
     /// Consecutive finished reads and searches are one line.
     private static func isQuiet(_ item: ConversationItem) -> Bool {
-        guard case .tool(let tool) = item.content else { return false }
+        guard item.fold == nil, case .tool(let tool) = item.content else { return false }
         return (tool.action == "read" || tool.action == "search") && tool.status == "done"
     }
 
     private func specs() -> [Spec] {
         var result: [Spec] = []
         result.reserveCapacity(items.count)
+        var folds: [String: [String]] = [:]
+        for item in items {
+            if let fold = item.fold { folds[fold, default: []].append(item.id) }
+        }
         var index = 0
         var afterTool = false
         while index < items.count {
             var end = index + 1
+            // The row stands where its first line was.
+            if let fold = items[index].fold {
+                if let ids = folds.removeValue(forKey: fold) {
+                    result.append(Spec(range: index..<end, ids: ids, gap: afterTool ? 9 : 12, fold: fold))
+                    afterTool = true
+                }
+                index = end
+                continue
+            }
             if Self.isQuiet(items[index]) {
                 while end < items.count, Self.isQuiet(items[end]) { end += 1 }
             }
@@ -173,7 +234,7 @@ final class TranscriptView: NSScrollView, NSTextViewDelegate {
             switch items[index].content {
             case .message: gap = 18
             case .reply: gap = 14
-            case .note: gap = 10
+            case .note, .summary: gap = 10
             case .tool, .unknown:
                 gap = afterTool ? 9 : 12
                 isTool = true
@@ -185,9 +246,28 @@ final class TranscriptView: NSScrollView, NSTextViewDelegate {
         return result
     }
 
+    /// Re-renders everything with the current fonts and colors.
+    func restyle() {
+        textView.textContainerInset = Self.inset
+        textView.linkTextAttributes = [.foregroundColor: Theme.link, .cursor: NSCursor.pointingHand]
+        guard storage.length > 0 else { return }
+        let anchor = followsEnd ? nil : readingAnchor()
+        blocks = []
+        adjusting = true
+        storage.setAttributedString(NSAttributedString())
+        adjusting = false
+        rebuild(dirty: [], appended: [:], anchor: anchor, keepIndex: true)
+    }
+
     /// Replaces the text of the blocks that differ from what is shown.
     private func rebuild(dirty: Set<String>, appended: [String: String]) {
         let anchor = followsEnd ? nil : readingAnchor()
+        rebuild(dirty: dirty, appended: appended, anchor: anchor, keepIndex: false)
+    }
+
+    private func rebuild(
+        dirty: Set<String>, appended: [String: String], anchor: (index: Int, offset: CGFloat)?, keepIndex: Bool
+    ) {
         var anchorIndex = anchor?.index ?? 0
         adjusting = true
         storage.beginEditing()
@@ -201,6 +281,7 @@ final class TranscriptView: NSScrollView, NSTextViewDelegate {
 
         func replace(_ range: NSRange, with text: NSAttributedString) {
             storage.replaceCharacters(in: range, with: text)
+            guard !keepIndex else { return }
             if NSMaxRange(range) <= anchorIndex {
                 anchorIndex += text.length - range.length
             } else if range.location < anchorIndex {
@@ -327,10 +408,14 @@ final class TranscriptView: NSScrollView, NSTextViewDelegate {
         if expanded.remove(key) == nil { expanded.insert(key) }
         // The line that was clicked stays where it is.
         followsEnd = false
-        // Item ids come from the agent and may contain "#": the suffix is after the last one.
-        rebuild(dirty: [String(key[..<(key.lastIndex(of: "#") ?? key.endIndex)])], appended: [:])
+        rebuild(dirty: [Self.itemId(of: key)], appended: [:])
         onToggle()
         followsEnd = contentView.bounds.maxY >= textView.frame.height - 8
+    }
+
+    /// Item ids come from the agent and may contain "#": the suffix is after the last one.
+    private static func itemId(of key: String) -> String {
+        String(key[..<(key.lastIndex(of: "#") ?? key.endIndex)])
     }
 
     func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
@@ -347,6 +432,10 @@ final class TranscriptView: NSScrollView, NSTextViewDelegate {
     private func render(_ spec: Spec) -> (text: NSAttributedString, stream: MarkdownStream?) {
         let item = items[spec.range.lowerBound]
         let out = NSMutableAttributedString()
+        if let fold = spec.fold {
+            foldLines(fold, ids: spec.ids, gap: spec.gap, into: out)
+            return (out, nil)
+        }
         if spec.range.count > 1 {
             groupLine(items[spec.range], into: out, gap: spec.gap)
             return (out, nil)
@@ -364,6 +453,8 @@ final class TranscriptView: NSScrollView, NSTextViewDelegate {
             line(
                 text, into: out, font: Theme.small, color: Theme.dim,
                 style: Theme.paragraph(indent: Self.indent, before: spec.gap, spacing: 2))
+        case .summary(let parts):
+            summaryLine(parts, gap: spec.gap, into: out)
         case .unknown(let title):
             header([(title, Theme.body, Theme.text)], dot: Theme.dim, gap: spec.gap, into: out)
         case .tool(let tool):
@@ -406,7 +497,10 @@ final class TranscriptView: NSScrollView, NSTextViewDelegate {
         out.append(NSAttributedString(string: "\n", attributes: [.font: Theme.body, .paragraphStyle: style]))
         Self.spaceOnce(out, from: start)
         // The first character may be two UTF-16 units, as an emoji is.
-        out.addAttribute(.clipDot, value: dot, range: (out.string as NSString).rangeOfComposedCharacterSequence(at: start))
+        out.addAttribute(
+            .clipDot,
+            value: ClipDot(color: dot, size: Theme.scaled(8), x: Theme.scaled(2), offset: Theme.scaled(5)),
+            range: (out.string as NSString).rangeOfComposedCharacterSequence(at: start))
         if let toolTip { out.addAttribute(.toolTip, value: toolTip, range: NSRange(location: start, length: out.length - start)) }
     }
 
@@ -414,7 +508,7 @@ final class TranscriptView: NSScrollView, NSTextViewDelegate {
         switch status {
         case "done": Theme.green
         case "failed": Theme.red
-        default: Theme.yellow
+        default: Theme.amber
         }
     }
 
@@ -476,11 +570,47 @@ final class TranscriptView: NSScrollView, NSTextViewDelegate {
         }
     }
 
-    private func toggleLine(_ text: String, key: String, into out: NSMutableAttributedString) {
+    /// "12 steps", which opens to the lines it stands for.
+    private func foldLines(_ fold: String, ids: [String], gap: CGFloat, into out: NSMutableAttributedString) {
+        let key = "\(fold)#steps"
+        let open = expanded.contains(key)
+        toggleLine("\(open ? "▾" : "▸") \(ids.count) \(ids.count == 1 ? "step" : "steps")", key: key, into: out, before: gap)
+        guard open else { return }
+        for id in ids {
+            guard let position = positions[id], case .tool(let tool) = items[position].content else { continue }
+            toolLines(tool, id: id, gap: 9, into: out)
+        }
+    }
+
+    private func summaryLine(_ parts: [SummaryPart], gap: CGFloat, into out: NSMutableAttributedString) {
+        let style = Theme.paragraph(indent: Self.indent, before: gap)
+        // One line, whatever the commands are called; all of it is in the tooltip.
+        style.lineBreakMode = .byTruncatingTail
+        let start = out.length
+        func add(_ text: String, _ color: NSColor) {
+            out.append(NSAttributedString(
+                string: text, attributes: [.font: Theme.small, .foregroundColor: color, .paragraphStyle: style]))
+        }
+        for (index, part) in parts.enumerated() {
+            if index > 0 { add(" · ", Theme.dim) }
+            let color = switch part.tone {
+            case "passed": Theme.green
+            case "failed": Theme.red
+            default: Theme.dim
+            }
+            add(part.text, color)
+        }
+        add("\n", Theme.dim)
+        out.addAttribute(
+            .toolTip, value: parts.map(\.text).joined(separator: "\n"),
+            range: NSRange(location: start, length: out.length - start))
+    }
+
+    private func toggleLine(_ text: String, key: String, into out: NSMutableAttributedString, before: CGFloat = 6) {
         let start = out.length
         line(
             text, into: out, font: Theme.small, color: Theme.link,
-            style: Theme.paragraph(indent: Self.indent, before: 6))
+            style: Theme.paragraph(indent: Self.indent, before: before))
         out.addAttribute(.link, value: Toggle(key), range: NSRange(location: start, length: out.length - start - 1))
     }
 
@@ -494,11 +624,15 @@ final class TranscriptView: NSScrollView, NSTextViewDelegate {
         guard open else { return }
         let width = String(diff.lines.reduce(0) { max($0, $1.line ?? 0) }).count
         let hanging = CGFloat(width + 3) * Theme.cell * 13 / 14
-        let first = Theme.paragraph(indent: Self.indent + 10, hanging: hanging, tail: -8, before: long ? 5 : 7, height: 23)
-        let rest = Theme.paragraph(indent: Self.indent + 10, hanging: hanging, tail: -8, height: 23)
+        let first = Theme.paragraph(
+            indent: Self.indent + Theme.scaled(10), hanging: hanging, tail: -Theme.scaled(8),
+            before: long ? 5 : 7, height: 23)
+        let rest = Theme.paragraph(
+            indent: Self.indent + Theme.scaled(10), hanging: hanging, tail: -Theme.scaled(8), height: 23)
         for (index, row) in diff.lines.enumerated() {
             var attributes: [NSAttributedString.Key: Any] = [
-                .font: Theme.code, .paragraphStyle: index == 0 ? first : rest, .baselineOffset: 3.5,
+                .font: Theme.code, .paragraphStyle: index == 0 ? first : rest,
+                .baselineOffset: Theme.scaled(3.5),
             ]
             let sign: String
             switch row.kind {
@@ -538,9 +672,11 @@ final class TranscriptView: NSScrollView, NSTextViewDelegate {
                 key: key, into: out)
             if !open { lines = lines.suffix(Self.outputTail) }
         }
-        let fill = TextFill(Theme.codeFill, indent: Self.indent, padding: 6)
-        let first = Theme.paragraph(indent: Self.indent + 10, tail: -10, before: 13)
-        let rest = Theme.paragraph(indent: Self.indent + 10, tail: -10)
+        let fill = TextFill(Theme.codeFill, indent: Self.indent, padding: Theme.scaled(6))
+        let first = Theme.paragraph(
+            indent: Self.indent + Theme.scaled(10), tail: -Theme.scaled(10), before: 13)
+        let rest = Theme.paragraph(
+            indent: Self.indent + Theme.scaled(10), tail: -Theme.scaled(10))
         var rows = lines.map(String.init)
         if cut, hidden <= 0 || open { rows.insert("… earlier output was not kept", at: 0) }
         let start = out.length
@@ -616,18 +752,22 @@ private final class TranscriptLayoutManager: NSLayoutManager {
                         width: container.size.width - fill.indent,
                         height: last.maxY - first.minY + fill.padding * 2)
                     fill.color.setFill()
-                    let radius: CGFloat = fill.padding > 0 ? 6 : 0
+                    let radius: CGFloat = fill.padding > 0 ? fill.padding : 0
                     NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
                 }
                 index = NSMaxRange(run)
             }
             textStorage.enumerateAttribute(.clipDot, in: characters) { value, range, _ in
-                guard let color = value as? NSColor else { return }
+                guard let mark = value as? ClipDot else { return }
                 let glyph = glyphIndexForCharacter(at: range.location)
                 guard glyph < numberOfGlyphs else { return }
                 let line = lineFragmentUsedRect(forGlyphAt: glyph, effectiveRange: nil)
-                color.setFill()
-                NSBezierPath(ovalIn: NSRect(x: origin.x + 2, y: origin.y + line.minY + 5, width: 8, height: 8)).fill()
+                mark.color.setFill()
+                NSBezierPath(
+                    ovalIn: NSRect(
+                        x: origin.x + mark.x, y: origin.y + line.minY + mark.offset,
+                        width: mark.size, height: mark.size)
+                ).fill()
             }
         }
         super.drawBackground(forGlyphRange: glyphs, at: origin)

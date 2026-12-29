@@ -57,15 +57,28 @@ struct Shortcut: Codable, Equatable {
     }
 }
 
+/// The way the window was asked for.
+enum Summon {
+    case shortcut, doubleShift
+}
+
+/// The ways to open the window: the shortcut, and a double Shift if the user turned that on.
 @MainActor
 final class HotKeyController {
     enum Status: Equatable {
+        /// Says nothing about other apps: macOS accepts keys that one of them already takes.
         case registered
-        case conflict(String)
+        case failed(String)
     }
 
+    private static let doubleShiftKey = "doubleShift"
+
     private(set) var shortcut = Shortcut.load()
-    private(set) var status = Status.conflict("No shortcut is set.")
+    private(set) var status = Status.failed("No shortcut is set.")
+    private(set) var doubleShift = UserDefaults.standard.bool(forKey: HotKeyController.doubleShiftKey)
+    /// Offered every press first, for a "press it now" check: true uses it up.
+    var intercept: ((Summon) -> Bool)?
+    private lazy var doubleTap = DoubleShiftMonitor { [weak self] in self?.summoned(.doubleShift) }
     private var hotKey: EventHotKeyRef?
     private var handler: EventHandlerRef?
     private let onPress: () -> Void
@@ -79,7 +92,7 @@ final class HotKeyController {
                 guard let userData else { return OSStatus(eventNotHandledErr) }
                 let controller = Unmanaged<HotKeyController>.fromOpaque(userData).takeUnretainedValue()
                 // Carbon delivers application-target events on the main thread.
-                MainActor.assumeIsolated { controller.onPress() }
+                MainActor.assumeIsolated { controller.summoned(.shortcut) }
                 return noErr
             },
             1, &spec, Unmanaged.passUnretained(self).toOpaque(), &handler)
@@ -92,13 +105,17 @@ final class HotKeyController {
         let result = RegisterEventHotKey(
             newShortcut.keyCode, newShortcut.modifiers, id, GetApplicationEventTarget(),
             0, &hotKey)
-        if result == noErr {
-            status = .registered
-        } else if result == OSStatus(eventHotKeyExistsErr) {
-            status = .conflict("\(newShortcut.display) is already registered by another app.")
-        } else {
-            status = .conflict("\(newShortcut.display) can't be used as a shortcut.")
-        }
+        status = result == noErr ? .registered : .failed("\(newShortcut.display) can't be used as a shortcut.")
+    }
+
+    func setDoubleShift(_ on: Bool) {
+        doubleShift = on
+        UserDefaults.standard.set(on, forKey: Self.doubleShiftKey)
+        if on { doubleTap.start() } else { doubleTap.stop() }
+    }
+
+    private func summoned(_ way: Summon) {
+        if intercept?(way) != true { onPress() }
     }
 
     func unregister() {

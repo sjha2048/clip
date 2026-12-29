@@ -26,10 +26,16 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         center.setNotificationCategories([
             UNNotificationCategory(identifier: Self.category, actions: [back], intentIdentifiers: [], options: [])
         ])
-        center.requestAuthorization(options: [.alert, .sound]) { @Sendable _, error in
+    }
+
+    /// macOS asks the user the first time only. Not asked at launch: the first need is when work goes
+    /// on out of sight. `then` runs once there is an answer.
+    func requestPermission(then: @escaping @Sendable () -> Void = {}) {
+        center?.requestAuthorization(options: [.alert, .sound]) { @Sendable _, error in
             if let error {
                 FileHandle.standardError.write(Data("clip: notification authorization: \(error)\n".utf8))
             }
+            then()
         }
     }
 
@@ -48,21 +54,25 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         var info = ["taskId": notification.taskId, "notificationId": notification.id]
         info["returnUrl"] = notification.returnUrl
         info["conversationId"] = notification.conversationId
-        post(identifier: notification.id, title: notification.title, body: notification.body, info: info)
+        post(
+            identifier: notification.id, title: notification.title, body: notification.body, info: info,
+            kind: NotificationRules.daemonKind(notification.kind))
     }
 
     /// A prompt that failed to send while the window was closed.
     func deliverFailure(message: String, taskId: String) {
         post(
             identifier: UUID().uuidString, title: "Your prompt wasn't sent", body: message,
-            info: ["taskId": taskId])
+            info: ["taskId": taskId], kind: .failed)
     }
 
     /// A conversation that waits, finished or failed. A later one for it replaces the earlier.
-    func deliverConversation(conversationId: String, taskId: String, title: String, body: String) {
+    func deliverConversation(
+        conversationId: String, taskId: String, title: String, body: String, kind: NotificationKind
+    ) {
         post(
             identifier: Self.identifier(conversationId), title: title, body: body,
-            info: ["taskId": taskId, "conversationId": conversationId])
+            info: ["taskId": taskId, "conversationId": conversationId], kind: kind)
     }
 
     func withdrawConversations(_ conversationIds: [String]) {
@@ -73,22 +83,31 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
 
     private static func identifier(_ conversationId: String) -> String { "conversation.\(conversationId)" }
 
-    private func post(identifier: String, title: String, body: String, info: [String: String]) {
+    private func post(
+        identifier: String, title: String, body: String, info: [String: String], kind: NotificationKind
+    ) {
         guard let center else { return }
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body
-        content.sound = .default
+        if NotificationRules.playsSound(
+            kind, finishSoundEnabled: UserDefaults.standard.bool(forKey: NotificationRules.finishSoundKey)) {
+            content.sound = .default
+        }
         content.userInfo = info
         if info["returnUrl"] != nil { content.categoryIdentifier = Self.category }
-        center.add(UNNotificationRequest(identifier: identifier, content: content, trigger: nil))
+        let request = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
+        // Work started elsewhere, as in the Chrome side panel, can get here before any question.
+        requestPermission { center.add(request) }
     }
 
     nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter, willPresent notification: UNNotification,
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
-        completionHandler([.banner, .list, .sound])
+        var options: UNNotificationPresentationOptions = [.banner, .list]
+        if notification.request.content.sound != nil { options.insert(.sound) }
+        completionHandler(options)
     }
 
     nonisolated func userNotificationCenter(

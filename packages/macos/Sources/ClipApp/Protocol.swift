@@ -53,10 +53,13 @@ struct ChangeEntry: Decodable, Sendable {
     let section: String?
     let before: String?
     let after: String?
+    let openUrl: String?
 }
 
 struct DurableTask: Decodable, Sendable {
     let taskId: String
+    /// The page: passages of one page are separate tasks that share it.
+    let scopedKey: String?
     let kind: String
     let label: String
     let pendingChanges: [ChangeEntry]
@@ -86,6 +89,17 @@ struct EffectiveChoiceInfo: Decodable, Sendable {
     let selector: String
 }
 
+/// What the daemon found out for the setup screen.
+struct SetupCheck: Decodable, Sendable {
+    let command: String
+    /// "ready", "missing" or "broken"; anything else reads as broken.
+    let status: String
+    let error: String?
+    /// Nil when it could not be read.
+    let providers: [String]?
+    let companion: Bool?
+}
+
 /// The harness and model of the Chrome side panel's sessions.
 struct ModelStateInfo: Decodable, Sendable {
     let approvedProviders: [ApprovedProviderInfo]
@@ -101,12 +115,35 @@ struct PendingApproval: Decodable, Sendable {
     let summary: String
 }
 
+/// A next step taken from what is on the page.
+struct Suggestion: Decodable, Sendable {
+    let id: String
+    let text: String
+    let signals: [String]
+}
+
+/// Entries this build cannot read are left out, never failing the reply they came with.
+struct SuggestionList: Decodable, Sendable {
+    private struct Entry: Decodable {
+        let suggestion: Suggestion?
+        init(from decoder: Decoder) throws { suggestion = try? Suggestion(from: decoder) }
+    }
+
+    let items: [Suggestion]
+
+    init(from decoder: Decoder) throws {
+        items = ((try? [Entry](from: decoder)) ?? []).compactMap(\.suggestion)
+    }
+}
+
 /// One target the user can pick when the page alone does not identify the task.
 struct BindingCandidate: Decodable, Sendable {
     let task: DurableTask
     /// What this target's own profile captured. Never submit another target's.
     let snapshot: JSONValue
+    let read: PageRead?
     let label: String
+    let suggestions: SuggestionList?
 }
 
 struct InvocationResult: Decodable, Sendable {
@@ -116,7 +153,9 @@ struct InvocationResult: Decodable, Sendable {
     let candidates: [BindingCandidate]?
     let task: DurableTask
     let snapshot: JSONValue?
+    let read: PageRead?
     let pendingChanges: [ChangeEntry]
+    let suggestions: SuggestionList?
 }
 
 struct ClipNotification: Decodable, Sendable {
@@ -145,27 +184,40 @@ struct MenuStatus: Decodable, Sendable {
     let notifications: [ClipNotification]
 }
 
+/// What a `task_folder` request does to the page's choice.
+enum FolderChange: Sendable {
+    case keep
+    case clear
+    case set(String)
+}
+
 enum ClientMessage: Sendable {
     case invoke(invocationId: String, url: String?, title: String?, taskId: String?)
+    case taskFolder(taskId: String, change: FolderChange, list: Bool)
     case menuStatus
+    case dismissSuggestion(taskId: String, suggestionId: String, signals: [String])
     case notificationOpen(notificationId: String)
     case modelState(refresh: Bool?)
     case setModelChoice(harness: String?, model: String?)
     case conversationStart(conversationId: String, taskId: String, prompt: String, snapshot: JSONValue?)
-    case conversationPrompt(conversationId: String, prompt: String)
+    /// `rejects`: the approval the message answers instead of allowing or rejecting it outright.
+    case conversationPrompt(conversationId: String, prompt: String, rejects: String? = nil)
     case conversationOpen(conversationId: String)
     case conversationLeave(conversationId: String)
     case conversationAnswer(conversationId: String, requestId: String, answer: ConversationAnswer)
     case conversationStop(conversationId: String)
+    case conversationTakeBack(conversationId: String)
     /// Without a task: what is going on anywhere, for the menu bar.
     case conversationList(taskId: String?)
     case conversationTerminal(conversationId: String)
+    case setupCheck
 }
 
 extension ClientMessage: Encodable {
     private enum Key: String, CodingKey {
         case type, invocationId, url, title, taskId, snapshot, prompt, requestId, notificationId
-        case harness, refresh, model, conversationId, optionId, values, decline
+        case harness, refresh, model, conversationId, optionId, values, decline, path, list, suggestionId, signals
+        case rejects, text
     }
 
     func encode(to encoder: Encoder) throws {
@@ -177,8 +229,22 @@ extension ClientMessage: Encodable {
             try c.encodeIfPresent(url, forKey: .url)
             try c.encodeIfPresent(title, forKey: .title)
             try c.encodeIfPresent(taskId, forKey: .taskId)
+        case let .taskFolder(taskId, change, list):
+            try c.encode("task_folder", forKey: .type)
+            try c.encode(taskId, forKey: .taskId)
+            switch change {
+            case .keep: break
+            case .clear: try c.encodeNil(forKey: .path)
+            case .set(let path): try c.encode(path, forKey: .path)
+            }
+            if list { try c.encode(true, forKey: .list) }
         case .menuStatus:
             try c.encode("menu_status", forKey: .type)
+        case let .dismissSuggestion(taskId, suggestionId, signals):
+            try c.encode("dismiss_suggestion", forKey: .type)
+            try c.encode(taskId, forKey: .taskId)
+            try c.encode(suggestionId, forKey: .suggestionId)
+            try c.encode(signals, forKey: .signals)
         case let .notificationOpen(notificationId):
             try c.encode("notification_open", forKey: .type)
             try c.encode(notificationId, forKey: .notificationId)
@@ -195,10 +261,11 @@ extension ClientMessage: Encodable {
             try c.encode(taskId, forKey: .taskId)
             try c.encode(prompt, forKey: .prompt)
             try c.encodeIfPresent(snapshot, forKey: .snapshot)
-        case let .conversationPrompt(conversationId, prompt):
+        case let .conversationPrompt(conversationId, prompt, rejects):
             try c.encode("conversation_prompt", forKey: .type)
             try c.encode(conversationId, forKey: .conversationId)
             try c.encode(prompt, forKey: .prompt)
+            try c.encodeIfPresent(rejects, forKey: .rejects)
         case let .conversationOpen(conversationId):
             try c.encode("conversation_open", forKey: .type)
             try c.encode(conversationId, forKey: .conversationId)
@@ -213,9 +280,16 @@ extension ClientMessage: Encodable {
             case .option(let optionId): try c.encode(optionId, forKey: .optionId)
             case .values(let values): try c.encode(values, forKey: .values)
             case .decline: try c.encode(true, forKey: .decline)
+            case .post(let text):
+                try c.encode("accept", forKey: .optionId)
+                try c.encode(text, forKey: .text)
+            case .edit(let text): try c.encode(text, forKey: .text)
             }
         case let .conversationStop(conversationId):
             try c.encode("conversation_stop", forKey: .type)
+            try c.encode(conversationId, forKey: .conversationId)
+        case let .conversationTakeBack(conversationId):
+            try c.encode("conversation_take_back", forKey: .type)
             try c.encode(conversationId, forKey: .conversationId)
         case let .conversationList(taskId):
             try c.encode("conversation_list", forKey: .type)
@@ -223,6 +297,8 @@ extension ClientMessage: Encodable {
         case let .conversationTerminal(conversationId):
             try c.encode("conversation_terminal", forKey: .type)
             try c.encode(conversationId, forKey: .conversationId)
+        case .setupCheck:
+            try c.encode("setup_check", forKey: .type)
         }
     }
 }
@@ -232,6 +308,7 @@ struct ServerError: Decodable, Sendable {
     let message: String
     let invocationId: String?
     let conversationId: String?
+    let taskId: String?
 }
 
 enum ServerMessage: Sendable {
@@ -243,7 +320,11 @@ enum ServerMessage: Sendable {
     case conversationOpened(state: ConversationState, items: [ConversationItem])
     case conversationItems(conversationId: String, changes: [ItemChange])
     case conversationState(ConversationState)
+    case conversationTakenBack(conversationId: String, held: String?)
+    case conversationProgress(conversationId: String, progress: TurnProgress)
     case conversationList(taskId: String?, page: [ConversationSummary], elsewhere: [ConversationSummary])
+    case taskFolder(FolderReply)
+    case setupCheck(SetupCheck)
     /// Traffic meant for other clients.
     case other
 }
@@ -251,6 +332,7 @@ enum ServerMessage: Sendable {
 extension ServerMessage: Decodable {
     private enum Key: String, CodingKey {
         case type, result, taskId, status, notification, state, items, conversationId, changes, page, elsewhere
+        case held, progress, check
     }
 
     init(from decoder: Decoder) throws {
@@ -264,6 +346,8 @@ extension ServerMessage: Decodable {
             self = .notification(try c.decode(ClipNotification.self, forKey: .notification))
         case "model_state":
             self = .modelState(try c.decode(ModelStateInfo.self, forKey: .state))
+        case "task_folder":
+            self = .taskFolder(try FolderReply(from: decoder))
         case "error":
             self = .error(try ServerError(from: decoder))
         case "conversation_opened":
@@ -276,11 +360,21 @@ extension ServerMessage: Decodable {
                 changes: try c.decode([ItemChange].self, forKey: .changes))
         case "conversation_state":
             self = .conversationState(try c.decode(ConversationState.self, forKey: .state))
+        case "conversation_taken_back":
+            self = .conversationTakenBack(
+                conversationId: try c.decode(String.self, forKey: .conversationId),
+                held: try c.decodeIfPresent(String.self, forKey: .held))
+        case "conversation_progress":
+            self = .conversationProgress(
+                conversationId: try c.decode(String.self, forKey: .conversationId),
+                progress: try c.decode(TurnProgress.self, forKey: .progress))
         case "conversation_list":
             self = .conversationList(
                 taskId: try c.decodeIfPresent(String.self, forKey: .taskId),
                 page: try c.decode([ConversationSummary].self, forKey: .page),
                 elsewhere: try c.decode([ConversationSummary].self, forKey: .elsewhere))
+        case "setup_check":
+            self = .setupCheck(try c.decode(SetupCheck.self, forKey: .check))
         default:
             self = .other
         }

@@ -33,13 +33,17 @@ After sending, the same window grows downwards. The prompt moves to the bottom:
 
 ![A conversation with a tool line, a diff and an approval](0005/2-conversation.svg)
 
-- **Size:** 680 wide. It grows with its content up to about 60% of the screen height, then scrolls. Once the user resizes it, Clip keeps that size.
-- **Look:** solid dark grey, rounded corners, monospace text. This replaces the sharp frosted style of ADR 0004.
+- **Size:** 680 wide, times the text size. A short conversation takes about a third of the screen height; one that needs more takes about 60% and then scrolls, so the window does not move while a reply streams. Once the user resizes it, Clip keeps that size.
+- **Look:** solid, light or dark, rounded corners, monospace text from 85% to 160%. This replaces the sharp frosted style of ADR 0004.
 - **Buttons:** red hides, yellow shrinks to the prompt, green switches between normal and full height.
-- **Hiding never stops work.** A notification brings the session back, as today.
-- **Keys:** `⏎` send, `⇧⏎` new line, `Esc` hide, `⌘.` stop, `⌘N` new session, `⌘K` sessions, `⌘1`–`⌘4` answer an approval. Plain `⏎` never approves anything.
+- **Hiding never stops work.** A notification brings the session back, as today. The shortcut goes back to the conversation that was open, while it runs and for 30 minutes after.
+- **Pinning** (`⌘P`) keeps the window open when another app is in front.
+- **Under the title,** one line says what the agent gets of the page (`⌘I` opens the details) and which folder the session works in. For a new session `⌘O` chooses it. Clip offers the folder last chosen for a page from the same place, and never applies it by itself.
+- **While a turn runs,** the status line names the step and the time. When it ends, routine steps fold into "N steps" and one line says which files changed and which commands passed or failed. No time estimates: the agent does not know them.
+- **Suggested first questions** come from local rules, only when the page has a reason for one, and only fill in the prompt.
+- **Keys:** `⏎` send, `⇧⏎` new line, `Esc` hide, `⌘.` stop, `⌘N` new session, `⌘K` sessions, `⌘P` pin, `⌘I` what Clip read, `⌘O` folder, `⌘+` `⌘−` `⌘0` text size, `⌘1` and `⌘2` allow once or reject a risky command. Plain `⏎` never approves anything; in the field on a command's card it rejects the command and sends what to do instead.
 
-Clip draws eight things: your message, the reply, a tool line, a diff, command output, an approval, a question and the status line. Anything it does not know becomes a plain tool line. Reads and searches are one line, diffs longer than about 20 lines start collapsed, and command output shows its last lines.
+Clip draws eight things: your message, the reply, a tool line, a diff, command output, an approval (of a risky command or a draft), a question and the status line. Anything it does not know becomes a plain tool line. Reads and searches are one line, diffs longer than about 20 lines start collapsed, and command output shows its last lines.
 
 **Open in Terminal** is the way out for everything else, such as the agent's own settings screens. It opens the user's terminal app on the same session. Clip does not embed a terminal in this window.
 
@@ -110,7 +114,20 @@ flowchart LR
 - **One process per open session.** The `clip` command inside a session reads its task from environment variables, so sessions cannot share a process. An idle process stops after two minutes and is loaded again when needed.
 - **Page context:** sent as an embedded resource with the first message, and again only when the page has changed. Today every run repeats it.
 - **Folder:** a PR session runs in the PR's worktree, prepared the same way as for the terminal. Other pages use the matched checkout or their workspace folder.
-- **Approvals:** over ACP, omp asks before commands its rules do not recognise and before deleting files, unless the user has set `tools.approvalMode: yolo` themselves. Ordinary edits do not ask. Clip shows these requests and adds no rules of its own. Pushes and GitHub replies still go through `clip draft`, and the window shows each draft as an approval card.
+- **Approvals:** over ACP, omp asks before every shell command and before deleting or moving files, unless the user's own settings allow them (`tools.approvalMode: yolo`, or an `allow` rule). Ordinary edits do not ask. People approve almost every such prompt unread, so the daemon answers them and only the risky ones become a card:
+  - **Allowed at once:** every ordinary command, always for this call only. After "always allow" omp would stop asking.
+  - **Refused:** a push that `clip draft push` would send just as asked (the daemon looks at the work tree to tell), and a comment or reply on the session's pull request, so that the agent uses `clip draft`. The tool line says why.
+  - **Asked:**
+    - a push that `clip draft` cannot send
+    - anything a `gh`, `jira` or `acli` command does that is not clearly a read, and a `curl`, `wget` or httpie request that writes to another host
+    - the same for `kubectl`, `helm`, `terraform`, `tofu`, `pulumi`, `aws`, `gcloud`, `az`, `fly`, `vercel` and `wrangler`, and a `docker` or `podman` push
+    - a command over `ssh`, and files sent with `scp` or `rsync`
+    - publishing a package, `sudo`
+    - discarding work with git
+    - `rm`, `find -delete` and `rsync --delete` outside the session's folder, except single files in the temporary folder, and any path there that omp's delete, move and edit tools name, with links followed
+    - what omp itself treats as critical, and whatever the user's approval settings make omp ask
+
+  Each service tool has one table entry that names what only reads, so an action Clip does not know asks. These rules are Clip's, in `packages/daemon/src/permission.ts`. They read the command as text: a guard against accidents, not a sandbox. Passing `yolo` to omp was rejected, because it also switches off omp's own checks and would let a push through unseen. Pushes and GitHub replies still go through `clip draft`, and the window shows each draft as an approval card. The text of a reply can be edited there. A push shows its commits and diff, sends only the drafted commit, never by force, and is refused when the remote branch has moved.
 
 ### Other agents
 
@@ -135,6 +152,7 @@ With omp 19.8.14, an isolated home folder and a fake local model:
 - A new session was ready 0.4 s after starting the process.
 - An edit arrived as a diff with the file path and the old and new text.
 - A command with `rm` raised a permission request with "Allow once", "Always allow" and "Reject".
+- With omp 19.8.16, a request before a shell command offers "allow once", "allow always", "reject once" and "reject always" whether the command is ordinary or critical, and whether or not the user's own rules would ask. A request for another tool that comes from the user's approval settings has no "reject always". So Clip treats a request without it as one the user wants to see, and finds critical commands itself.
 - After that process was killed, a second one listed the session and replayed its message, edit, command and reply in 0.4 s from start.
 
 Not checked yet:

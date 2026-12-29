@@ -10,6 +10,7 @@
 import type { Artifact, ArtifactKind, IdentityScope, PageContext } from "./artifact.ts";
 import type {
   ConversationItem,
+  TurnProgress,
   ConversationItemChange,
   ConversationState,
   ConversationSummary,
@@ -22,6 +23,7 @@ import type {
   MenuStatus,
   RecallResultItem,
   SourceSnapshot,
+  TaskFolder,
 } from "./tasks.ts";
 
 /** What the browser companion read from one tab. */
@@ -171,6 +173,8 @@ export interface OutboundActionPayload {
   worktreePath?: string;
   branch?: string;
   commitSha?: string;
+  /** Where the remote branch was when a push was drafted, as the daemon read it; null if it was not there. */
+  remoteSha?: string | null;
 }
 
 export interface PendingApproval {
@@ -181,6 +185,8 @@ export interface PendingApproval {
   kind: OutboundActionKind;
   summary: string;
   payload: OutboundActionPayload;
+  /** The user changed `payload.body` from what the agent drafted. */
+  edited?: true;
   /** "sending": approved, and its outcome is not known yet. */
   status: "pending" | "sending" | "approved" | "rejected" | "failed";
   result?: string;
@@ -222,6 +228,20 @@ export interface SessionInfo {
   exitCode: number | null;
   /** Unix ms timestamp when session was created. */
   createdAt: number;
+}
+
+/** What the Mac app's setup screen needs to know, found without a model request. */
+export interface SetupCheck {
+  /** The command the window runs, from config.json or the default. */
+  command: string;
+  /** `missing`: not on the PATH the daemon uses. `broken`: found, but it did not start. */
+  status: "ready" | "missing" | "broken";
+  /** Why it did not start. */
+  error?: string;
+  /** Model providers the agent has credentials for, when that could be read. Empty means none. */
+  providers?: string[];
+  /** A browser companion is connected. */
+  companion: boolean;
 }
 
 export type ClientMessage =
@@ -376,6 +396,15 @@ export type ClientMessage =
       taskId: string;
     }
   | {
+      /** The folder a new session on the task's page would run in, answered with `task_folder`. */
+      type: "task_folder";
+      taskId: string;
+      /** Present to choose a folder for the page first; null drops the choice. */
+      path?: string | null;
+      /** Also list the checkouts the user can choose from. */
+      list?: boolean;
+    }
+  | {
       /** Sent once by the browser companion so the daemon can ask it for captures. */
       type: "companion_hello";
       /** Random ID stored per browser profile. */
@@ -417,6 +446,13 @@ export type ClientMessage =
       type: "menu_status";
     }
   | {
+      /** The user does not want this suggestion on the task's page. No reply. */
+      type: "dismiss_suggestion";
+      taskId: string;
+      suggestionId: string;
+      signals: string[];
+    }
+  | {
       type: "get_task";
       taskId: string;
     }
@@ -449,6 +485,11 @@ export type ClientMessage =
       type: "conversation_prompt";
       conversationId: string;
       prompt: string;
+      /**
+       * An open approval that the message answers: it is rejected, and the turn ends so that the
+       * message is heard at once. A request no longer open leaves an ordinary message.
+       */
+      rejects?: string;
     }
   | {
       /** Snapshot plus live changes for this client; loads from the agent if needed. */
@@ -467,10 +508,20 @@ export type ClientMessage =
       optionId?: string;
       values?: Record<string, QuestionValue>;
       decline?: true;
+      /**
+       * A draft's text as the user changed it. With `optionId` exactly this is posted; alone it is
+       * only kept with the draft.
+       */
+      text?: string;
     }
   | {
       /** Also drops the held message. */
       type: "conversation_stop";
+      conversationId: string;
+    }
+  | {
+      /** Drops the held message and returns it to this client, if it is still held. */
+      type: "conversation_take_back";
       conversationId: string;
     }
   | {
@@ -481,6 +532,9 @@ export type ClientMessage =
       /** Closes Clip's own process for it, then opens the session in the user's terminal app. */
       type: "conversation_terminal";
       conversationId: string;
+    }
+  | {
+      type: "setup_check";
     }
   | {
       type: "ping";
@@ -522,6 +576,15 @@ export type ServerMessage =
   | {
       type: "repos";
       repos: LocalRepoDescriptor[];
+    }
+  | {
+      type: "task_folder";
+      taskId: string;
+      /** Absent when access to the page was removed. */
+      folder?: TaskFolder;
+      checkouts?: LocalRepoDescriptor[];
+      /** Folders chosen lately, those for pages from the same place first. */
+      recent?: string[];
     }
   | {
       type: "workstreams";
@@ -566,6 +629,10 @@ export type ServerMessage =
       status: MenuStatus;
     }
   | {
+      type: "setup_check";
+      check: SetupCheck;
+    }
+  | {
       type: "task_detail";
       task: DurableTask;
     }
@@ -594,6 +661,18 @@ export type ServerMessage =
       state: ConversationState;
     }
   | {
+      /** The held message dropped for a `conversation_take_back`; absent if it was already sent. */
+      type: "conversation_taken_back";
+      conversationId: string;
+      held?: string;
+    }
+  | {
+      /** To those who have the conversation open, when the running turn's step or last event moved. */
+      type: "conversation_progress";
+      conversationId: string;
+      progress: TurnProgress;
+    }
+  | {
       type: "conversation_list";
       taskId?: string;
       page: ConversationSummary[];
@@ -601,6 +680,8 @@ export type ServerMessage =
     }
   | {
       type: "pong";
+      /** Daemon package version; older daemons omit it. */
+      version?: string;
     };
 
 /**
@@ -740,6 +821,14 @@ export function isClientMessage(value: unknown): value is ClientMessage {
     case "acknowledge_changes":
     case "get_task":
       return typeof v.taskId === "string" && v.taskId.length > 0;
+    case "task_folder":
+      return (
+        isId(v.taskId) &&
+        (v.path === undefined || v.path === null || (typeof v.path === "string" && v.path.startsWith("/"))) &&
+        (v.list === undefined || typeof v.list === "boolean")
+      );
+    case "dismiss_suggestion":
+      return isId(v.taskId) && isId(v.suggestionId) && Array.isArray(v.signals) && v.signals.every(isId);
     case "companion_hello":
       return typeof v.profile === "string" && v.profile.length > 0;
     case "capture_result":
@@ -802,10 +891,16 @@ export function isClientMessage(value: unknown): value is ClientMessage {
         (v.snapshot === undefined || (typeof v.snapshot === "object" && v.snapshot !== null))
       );
     case "conversation_prompt":
-      return isUuid(v.conversationId) && typeof v.prompt === "string" && v.prompt.trim().length > 0;
+      return (
+        isUuid(v.conversationId) &&
+        typeof v.prompt === "string" &&
+        v.prompt.trim().length > 0 &&
+        (v.rejects === undefined || isId(v.rejects))
+      );
     case "conversation_open":
     case "conversation_leave":
     case "conversation_stop":
+    case "conversation_take_back":
     case "conversation_terminal":
       return isUuid(v.conversationId);
     case "conversation_answer":
@@ -815,7 +910,8 @@ export function isClientMessage(value: unknown): value is ClientMessage {
         (v.optionId === undefined || isId(v.optionId)) &&
         (v.values === undefined || isAnswerValues(v.values)) &&
         (v.decline === undefined || v.decline === true) &&
-        (v.optionId !== undefined || v.values !== undefined || v.decline === true)
+        (v.text === undefined || typeof v.text === "string") &&
+        (v.optionId !== undefined || v.values !== undefined || v.decline === true || v.text !== undefined)
       );
     case "conversation_list":
       return v.taskId === undefined || isId(v.taskId);
@@ -824,6 +920,7 @@ export function isClientMessage(value: unknown): value is ClientMessage {
     case "harnesses":
     case "repos":
     case "workstreams":
+    case "setup_check":
     case "ping":
       return true;
     default:
@@ -849,6 +946,8 @@ export function isServerMessage(value: unknown): value is ServerMessage {
       return typeof v.state === "object" && v.state !== null;
     case "repos":
       return Array.isArray(v.repos);
+    case "task_folder":
+      return typeof v.taskId === "string";
     case "workstreams":
       return Array.isArray(v.workstreams);
     case "invoked":
@@ -875,8 +974,14 @@ export function isServerMessage(value: unknown): value is ServerMessage {
       return typeof v.conversationId === "string" && Array.isArray(v.changes);
     case "conversation_state":
       return typeof v.state === "object" && v.state !== null;
+    case "conversation_taken_back":
+      return typeof v.conversationId === "string" && (v.held === undefined || typeof v.held === "string");
+    case "conversation_progress":
+      return typeof v.conversationId === "string" && typeof v.progress === "object" && v.progress !== null;
     case "conversation_list":
       return Array.isArray(v.page) && Array.isArray(v.elsewhere);
+    case "setup_check":
+      return typeof v.check === "object" && v.check !== null;
     case "error":
       return typeof v.message === "string";
     case "pong":

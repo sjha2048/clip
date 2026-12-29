@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { parsePage, type RawPage, type Site } from "../lib/extract";
+import { collectPage, parsePage, type RawPage, type Site } from "../lib/extract";
 import { FOCUS_GRACE_MS, WindowFocus } from "../lib/focus";
 import { bindArtifact, samePage, toPageContext } from "../lib/identity";
 
@@ -261,6 +261,7 @@ describe("slack", () => {
       { id: "1712000001.000200", author: "Bo", text: "Yes" },
       { id: "1712000002.000300", author: "Bo", text: "Now" },
     ]);
+    expect(capture.structured?.root).toEqual({ id: "1712000000.000100", author: "Ana", text: "Deploy?" });
     expect(capture.coverage).toBe("full");
   });
 
@@ -347,6 +348,158 @@ describe("github", () => {
     expect(capture.revision).toBe(sha);
     expect(capture.focus).toMatchObject({ kind: "lines", id: "src/a.ts:3-5" });
     expect(capture.coverage).toBe("partial");
+  });
+
+  test("a comment read twice keeps the thread state of either", () => {
+    const comments = [
+      { id: "discussion_r7", text: "Rename this" },
+      { id: "discussion_r7", text: "Rename this", resolved: false, thread: "t7" },
+    ];
+    expect(parsePage(page("github", "https://github.com/acme/web/pull/7", { comments })).structured?.reviewComments).toEqual([
+      { id: "7", author: undefined, text: "Rename this", resolved: false, thread: "t7" },
+    ]);
+  });
+
+  test("keeps whether a comment's thread is resolved only where the page says", () => {
+    const capture = parsePage(
+      page("github", "https://github.com/acme/web/pull/7", {
+        comments: [
+          { id: "discussion_r1", text: "Open", resolved: false, thread: "review-thread-or-comment-id-1" },
+          { id: "discussion_r2", text: "Unmarked" },
+        ],
+      }),
+    );
+    expect(capture.structured?.reviewComments).toStrictEqual([
+      { id: "1", author: undefined, text: "Open", resolved: false, thread: "review-thread-or-comment-id-1" },
+      { id: "2", author: undefined, text: "Unmarked" },
+    ]);
+  });
+
+  test("keeps each review thread in a shared page frame apart", () => {
+    class El {
+      readonly tag: string;
+      readonly attrs: Record<string, string>;
+      readonly children: El[] = [];
+      parent?: El;
+      readonly text: string;
+      constructor(tag: string, attrs: Record<string, string> = {}, text = "") {
+        this.tag = tag;
+        this.attrs = attrs;
+        this.text = text;
+      }
+      add(...children: El[]): this {
+        for (const child of children) {
+          child.parent = this;
+          this.children.push(child);
+        }
+        return this;
+      }
+      get id(): string {
+        return this.attrs.id ?? "";
+      }
+      get innerText(): string {
+        return this.text || this.children.map((child) => child.innerText).join("\n");
+      }
+      get textContent(): string {
+        return this.text + this.children.map((child) => child.textContent).join("");
+      }
+      getAttribute(name: string): string | null {
+        return this.attrs[name] ?? null;
+      }
+      matches(selector: string): boolean {
+        return selector.split(",").some((part) => {
+          let s = part.trim();
+          const tag = /^[a-z][a-z0-9-]*/i.exec(s)?.[0];
+          if (tag) {
+            if (this.tag.toLowerCase() !== tag.toLowerCase()) return false;
+            s = s.slice(tag.length);
+          }
+          for (const match of s.matchAll(/\.([-\w]+)/g)) {
+            if (!(this.attrs.class ?? "").split(/\s+/).includes(match[1]!)) return false;
+          }
+          for (const match of s.matchAll(/\[([-\w]+)(?:([\^*]?=)'([^']*)')?\]/g)) {
+            const actual = this.attrs[match[1]!];
+            if (actual === undefined) return false;
+            const [, , op, value] = match;
+            if (op === "=" && actual !== value) return false;
+            if (op === "^=" && !actual.startsWith(value!)) return false;
+            if (op === "*=" && !actual.includes(value!)) return false;
+          }
+          return true;
+        });
+      }
+      closest(selector: string): El | null {
+        for (let current: El | undefined = this; current; current = current.parent) {
+          if (current.matches(selector)) return current;
+        }
+        return null;
+      }
+      querySelectorAll(selector: string): El[] {
+        const found: El[] = [];
+        const walk = (el: El) => {
+          for (const child of el.children) {
+            if (child.matches(selector)) found.push(child);
+            walk(child);
+          }
+        };
+        walk(this);
+        return found;
+      }
+      querySelector(selector: string): El | null {
+        return this.querySelectorAll(selector)[0] ?? null;
+      }
+    }
+
+    const comment = (id: string, author: string, text: string) =>
+      new El("div", { id, class: "review-comment" }).add(
+        new El("span", { class: "author" }, author),
+        new El("div", { class: "comment-body" }, text),
+      );
+    const root = new El("main").add(
+      new El("turbo-frame", { id: "repo-content-turbo-frame" }).add(
+        new El("div", { "data-resolved": "false" }).add(
+          comment("discussion_r100", "Ana", "Open one"),
+          comment("discussion_r101", "Bo", "Open one follow-up"),
+        ),
+        new El("turbo-frame", { id: "review-thread-or-comment-id-200" }).add(
+          new El("div", { "data-resolved": "false" }).add(comment("discussion_r200", "Cy", "Open two")),
+        ),
+        new El("div", { id: "thread-c", "data-resolved": "false" }).add(
+          comment("discussion_r300", "Dee", "Open three"),
+        ),
+        new El("div", { "data-resolved": "true" }).add(comment("discussion_r400", "Eve", "Resolved")),
+      ),
+      new El("div", {}, "Conversation"),
+    );
+    const globals = globalThis as unknown as { window?: unknown; document?: unknown };
+    const saved = { window: globals.window, document: globals.document };
+    globals.window = {
+      location: { href: "https://github.com/acme/web/pull/7/files" },
+      getSelection: () => null,
+    };
+    globals.document = {
+      title: "Pull request",
+      readyState: "complete",
+      activeElement: null,
+      body: root,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    };
+    try {
+      const capture = parsePage(collectPage());
+      expect(capture.structured?.reviewComments).toEqual([
+        { id: "100", author: "Ana", text: "Open one", resolved: false, thread: "discussion_r100" },
+        { id: "101", author: "Bo", text: "Open one follow-up", resolved: false, thread: "discussion_r100" },
+        { id: "200", author: "Cy", text: "Open two", resolved: false, thread: "review-thread-or-comment-id-200" },
+        { id: "300", author: "Dee", text: "Open three", resolved: false, thread: "thread-c" },
+        { id: "400", author: "Eve", text: "Resolved", resolved: true, thread: "discussion_r400" },
+      ]);
+    } finally {
+      if (saved.window === undefined) delete globals.window;
+      else globals.window = saved.window;
+      if (saved.document === undefined) delete globals.document;
+      else globals.document = saved.document;
+    }
   });
 });
 

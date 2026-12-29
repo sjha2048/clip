@@ -20,6 +20,11 @@ export class CompanionHub {
   private readonly companions = new Map<ClientSink, string>();
   private readonly pending = new Map<string, PendingCapture>();
 
+  /** Whether any browser companion is there to ask. */
+  get connected(): boolean {
+    return this.companions.size > 0;
+  }
+
   register(sink: ClientSink, profile: string): void {
     this.companions.set(sink, profile);
   }

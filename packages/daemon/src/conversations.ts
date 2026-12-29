@@ -4,7 +4,7 @@
  * what is dropped here is loaded again.
  */
 import fs from "node:fs";
-import type { ContentBlock } from "@agentclientprotocol/sdk";
+import type { ContentBlock, SessionUpdate } from "@agentclientprotocol/sdk";
 import {
   parseArtifact,
   type ClientMessage,
@@ -15,13 +15,25 @@ import {
   type ConversationStatus,
   type ConversationSummary,
   type DurableTask,
+  type PageRead,
   type PendingApproval,
   type ServerMessage,
   type SourceSnapshot,
+  type TurnProgress,
 } from "@clip/shared";
 import type { AcpClient, AcpEvent, AcpOpenOptions, AcpSession } from "./acp.ts";
-import { decideApproval, draftCard } from "./approvals.ts";
+import {
+  approvalTaskId,
+  decideApproval,
+  draftCard,
+  editApproval,
+  EMPTY_TEXT,
+  loadApprovals,
+  recordRemoteBranch,
+} from "./approvals.ts";
 import { loadAcpAgent } from "./config.ts";
+import { repoRootFor, sessionFolder } from "./folder.ts";
+import { findCommand } from "./setup-check.ts";
 import { taskIdToUuid } from "./identity.ts";
 import {
   hasTerminalRecord,
@@ -30,6 +42,8 @@ import {
   removeTerminalRecord,
   terminalRecords,
 } from "./open-terminal.ts";
+import { pageRead, savedRead } from "./page-read.ts";
+import { PushPreviews } from "./push.ts";
 import type { TaskRuntime } from "./runtime.ts";
 import type { ClientSink } from "./sessions.ts";
 import { REVOKED_PAGE, type ClipStore, type ConversationRow } from "./store.ts";
@@ -43,6 +57,15 @@ const LATEST_LIMIT = 10;
 /** How often to look whether a terminal still has a session, while one does. */
 const TERMINAL_CHECK_MS = 3_000;
 const TITLE_CHARS = 120;
+/** The updates of an agent that say what a turn is doing. */
+const STEPS: Record<string, true> = {
+  agent_message_chunk: true,
+  agent_thought_chunk: true,
+  tool_call: true,
+  tool_call_update: true,
+  plan: true,
+  compaction_update: true,
+};
 const ACTIVE: Partial<Record<ConversationStatus, true>> = { starting: true, working: true, waiting: true };
 const RUNNING_ELSEWHERE = "Another session on this page is still running";
 const IN_TERMINAL = "This session is open in your terminal.";
@@ -60,12 +83,18 @@ interface Conversation {
   connecting?: { done: Promise<void>; abort: AbortController };
   /** From a message being accepted until the agent is done with it. */
   turn?: AbortController;
+  /** How the turn is going, and when its viewers were last told. */
+  progress?: TurnProgress & { sentAt: number };
   /** `transcript` holds a message the agent may not have, so nothing else does. */
   unsent?: boolean;
   /** Being opened in the terminal. */
   handingOver?: boolean;
   held?: string;
+  /** The turn was ended to deliver what the user said instead of allowing a call, so it is no stop. */
+  redirected?: boolean;
   model?: string;
+  /** What was last sent of the page. */
+  read?: PageRead;
   /** What the agent asks. The task's proposed decisions and drafts are added to each state. */
   requests: ConversationRequest[];
   /** Clients that get the items. */
@@ -95,6 +124,8 @@ export interface ConversationsOptions {
   runtime: TaskRuntime;
   acp: AcpClient;
   shellEnv: Record<string, string>;
+  /** Reads the login shell's PATH again, for an agent installed since the daemon started. */
+  relook?: () => void;
   /** Replaces the user's terminal app, for tests. */
   openTerminal?: (file: string) => Promise<void>;
   /** Shortens the wait between looks at the terminal, for tests. */
@@ -142,8 +173,14 @@ function earlierId(taskId: string): string {
 
 export class Conversations {
   private readonly live = new Map<string, Conversation>();
+  /**
+   * Why calls were rejected, by conversation and call ID. It outlasts the conversation in memory,
+   * whose history is loaded again from the agent.
+   */
+  private readonly refusals = new Map<string, Map<string, string>>();
   /** Drafts the user has decided whose outcome is not saved yet. */
   private readonly deciding = new Set<string>();
+  private readonly pushes: PushPreviews;
   /** Desktop clients, which are told about every conversation's state. */
   private readonly clients = new Set<ClientSink>();
   private readonly lists = new Map<ClientSink, ListWatches>();
@@ -160,6 +197,13 @@ export class Conversations {
   constructor(private readonly opts: ConversationsOptions) {
     this.store = opts.runtime.store;
     this.store.reconcileInterruptedConversations();
+    this.pushes = new PushPreviews(
+      opts.shellEnv,
+      (draft, tip) => recordRemoteBranch(opts.stateDir, draft.key, draft.id, tip),
+      (draft) => {
+        if (!this.lifetime.signal.aborted && draft.taskId) this.publishTask(draft.taskId);
+      },
+    );
     // A terminal outlives the daemon that opened it.
     this.inTerminal = new Set(terminalRecords(opts.stateDir));
     this.watchTerminals();
@@ -189,6 +233,7 @@ export class Conversations {
       // The terminal's script names the page.
       removeTerminalRecord(this.opts.stateDir, id);
       this.inTerminal.delete(id);
+      this.refusals.delete(id);
       const conversation = this.live.get(id);
       if (!conversation) continue;
       this.live.delete(id);
@@ -210,6 +255,16 @@ export class Conversations {
     for (const conversation of this.live.values()) {
       if (conversation.row.taskId === taskId) this.publish(conversation);
     }
+  }
+
+  /** Drafts were added or decided under this approval key. */
+  draftsChanged(key: string): void {
+    // Read now, so that where a push's remote branch stands is noted when it is drafted.
+    for (const draft of loadApprovals(this.opts.stateDir, key)) {
+      if (draft.status === "pending" && draft.kind === "git-push") this.pushes.get(draft);
+    }
+    const taskId = approvalTaskId(key);
+    if (taskId) this.publishTask(taskId);
   }
 
   /** An agent of this task was shown more, through `clip recall`. */
@@ -244,7 +299,7 @@ export class Conversations {
       case "conversation_start":
         return this.start(sink, msg);
       case "conversation_prompt":
-        return this.prompt(msg.conversationId, msg.prompt);
+        return this.prompt(msg.conversationId, msg.prompt, msg.rejects);
       case "conversation_open":
         return this.show(sink, msg.conversationId);
       case "conversation_leave": {
@@ -256,6 +311,8 @@ export class Conversations {
         return this.answer(msg);
       case "conversation_stop":
         return this.stop(msg.conversationId);
+      case "conversation_take_back":
+        return this.takeBack(sink, msg.conversationId);
       case "conversation_terminal":
         return this.terminal(msg.conversationId);
       case "conversation_list": {
@@ -278,14 +335,30 @@ export class Conversations {
     if (!task) throw new Error("That page is no longer known to Clip. Open Clip again on it.");
     if (this.store.revocations()([task.scopedKey])) throw new Error(REVOKED_PAGE);
     if (snapshot && !snapshot.artifact?.key) throw new Error("The captured page is incomplete. Open Clip again on it.");
+    // Refused before anything is kept, so that the window gets the text back.
+    const { command } = loadAcpAgent(this.opts.stateDir, AGENT);
+    if (!findCommand(command, this.opts.shellEnv, this.opts.relook)) {
+      throw new Error(`Clip can't find ${command}, so this wasn't sent. Choose Set Up Clip… in the menu bar.`);
+    }
 
-    this.opts.runtime.acceptSnapshot(task, snapshot ?? this.opts.runtime.snapshotOf(task));
+    // Accepting the page moves the task's sessions to its profile, so every refusal comes before it.
+    const { runtime, stateDir } = this.opts;
+    const capture = snapshot ?? runtime.snapshotOf(task);
+    const key = runtime.keyWith(task, capture);
+    const root = repoRootFor(stateDir, task, capture.artifact?.repo, key);
+    if (root !== undefined && fs.statSync(root, { throwIfNoEntry: false })?.isDirectory() !== true) {
+      throw new Error(`The checkout at ${root} is gone. Choose another folder for this page, then try again.`);
+    }
+    if (this.store.findRunningConversation(key) ?? this.store.findRunningConversation(task.scopedKey)) {
+      throw new Error(RUNNING_ELSEWHERE);
+    }
+
+    runtime.acceptSnapshot(task, capture);
     task.objective ??= prompt.slice(0, 240);
     this.store.upsertTask(task);
     for (const other of this.live.values()) {
       if (other.row.taskId === taskId) other.row.scopedKey = task.scopedKey;
     }
-    if (this.store.findRunningConversation(task.scopedKey)) throw new Error(RUNNING_ELSEWHERE);
 
     const now = Date.now();
     const conversation = this.add({
@@ -304,7 +377,7 @@ export class Conversations {
     this.attach(conversation, sink);
   }
 
-  private async prompt(id: string, prompt: string): Promise<void> {
+  private async prompt(id: string, prompt: string, rejects?: string): Promise<void> {
     const conversation = this.find(id);
     if (!conversation.turn) {
       try {
@@ -326,7 +399,17 @@ export class Conversations {
       }
     }
     conversation.held = conversation.held === undefined ? prompt : `${conversation.held}\n\n${prompt}`;
+    // Held first, so that the message is safe however the turn now ends.
+    if (rejects !== undefined) this.redirect(conversation, rejects);
     this.publish(conversation);
+  }
+
+  /** An approval answered or withdrawn meanwhile leaves the message to wait for the turn. */
+  private redirect(conversation: Conversation, requestId: string): void {
+    const { session, requests } = conversation;
+    if (!session || !requests.some((open) => open.id === requestId && open.kind === "approval")) return;
+    conversation.redirected = true;
+    void session.redirect(requestId);
   }
 
   private async show(sink: ClientSink, id: string): Promise<void> {
@@ -345,9 +428,14 @@ export class Conversations {
     // Gone: the client left again, or access was removed while the history was loading.
     if (!conversation.opening.delete(sink) || this.live.get(id) !== conversation) return;
     this.attach(conversation, sink);
+    // The remote may have moved since a waiting push was last read.
+    for (const draft of this.openDrafts(conversation.row.taskId)) {
+      if (draft.kind === "git-push") void this.pushes.read(draft);
+    }
   }
 
   private answer(msg: Extract<ConversationMessage, { type: "conversation_answer" }>): Promise<void> | void {
+    if (msg.optionId === undefined && !msg.values && !msg.decline) return this.keepText(msg);
     const conversation = this.live.get(msg.conversationId);
     const request = conversation?.requests.find((open) => open.id === msg.requestId);
     if (!request) return this.decide(msg);
@@ -356,12 +444,27 @@ export class Conversations {
     if (request.kind === "approval") {
       if (msg.optionId === undefined) throw new Error("Choose one of the options.");
       session.approve(request.id, msg.optionId);
+      if (request.options.some((option) => option.id === msg.optionId && option.kind.startsWith("allow"))) {
+        conversation!.transcript.allowed(request.id);
+      }
     } else if (msg.decline) {
       session.answer(request.id, null);
     } else {
       if (!msg.values) throw new Error("Fill in the form, or decline it.");
       session.answer(request.id, msg.values);
     }
+  }
+
+  /**
+   * The user changed a draft's text and has not decided. Never an error: the client would take it
+   * for the refusal of a message, and it still has the text.
+   */
+  private async keepText(msg: Extract<ConversationMessage, { type: "conversation_answer" }>): Promise<void> {
+    const row = this.live.get(msg.conversationId)?.row ?? this.store.getConversation(msg.conversationId);
+    const draft = row && this.openDrafts(row.taskId).find((open) => open.id === msg.requestId);
+    if (!draft) return;
+    await editApproval(this.opts.stateDir, draft.key, draft.id, msg.text!);
+    if (!this.lifetime.signal.aborted) this.publishTask(row.taskId);
   }
 
   /** The user's verdict on a proposal or draft. It is the task's, so no agent process is needed. */
@@ -377,7 +480,11 @@ export class Conversations {
       throw new Error(NOT_OPEN);
     }
     if (!decline && optionId !== "accept") throw new Error("Choose one of the options.");
-    if (draft) return this.decideDraft(conversationId, row.taskId, draft, decline ? "reject" : "approve");
+    if (draft) {
+      const text = draftCard(draft).editable && !decline ? msg.text : undefined;
+      if (text !== undefined && !text.trim()) throw new Error(EMPTY_TEXT);
+      return this.decideDraft(conversationId, row.taskId, draft, decline ? "reject" : "approve", text);
+    }
     runtime.decideDecision(row.taskId, requestId, decline ? "reject" : "accept");
     this.publishTask(row.taskId);
   }
@@ -396,6 +503,7 @@ export class Conversations {
     taskId: string,
     draft: PendingApproval,
     verdict: "approve" | "reject",
+    text?: string,
   ): Promise<void> {
     const { stateDir, runtime, shellEnv: env } = this.opts;
     const { action, text: body, note } = draftCard(draft);
@@ -409,21 +517,35 @@ export class Conversations {
     try {
       if (verdict === "approve") say(`${push ? "Pushing" : "Posting"}${what}…`);
       this.publishTask(taskId);
-      const decided = await decideApproval(stateDir, draft.key, draft.id, verdict, { env });
+      const decided = await decideApproval(stateDir, draft.key, draft.id, verdict, { env, body: text });
       // Sending may take long enough for the daemon to have stopped.
       if (this.lifetime.signal.aborted) return;
-      const { status, result, error } = decided.find((item) => item.id === draft.id)!;
+      const { status, result, error, edited, payload } = decided.find((item) => item.id === draft.id)!;
       if (status === "approved") say(push ? `Pushed${what}` : result!);
       if (status === "failed") {
         const reason = unsentReason(error!);
-        say(`Not ${push ? "pushed" : "posted"}${what}: ${reason}`);
+        // The card is gone, and with it the only place the user's own words were shown.
+        const lost = edited ? `\n\nYour text:\n${payload.body}` : "";
+        say(`Not ${push ? "pushed" : "posted"}${what}: ${reason}${lost}`);
         runtime.announceUnsent(taskId, draft, reason);
       }
       runtime.announceApprovals(draft.key);
     } finally {
       this.deciding.delete(draft.id);
+      this.pushes.forget(draft.id);
       if (!this.lifetime.signal.aborted) this.publishTask(taskId);
     }
+  }
+
+  /** Hands the held message back to the client that asked, unless the turn already sent it. */
+  private takeBack(sink: ClientSink, id: string): void {
+    const conversation = this.live.get(id);
+    const held = conversation?.held;
+    if (conversation && held !== undefined) {
+      conversation.held = undefined;
+      this.publish(conversation);
+    }
+    sink({ type: "conversation_taken_back", conversationId: id, held });
   }
 
   private async stop(id: string): Promise<void> {
@@ -431,6 +553,7 @@ export class Conversations {
     if (!conversation?.turn) return;
     conversation.held = undefined;
     conversation.turn.abort();
+    conversation.transcript.interrupt();
     // Ends a process that has not answered yet; the next message waits until it is gone.
     conversation.connecting?.abort.abort();
     this.publish(conversation);
@@ -509,11 +632,13 @@ export class Conversations {
   private startTurn(conversation: Conversation, prompt: string, snapshot?: SourceSnapshot): void {
     const turn = new AbortController();
     conversation.turn = turn;
+    conversation.redirected = false;
     const { row } = conversation;
     row.turns += 1;
     row.error = undefined;
     row.status = conversation.session ? "working" : "starting";
     row.turnStartedAt = row.lastActiveAt = Date.now();
+    conversation.progress = { startedAt: row.turnStartedAt, activeAt: row.turnStartedAt, sentAt: 0 };
     // A history still to be loaded has to come before the new message.
     const added = conversation.session !== undefined || row.sessionId === undefined;
     if (added) this.push(conversation, conversation.transcript.addMessage(prompt));
@@ -530,13 +655,17 @@ export class Conversations {
   ): Promise<void> {
     const { row } = conversation;
     const previousHash = row.contextHash;
+    const previousRead = conversation.read;
     let sentHash: string | undefined;
     let status: ConversationStatus = "idle";
     let failure: string | undefined;
     let note: string | undefined;
     let handed = false;
     try {
-      const { workspace, keepContext } = await untilAborted(this.prepare(conversation, snapshot, signal), signal);
+      const { workspace, capture, keepContext } = await untilAborted(
+        this.prepare(conversation, snapshot, signal),
+        signal,
+      );
       if (workspace.note) {
         this.push(conversation, conversation.transcript.setNote("clip-folder", workspace.note));
       }
@@ -554,6 +683,7 @@ export class Conversations {
       // Sent with the first message, after compaction, and when the page has changed since.
       if (row.contextHash === undefined || (!keepContext && workspace.context.hash !== row.contextHash)) {
         sentHash = row.contextHash = workspace.context.hash;
+        conversation.read = pageRead(this.opts.stateDir, row.taskId, capture);
         const text = wrapContext(workspace.context.text);
         content.unshift(
           session.takesContext
@@ -578,7 +708,10 @@ export class Conversations {
         status = "failed";
         failure = userMessage(error);
         // Not known to have arrived, unless compaction has cleared it in the meantime.
-        if (sentHash !== undefined && row.contextHash === sentHash) row.contextHash = previousHash;
+        if (sentHash !== undefined && row.contextHash === sentHash) {
+          row.contextHash = previousHash;
+          conversation.read = previousRead;
+        }
       }
     }
     if (this.lifetime.signal.aborted || this.live.get(row.id) !== conversation) return;
@@ -587,12 +720,14 @@ export class Conversations {
     if (!handed) conversation.unsent = true;
     if (!added) this.push(conversation, conversation.transcript.addMessage(prompt));
     this.push(conversation, conversation.transcript.endTurn());
-    if (status === "stopped") note = "Stopped";
+    // Said instead, a message takes the place of the note, unless it was taken back since.
+    if (status === "stopped" && (signal.aborted || !conversation.redirected || held === undefined)) note = "Stopped";
     // The held message starts a turn at once, which would clear the error unseen.
     if (status === "failed" && held !== undefined) note = failure;
     if (note) this.push(conversation, conversation.transcript.setNote(`clip-turn-${row.turns}`, note));
 
     conversation.turn = undefined;
+    conversation.progress = undefined;
     conversation.requests = [];
     row.status = status;
     row.error = failure;
@@ -610,7 +745,7 @@ export class Conversations {
     conversation: Conversation,
     snapshot: SourceSnapshot | undefined,
     signal: AbortSignal,
-  ): Promise<{ workspace: Workspace; keepContext: boolean }> {
+  ): Promise<{ workspace: Workspace; capture: SourceSnapshot; keepContext: boolean }> {
     const { row } = conversation;
     const { runtime, stateDir, shellEnv } = this.opts;
     const task = this.store.getTask(row.taskId);
@@ -633,7 +768,7 @@ export class Conversations {
     row.cwd = workspace.cwd;
     row.sources = [...new Set([...row.sources, ...workspace.context.sources])];
     this.store.upsertConversation(row);
-    return { workspace, keepContext };
+    return { workspace, capture, keepContext };
   }
 
   // ---- Sessions ----
@@ -702,7 +837,7 @@ export class Conversations {
       };
       session = await this.opts.acp.start(options);
     } else {
-      const history = new Transcript();
+      const history = new Transcript(this.refusalsOf(row.id));
       session = await this.opts.acp.load(row.sessionId, {
         agent,
         cwd,
@@ -740,6 +875,7 @@ export class Conversations {
         const { update } = event;
         if (event.replay) {
           history.apply(update);
+          this.heard(conversation);
           return;
         }
         // Clip has added the prompt itself; what an agent sends this way live are its own notices.
@@ -750,19 +886,33 @@ export class Conversations {
           this.store.upsertConversation(row);
         }
         this.push(conversation, conversation.transcript.apply(update));
+        this.heard(conversation, update);
         return;
       }
       case "approval": {
-        const input = event.toolCall.rawInput as { command?: unknown } | undefined;
-        const command = typeof input?.command === "string" ? input.command : undefined;
+        const input = event.toolCall.rawInput as { command?: unknown; code?: unknown; path?: unknown } | undefined;
+        // A shell command, or the code of a tool that runs some.
+        const command = [input?.command, input?.code].find((value) => typeof value === "string");
+        const file = typeof input?.path === "string" ? input.path : undefined;
         conversation.requests.push({
           id: event.requestId,
           kind: "approval",
-          title: event.toolCall.title || command || "Permission needed",
+          title: event.toolCall.title || command || file || "Permission needed",
           command,
+          reason: event.reason,
           options: event.options.map((option) => ({ id: option.optionId, name: option.name, kind: option.kind })),
         });
+        conversation.transcript.asked(event.requestId, event.toolCall.toolCallId);
+        this.heard(conversation);
         this.requestsChanged(conversation);
+        return;
+      }
+      case "refused": {
+        const { toolCall, reason } = event;
+        this.refusalsOf(row.id).set(toolCall.toolCallId, reason);
+        const update = { ...toolCall, sessionUpdate: "tool_call_update" as const };
+        this.push(conversation, conversation.transcript.apply(update));
+        this.heard(conversation, update);
         return;
       }
       case "question":
@@ -772,10 +922,13 @@ export class Conversations {
           message: event.message,
           fields: event.fields,
         });
+        this.heard(conversation);
         this.requestsChanged(conversation);
         return;
       case "request_closed":
         conversation.requests = conversation.requests.filter((open) => open.id !== event.requestId);
+        // Silence counts from the answer, not from when the question was asked.
+        this.heard(conversation);
         this.requestsChanged(conversation);
         return;
       case "model":
@@ -783,6 +936,31 @@ export class Conversations {
         this.publish(conversation);
         return;
       // "exited": the session starts a new process for the next prompt.
+    }
+  }
+
+  /**
+   * The agent said something during a turn: `update` may move the step that is under way. Viewers
+   * are told at once of a new step, and otherwise once a second, which is all that shows.
+   */
+  private heard(conversation: Conversation, update?: SessionUpdate): void {
+    const { progress } = conversation;
+    if (!progress) return;
+    let { step } = progress;
+    if (update && STEPS[update.sessionUpdate]) {
+      step =
+        update.sessionUpdate === "compaction_update" && update.status === "in_progress"
+          ? "Compacting context"
+          : (conversation.transcript.step ?? "Working");
+    }
+    const moved = step !== progress.step;
+    progress.step = step;
+    progress.activeAt = Date.now();
+    if (conversation.viewers.size === 0 || (!moved && progress.activeAt - progress.sentAt < 1000)) return;
+    progress.sentAt = progress.activeAt;
+    const { startedAt, activeAt } = progress;
+    for (const viewer of conversation.viewers) {
+      viewer({ type: "conversation_progress", conversationId: conversation.row.id, progress: { startedAt, step, activeAt } });
     }
   }
 
@@ -804,10 +982,26 @@ export class Conversations {
 
   // ---- Conversations in memory ----
 
+  private refusalsOf(id: string): Map<string, string> {
+    let refused = this.refusals.get(id);
+    if (!refused) this.refusals.set(id, (refused = new Map()));
+    return refused;
+  }
+
   private add(row: ConversationRow): Conversation {
+    // Of a session from before this run of the daemon, only the saved copy is known.
+    const task = this.store.getTask(row.taskId);
+    const read: PageRead | undefined =
+      row.contextHash === undefined
+        ? undefined
+        : (savedRead(this.opts.stateDir, row.taskId) ??
+          (task?.returnUrl
+            ? { state: "url-only", url: task.returnUrl, readAt: row.lastActiveAt }
+            : { state: "nothing", readAt: row.lastActiveAt }));
     const conversation: Conversation = {
       row,
-      transcript: new Transcript(),
+      transcript: new Transcript(this.refusalsOf(row.id)),
+      read,
       requests: [],
       viewers: new Set(),
       opening: new Set(),
@@ -861,17 +1055,33 @@ export class Conversations {
     return { type: "conversation_opened", state: this.state(conversation), items };
   }
 
-  private state({ row, model, held, requests }: Conversation): ConversationState {
-    const { id: conversationId, taskId, title, agent, status, error } = row;
+  private state({ row, model, held, requests, read, progress }: Conversation): ConversationState {
+    const { id: conversationId, taskId, title, agent, status, error, cwd } = row;
+    const folder = cwd === undefined ? undefined : sessionFolder(this.opts.stateDir, cwd);
     const { runtime } = this.opts;
     const added = [
       // One at a time, oldest first: nothing waits for them, so they must not bury the conversation.
-      ...this.openDrafts(taskId).slice(0, 1).map(draftCard),
+      ...this.openDrafts(taskId)
+        .slice(0, 1)
+        .map((draft) => draftCard(draft, draft.kind === "git-push" ? this.pushes.get(draft) : undefined)),
       ...runtime
         .proposedDecisions(taskId)
         .map(({ id, text, rationale }): ConversationRequest => ({ id, kind: "decision", text, rationale })),
     ];
-    return { conversationId, taskId, title, agent, model, status, error, held, requests: [...requests, ...added] };
+    return {
+      conversationId,
+      taskId,
+      title,
+      agent,
+      model,
+      status,
+      error,
+      held,
+      read,
+      folder,
+      requests: [...requests, ...added],
+      progress: progress && { startedAt: progress.startedAt, step: progress.step, activeAt: progress.activeAt },
+    };
   }
 
   private push(conversation: Conversation, changes: ConversationItemChange[]): void {
