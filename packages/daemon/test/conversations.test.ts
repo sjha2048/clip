@@ -1367,12 +1367,32 @@ describe("conversations", () => {
     expect(log("prompt")).toHaveLength(1);
   });
 
+  test("a start without its agent is refused and keeps nothing, so the window keeps the text", async () => {
+    const world = await setup({ command: "/nonexistent/agent" });
+    const { start, configure, log } = world;
+    const window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    const id = crypto.randomUUID();
+    const message = { type: "conversation_start", conversationId: id, taskId: task.taskId, prompt: "hello" } as const;
+    expect(await window.refused(message)).toBe(
+      "Clip can't find /nonexistent/agent, so this wasn't sent. Choose Set Up Clip… in the menu bar.",
+    );
+    expect(world.daemon.runtime.store.getConversation(id)).toBeNull();
+    expect((await window.list(task.taskId)).page).toEqual([]);
+
+    configure(process.execPath);
+    const from = window.messages.length;
+    window.send(message);
+    await window.reaches(id, from, "idle");
+    expect(log("new")).toHaveLength(1);
+  });
+
   test("a start that fails is tried again by the next message", async () => {
-    const { start, configure, log } = await setup({ command: "/nonexistent/agent" });
+    const { start, configure, log } = await setup({ command: "/usr/bin/false" });
     const window = await start();
     const { task } = await window.page(NOTION, "Launch plan", "body");
     const id = await window.start(task.taskId, "hello", "failed");
-    expect(window.states.get(id)!.error).toBe("Agent command not found: /nonexistent/agent");
+    expect(window.states.get(id)!.error).toBe("Agent omp exited with code 1");
 
     configure(process.execPath);
     await window.prompt(id, "try again");

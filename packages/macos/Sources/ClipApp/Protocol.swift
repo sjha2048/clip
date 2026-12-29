@@ -89,6 +89,17 @@ struct EffectiveChoiceInfo: Decodable, Sendable {
     let selector: String
 }
 
+/// What the daemon found out for the setup screen.
+struct SetupCheck: Decodable, Sendable {
+    let command: String
+    /// "ready", "missing" or "broken"; anything else reads as broken.
+    let status: String
+    let error: String?
+    /// Nil when it could not be read.
+    let providers: [String]?
+    let companion: Bool?
+}
+
 /// The harness and model of the Chrome side panel's sessions.
 struct ModelStateInfo: Decodable, Sendable {
     let approvedProviders: [ApprovedProviderInfo]
@@ -199,6 +210,7 @@ enum ClientMessage: Sendable {
     /// Without a task: what is going on anywhere, for the menu bar.
     case conversationList(taskId: String?)
     case conversationTerminal(conversationId: String)
+    case setupCheck
 }
 
 extension ClientMessage: Encodable {
@@ -285,6 +297,8 @@ extension ClientMessage: Encodable {
         case let .conversationTerminal(conversationId):
             try c.encode("conversation_terminal", forKey: .type)
             try c.encode(conversationId, forKey: .conversationId)
+        case .setupCheck:
+            try c.encode("setup_check", forKey: .type)
         }
     }
 }
@@ -310,6 +324,7 @@ enum ServerMessage: Sendable {
     case conversationProgress(conversationId: String, progress: TurnProgress)
     case conversationList(taskId: String?, page: [ConversationSummary], elsewhere: [ConversationSummary])
     case taskFolder(FolderReply)
+    case setupCheck(SetupCheck)
     /// Traffic meant for other clients.
     case other
 }
@@ -317,7 +332,7 @@ enum ServerMessage: Sendable {
 extension ServerMessage: Decodable {
     private enum Key: String, CodingKey {
         case type, result, taskId, status, notification, state, items, conversationId, changes, page, elsewhere
-        case held, progress
+        case held, progress, check
     }
 
     init(from decoder: Decoder) throws {
@@ -358,6 +373,8 @@ extension ServerMessage: Decodable {
                 taskId: try c.decodeIfPresent(String.self, forKey: .taskId),
                 page: try c.decode([ConversationSummary].self, forKey: .page),
                 elsewhere: try c.decode([ConversationSummary].self, forKey: .elsewhere))
+        case "setup_check":
+            self = .setupCheck(try c.decode(SetupCheck.self, forKey: .check))
         default:
             self = .other
         }

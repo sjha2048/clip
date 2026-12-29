@@ -51,6 +51,8 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
     /// The clock the list's ages are told by.
     var now: () -> Date = Date.init
     var onBackgroundFailure: (_ message: String, _ taskId: String) -> Void = { _, _ in }
+    /// The window was hidden while a session was running.
+    var onHideWhileRunning: () -> Void = {}
     /// The user stopped a turn, which then needs no notification.
     var onStop: (_ conversationId: String) -> Void = { _ in }
     /// A conversation is on screen, so its finished sign can clear.
@@ -393,6 +395,9 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         guard isShown else { return }
         // A pinned window can be hidden while the keyboard is already elsewhere; it stays there.
         let restores = restoreFocus && (!pinned || panel.isKeyWindow)
+        if isRunning || !unconfirmed.isEmpty || (pageSessions + elsewhere).contains(where: \.status.isRunning) {
+            onHideWhileRunning()
+        }
         remember()
         stashDraft()
         current.queued = false
@@ -1512,7 +1517,7 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
                 render()
             }
 
-        case .menuStatus, .notification, .modelState, .other:
+        case .menuStatus, .notification, .modelState, .setupCheck, .other:
             break
         }
     }

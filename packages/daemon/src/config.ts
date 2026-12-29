@@ -222,6 +222,16 @@ export function resolveShellEnv(): Record<string, string> {
 }
 
 
+/** Reads the login shell again: a program installed since then may be in a new folder on its PATH. */
+export function refreshShellPath(env: Record<string, string>): void {
+  cachedShellEnv = null;
+  const fresh = resolveShellEnv().PATH ?? "";
+  // Added to what was there, so that a shell that fails to answer loses nothing.
+  env.PATH = [...new Set([...fresh.split(path.delimiter), ...(env.PATH ?? "").split(path.delimiter)])]
+    .filter(Boolean)
+    .join(path.delimiter);
+}
+
 /** Persist the saved harness/model choice without touching unrelated config keys. */
 export function writeModelChoice(
   stateDir: string,

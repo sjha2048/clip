@@ -3,7 +3,7 @@ import type { Socket } from "bun";
 import { isClientMessage, type ClientMessage, type ServerMessage } from "@clip/shared";
 import { AcpClient } from "./acp.ts";
 import { loadApprovals } from "./approvals.ts";
-import { resolveShellEnv } from "./config.ts";
+import { refreshShellPath, resolveShellEnv } from "./config.ts";
 import { Conversations } from "./conversations.ts";
 import { folderReply } from "./folder.ts";
 import { refreshHostLauncher } from "./install-host.ts";
@@ -14,6 +14,7 @@ import { ensureDir, getStateDir, pidPath, socketPath } from "./paths.ts";
 import { listLocalRepos } from "./repo-match.ts";
 import { TaskRuntime } from "./runtime.ts";
 import { SessionManager, type ClientSink } from "./sessions.ts";
+import { checkSetup } from "./setup-check.ts";
 import { listWorkstreams } from "./workstreams.ts";
 import pkg from "../package.json" with { type: "json" };
 
@@ -139,6 +140,7 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<StartD
   fs.writeFileSync(pidFile, `${process.pid}\n`, { mode: 0o600 });
 
   const env = opts.shellEnv ?? resolveShellEnv();
+  const relook = opts.shellEnv ? undefined : () => refreshShellPath(env);
   const manager = new SessionManager(stateDir, opts.modelLaunch, env);
   refreshHostLauncher(stateDir);
   const modelState = new ModelStateController(stateDir, env);
@@ -150,6 +152,7 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<StartD
     runtime,
     acp,
     shellEnv: env,
+    relook,
     openTerminal: opts.openTerminal,
     terminalCheckMs: opts.terminalCheckMs,
   });
@@ -280,6 +283,12 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<StartD
           }
           return { type: "menu_status", status: runtime.getMenuStatus() };
         });
+        break;
+      case "setup_check":
+        void respond(sink, {}, async () => ({
+          type: "setup_check",
+          check: await checkSetup({ stateDir, env, relook, companion: runtime.companions.connected }),
+        }));
         break;
       case "companion_hello":
         runtime.companions.register(sink, msg.profile);

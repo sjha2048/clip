@@ -33,6 +33,7 @@ import {
 } from "./approvals.ts";
 import { loadAcpAgent } from "./config.ts";
 import { repoRootFor, sessionFolder } from "./folder.ts";
+import { findCommand } from "./setup-check.ts";
 import { taskIdToUuid } from "./identity.ts";
 import {
   hasTerminalRecord,
@@ -123,6 +124,8 @@ export interface ConversationsOptions {
   runtime: TaskRuntime;
   acp: AcpClient;
   shellEnv: Record<string, string>;
+  /** Reads the login shell's PATH again, for an agent installed since the daemon started. */
+  relook?: () => void;
   /** Replaces the user's terminal app, for tests. */
   openTerminal?: (file: string) => Promise<void>;
   /** Shortens the wait between looks at the terminal, for tests. */
@@ -332,6 +335,11 @@ export class Conversations {
     if (!task) throw new Error("That page is no longer known to Clip. Open Clip again on it.");
     if (this.store.revocations()([task.scopedKey])) throw new Error(REVOKED_PAGE);
     if (snapshot && !snapshot.artifact?.key) throw new Error("The captured page is incomplete. Open Clip again on it.");
+    // Refused before anything is kept, so that the window gets the text back.
+    const { command } = loadAcpAgent(this.opts.stateDir, AGENT);
+    if (!findCommand(command, this.opts.shellEnv, this.opts.relook)) {
+      throw new Error(`Clip can't find ${command}, so this wasn't sent. Choose Set Up Clip… in the menu bar.`);
+    }
 
     const capture = snapshot ?? this.opts.runtime.snapshotOf(task);
     this.opts.runtime.acceptSnapshot(task, capture);

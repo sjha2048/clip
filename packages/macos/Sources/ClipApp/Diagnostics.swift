@@ -718,7 +718,7 @@ final class DiagnosticsController: NSObject, NSWindowDelegate {
         let status: String
         switch shortcutStatus {
         case .registered: status = "registered"
-        case .conflict(let reason): status = "not registered: \(reason)"
+        case .failed(let reason): status = "not registered: \(reason)"
         }
         let browsers = Diagnostics.installedBrowsers()
         let open = sessions.open

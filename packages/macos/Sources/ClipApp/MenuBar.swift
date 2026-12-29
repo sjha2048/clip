@@ -26,6 +26,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     var onOpenTask: (TaskReference) -> Void = { _ in }
     var onSettings: () -> Void = {}
     var onDiagnostics: () -> Void = {}
+    var onSetup: () -> Void = {}
     var onWillOpen: () -> Void = {}
     var hotKeyDescription: () -> (shortcut: String, problem: String?) = { ("", nil) }
 
@@ -109,6 +110,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             warning.image = NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: "Warning")
             menu.addItem(warning)
         }
+        menu.addItem(ClosureMenuItem("Set Up Clip…") { [weak self] in self?.onSetup() })
         menu.addItem(ClosureMenuItem("Settings…") { [weak self] in self?.onSettings() })
         menu.addItem(ClosureMenuItem("Copy Diagnostics…") { [weak self] in self?.onDiagnostics() })
         if !connected {

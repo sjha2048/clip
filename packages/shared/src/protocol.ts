@@ -230,6 +230,20 @@ export interface SessionInfo {
   createdAt: number;
 }
 
+/** What the Mac app's setup screen needs to know, found without a model request. */
+export interface SetupCheck {
+  /** The command the window runs, from config.json or the default. */
+  command: string;
+  /** `missing`: not on the PATH the daemon uses. `broken`: found, but it did not start. */
+  status: "ready" | "missing" | "broken";
+  /** Why it did not start. */
+  error?: string;
+  /** Model providers the agent has credentials for, when that could be read. Empty means none. */
+  providers?: string[];
+  /** A browser companion is connected. */
+  companion: boolean;
+}
+
 export type ClientMessage =
   | {
       type: "attach";
@@ -520,6 +534,9 @@ export type ClientMessage =
       conversationId: string;
     }
   | {
+      type: "setup_check";
+    }
+  | {
       type: "ping";
     };
 
@@ -610,6 +627,10 @@ export type ServerMessage =
   | {
       type: "menu_status";
       status: MenuStatus;
+    }
+  | {
+      type: "setup_check";
+      check: SetupCheck;
     }
   | {
       type: "task_detail";
@@ -899,6 +920,7 @@ export function isClientMessage(value: unknown): value is ClientMessage {
     case "harnesses":
     case "repos":
     case "workstreams":
+    case "setup_check":
     case "ping":
       return true;
     default:
@@ -958,6 +980,8 @@ export function isServerMessage(value: unknown): value is ServerMessage {
       return typeof v.conversationId === "string" && typeof v.progress === "object" && v.progress !== null;
     case "conversation_list":
       return Array.isArray(v.page) && Array.isArray(v.elsewhere);
+    case "setup_check":
+      return typeof v.check === "object" && v.check !== null;
     case "error":
       return typeof v.message === "string";
     case "pong":

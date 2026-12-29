@@ -92,7 +92,11 @@ struct RenderStates {
             let hotKey = HotKeyController {}
             let settings = SettingsController(hotKey: hotKey)
             settings.updateModelState(Self.modelStateFixture())
-            write(settings.snapshotView(), background: .windowBackgroundColor, margin: 0, "settings-\(appearance.0)")
+            for (tab, name) in ["general", "browser", "side-panel"].enumerated() {
+                write(
+                    settings.snapshotView(tab: tab), background: .windowBackgroundColor, margin: 0,
+                    "settings-\(name)-\(appearance.0)")
+            }
             let diagnostics = DiagnosticsController()
             write(
                 diagnostics.snapshotView(Self.diagnosticsFixture()),
@@ -108,6 +112,10 @@ struct RenderStates {
             write(
                 Self.menuBarPreview(waitingAndFinished), background: .windowBackgroundColor, margin: 8,
                 "menubar-finished-waiting-\(appearance.0)")
+            for (name, render) in Self.setupScenes() {
+                let view = render(SetupController(hotKey: hotKey, settings: settings))
+                write(view, background: .windowBackgroundColor, margin: 0, "setup-\(name)-\(appearance.0)")
+            }
         }
         NSApp.appearance = nil
 
@@ -125,6 +133,41 @@ struct RenderStates {
                     suffix: "-\(percent)-\(appearance.rawValue)")
             }
         }
+    }
+
+    // MARK: - Setup
+
+    private static func setupScenes() -> [(String, (SetupController) -> NSView)] {
+        func checked(
+            _ status: String, providers: [String]? = nil, companion: Bool = false, error: String? = nil
+        ) -> SetupController.Agent {
+            .checked(SetupCheck(
+                command: "omp", status: status, error: error, providers: providers, companion: companion))
+        }
+        return [
+            ("01-checking", { $0.snapshotView(agent: .checking, extensionSetUp: false) }),
+            ("02-all-good", {
+                $0.snapshotView(
+                    agent: checked("ready", providers: ["anthropic", "openai-codex"], companion: true),
+                    extensionSetUp: true, keysArrived: true, doubleShift: true, doubleArrived: true)
+            }),
+            ("03-omp-missing-no-press", {
+                $0.snapshotView(agent: checked("missing"), extensionSetUp: false, overdue: true)
+            }),
+            ("04-signed-out", {
+                $0.snapshotView(
+                    agent: checked("ready", providers: []), extensionSetUp: true, keysArrived: true,
+                    doubleShift: true)
+            }),
+            ("05-omp-broken", {
+                $0.snapshotView(
+                    agent: checked("broken", error: "dyld: Library not loaded: /opt/homebrew/lib/libssl.3.dylib"),
+                    extensionSetUp: false)
+            }),
+            ("06-unreachable", {
+                $0.snapshotView(agent: .unreachable("Clip isn't responding. Try again."), extensionSetUp: false)
+            }),
+        ]
     }
 
     // MARK: - Conversation window
@@ -889,6 +932,14 @@ struct RenderStates {
                         ["text": "+2 more"],
                     ]],
                     ["id": "n1", "kind": "note", "text": "Stopped"],
+                ])
+            }),
+            ("31-omp-missing-send", { scene in
+                scene.bind()
+                scene.send("fix the Tab bug in the picker")
+                scene.deliver([
+                    "type": "error", "conversationId": scene.daemon.conversationId,
+                    "message": "Clip can't find omp, so this wasn't sent. Choose Set Up Clip… in the menu bar.",
                 ])
             }),
             ("30-command-refused", { scene in

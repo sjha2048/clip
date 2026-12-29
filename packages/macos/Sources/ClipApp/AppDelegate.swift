@@ -12,6 +12,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var hotKey: HotKeyController?
     private var settings: SettingsController?
     private var diagnostics: DiagnosticsController?
+    private var setup: SetupController?
     private var benchmark: WarmBenchmark?
 
     init(benchmarkIterations: Int?) {
@@ -60,6 +61,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let hotKey = HotKeyController { [weak self] in self?.window.toggle() }
         hotKey.register(hotKey.shortcut)
+        hotKey.setDoubleShift(hotKey.doubleShift)
         self.hotKey = hotKey
 
         let settings = SettingsController(hotKey: hotKey)
@@ -67,6 +69,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         settings.onStyleChanged = { [weak window] in window?.applyStyleChange() }
         window.onStyleChanged = { [weak settings] in settings?.styleChanged() }
         self.settings = settings
+
+        let setup = SetupController(hotKey: hotKey, settings: settings)
+        setup.daemon = daemon
+        setup.onSettings = { [weak settings] in settings?.show() }
+        settings.onSetup = { [weak setup] in setup?.show() }
+        self.setup = setup
 
         let menuBar = MenuBarController()
         menuBar.onOpenPanel = { [weak self] in self?.window.present() }
@@ -80,10 +88,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 shortcut: hotKey.shortcut.display, shortcutStatus: hotKey.status,
                 sessions: self.menuBar?.sessionCounts ?? (open: 0, waiting: 0))
         }
+        menuBar.onSetup = { [weak setup] in setup?.show() }
         menuBar.onWillOpen = { [weak self] in self?.refreshMenu() }
         menuBar.hotKeyDescription = { [weak hotKey] in
             guard let hotKey else { return ("", nil) }
-            if case .conflict(let reason) = hotKey.status { return (hotKey.shortcut.display, reason) }
+            if case .failed(let reason) = hotKey.status { return (hotKey.shortcut.display, reason) }
             return (hotKey.shortcut.display, nil)
         }
         menuBar.setFinishedUnseen(monitor.finishedUnseenCount)
@@ -94,11 +103,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let notifier = Notifier()
         notifier.onOpen = { [weak self] task, notificationId in self?.open(task, notificationId: notificationId) }
         self.notifier = notifier
+        window.onHideWhileRunning = { [weak notifier] in notifier?.requestPermission() }
 
         settings.repairCompanionIfMoved()
         if !UserDefaults.standard.bool(forKey: "didShowSetup") {
             UserDefaults.standard.set(true, forKey: "didShowSetup")
-            settings.show()
+            setup.show()
         }
 
         // Connects (starting the daemon) up front, then keeps the menu and notifications current.
@@ -148,6 +158,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             refreshMenu()
         case .modelState(let state):
             settings?.updateModelState(state)
+        case .setupCheck(let check):
+            setup?.update(check)
         case let .error(error) where error.invocationId == nil && error.conversationId == nil && error.taskId == nil:
             settings?.choiceRejected(error.message)
         case let .error(error) where error.message == ConversationMessage.removed:

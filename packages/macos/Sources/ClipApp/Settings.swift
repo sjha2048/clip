@@ -11,11 +11,15 @@ final class SettingsController: NSObject, NSWindowDelegate {
     private let hotKey: HotKeyController
     var onShortcutChanged: () -> Void = {}
     var onStyleChanged: () -> Void = {}
+    var onSetup: () -> Void = {}
 
     private var window: NSWindow?
+    private var tabs: NSSegmentedControl!
+    /// One column for each tab.
+    private var pages: [NSStackView] = []
     private var recorder: Any?
     private let shortcutLabel = Views.label(13, weight: .semibold)
-    private let shortcutStatus = Views.wrapping(12, color: .labelColor, lines: 3)
+    private let shortcutCheck: ShortcutCheck
     private let companionStatus = Views.wrapping(12, color: .secondaryLabelColor, lines: 4)
     private var recordButton: ActionButton!
     private var resetButton: ActionButton!
@@ -44,12 +48,17 @@ final class SettingsController: NSObject, NSWindowDelegate {
 
     init(hotKey: HotKeyController) {
         self.hotKey = hotKey
+        shortcutCheck = ShortcutCheck(hotKey: hotKey, width: 420)
         super.init()
+        shortcutCheck.onResize = { [weak self] in
+            if let self, let window = self.window { self.fit(window) }
+        }
     }
 
     func show() {
         let window = window ?? makeWindow()
         self.window = window
+        if !window.isVisible { shortcutCheck.reset() }
         refresh()
         NSApp.activate()
         window.makeKeyAndOrderFront(nil)
@@ -64,8 +73,22 @@ final class SettingsController: NSObject, NSWindowDelegate {
         installCompanion()
     }
 
+    func windowDidBecomeKey(_ notification: Notification) {
+        armShortcutCheck()
+    }
+
+    /// The check takes the next press of the shortcut, so only while it is on screen.
+    private func armShortcutCheck() {
+        if tabs.selectedSegment == 0 { shortcutCheck.arm() } else { shortcutCheck.disarm() }
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        shortcutCheck.disarm()
+    }
+
     func windowWillClose(_ notification: Notification) {
         stopRecording()
+        shortcutCheck.disarm()
     }
 
     private func makeWindow() -> NSWindow {
@@ -88,14 +111,23 @@ final class SettingsController: NSObject, NSWindowDelegate {
             }
         }
 
-        // One stack per section, so a hidden status line never changes the gap between sections.
-        let column = Views.column(spacing: 24)
-        column.translatesAutoresizingMaskIntoConstraints = false
         let width: CGFloat = 420
-        var section = column
+        let content = Views.column(spacing: 20)
+        content.translatesAutoresizingMaskIntoConstraints = false
+        tabs = NSSegmentedControl(
+            labels: ["General", "Browser", "Side Panel"], trackingMode: .selectOne, target: self,
+            action: #selector(tabChanged))
+        tabs.setAccessibilityLabel("Settings")
+        Views.add(tabs, to: content, width: width)
+        // One stack per section, so a hidden status line never changes the gap between sections.
+        var section = content
+        func page() {
+            pages.append(Views.column(spacing: 24))
+            content.addArrangedSubview(pages[pages.count - 1])
+        }
         func heading(_ text: String) {
             section = Views.column(spacing: 8)
-            column.addArrangedSubview(section)
+            pages[pages.count - 1].addArrangedSubview(section)
             let label = Views.label(13, weight: .semibold)
             label.stringValue = text
             section.addArrangedSubview(label)
@@ -105,9 +137,11 @@ final class SettingsController: NSObject, NSWindowDelegate {
             label.stringValue = text
             Views.add(label, to: section, width: width)
         }
+        page()
         heading("Shortcut")
         section.addArrangedSubview(Views.row([shortcutLabel, recordButton, resetButton]))
-        Views.add(shortcutStatus, to: section, width: width)
+        section.addArrangedSubview(shortcutCheck.view)
+
         heading("Notifications")
         let finishSound = NSButton(
             checkboxWithTitle: NotificationRules.finishSoundTitle, target: self,
@@ -139,15 +173,7 @@ final class SettingsController: NSObject, NSWindowDelegate {
         appearancePopup.setAccessibilityLabel("Appearance")
         section.addArrangedSubview(Views.row([appearanceLabel, appearancePopup]))
         updateStyleControls()
-        heading("Chrome extension")
-        if ClipVariant.isDev {
-            note("The Chrome extension connects to the release Clip only. This build can't set it up or remove it.")
-        } else {
-            note("Lets Clip read selected text and page content in Chrome. Without it, Clip sees only the page's "
-                + "title and address. Install the Clip extension in Chrome as well.")
-            section.addArrangedSubview(Views.row([installButton, removeButton]))
-        }
-        Views.add(companionStatus, to: section, width: width)
+
         heading("Local repositories")
         note("Folders that hold your checkouts, separated by commas. Both Clip's window and the Chrome side panel "
             + "look in them.")
@@ -159,7 +185,27 @@ final class SettingsController: NSObject, NSWindowDelegate {
         saveRootsButton.setAccessibilityLabel("Save local repositories")
         section.addArrangedSubview(Views.row([saveRootsButton, rootsSavedLabel]))
 
-        heading("Chrome side panel: harness and model")
+        heading("Setup")
+        note("Checks omp, the shortcut and the Chrome extension.")
+        section.addArrangedSubview(ActionButton("Set Up Clip…") { [weak self] in self?.onSetup() })
+
+        page()
+        heading("Chrome extension")
+        if ClipVariant.isDev {
+            note("The Chrome extension connects to the release Clip only. This build can't set it up or remove it.")
+        } else {
+            note("Lets Clip read selected text and page content in Chrome. Without it, Clip sees only the page's "
+                + "title and address. Install the Clip extension in Chrome as well.")
+            section.addArrangedSubview(Views.row([installButton, removeButton]))
+        }
+        Views.add(companionStatus, to: section, width: width)
+
+        heading("Browser access")
+        note("Clip reads your current tab only when you open it. macOS asks once for each browser.")
+        section.addArrangedSubview(automation)
+
+        page()
+        heading("Harness and model")
         note("For new sessions in the side panel only. Only installed harnesses and approved providers are offered.")
         note("Clip's window does not use these. It runs omp with your own omp settings and login, so page content "
             + "goes to the model provider set up there.")
@@ -193,24 +239,37 @@ final class SettingsController: NSObject, NSWindowDelegate {
 
         section.addArrangedSubview(Views.row([saveHarnessButton, harnessSavedLabel]))
 
-        heading("Browser access")
-        note("Clip reads your current tab only when you open it. macOS asks once for each browser.")
-        section.addArrangedSubview(automation)
-
-        let content = window.contentView!
-        content.addSubview(column)
+        let root = window.contentView!
+        root.addSubview(content)
         NSLayoutConstraint.activate([
-            column.topAnchor.constraint(equalTo: content.topAnchor, constant: 20),
-            column.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
-            column.widthAnchor.constraint(equalToConstant: width),
+            content.topAnchor.constraint(equalTo: root.topAnchor, constant: 20),
+            content.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
+            content.widthAnchor.constraint(equalToConstant: width),
         ])
+        select(tab: 0)
         return window
     }
 
+    private func select(tab: Int) {
+        tabs.selectedSegment = tab
+        for (index, page) in pages.enumerated() { page.isHidden = index != tab }
+    }
+
+    @objc private func tabChanged() {
+        stopRecording()
+        select(tab: tabs.selectedSegment)
+        armShortcutCheck()
+        if let window { fit(window) }
+    }
+
+    /// Fits the height to the tab shown, with the title bar staying where it is.
     private func fit(_ window: NSWindow) {
-        guard let column = window.contentView?.subviews.first else { return }
+        guard let content = window.contentView?.subviews.first else { return }
         window.contentView?.layoutSubtreeIfNeeded()
-        window.setContentSize(NSSize(width: column.frame.width + 40, height: column.fittingSize.height + 40))
+        let size = NSSize(width: content.frame.width + 40, height: content.fittingSize.height + 40)
+        var frame = window.frameRect(forContentRect: NSRect(origin: .zero, size: size))
+        frame.origin = NSPoint(x: window.frame.minX, y: window.frame.maxY - frame.height)
+        window.setFrame(frame, display: true)
     }
 
     private func refresh() {
@@ -224,9 +283,8 @@ final class SettingsController: NSObject, NSWindowDelegate {
         } else {
             daemon?.send(.modelState(refresh: true))
         }
-        display(
-            shortcut: hotKey.shortcut, status: hotKey.status,
-            extensionSetUp: Self.extensionSetUp)
+        display(shortcut: hotKey.shortcut, extensionSetUp: Self.extensionSetUp)
+        shortcutCheck.refresh()
     }
 
     /// Keeps the settings controls in step with a text size changed by the window's shortcuts.
@@ -353,15 +411,9 @@ final class SettingsController: NSObject, NSWindowDelegate {
         UserDefaults.standard.set(sender.state == .on, forKey: NotificationRules.finishSoundKey)
     }
 
-    private func display(shortcut: Shortcut, status: HotKeyController.Status, extensionSetUp: Bool) {
+    private func display(shortcut: Shortcut, extensionSetUp: Bool) {
         shortcutLabel.stringValue = shortcut.display
         resetButton.isHidden = shortcut == .standard
-        if case .conflict(let reason) = status {
-            shortcutStatus.stringValue = "\(reason) Choose another one."
-        } else {
-            shortcutStatus.stringValue = ""
-        }
-        shortcutStatus.isHidden = shortcutStatus.stringValue.isEmpty
         if ClipVariant.isDev {
             installButton.isHidden = true
             removeButton.isHidden = true
@@ -375,15 +427,20 @@ final class SettingsController: NSObject, NSWindowDelegate {
     }
 
     /// The window's content with fixed values, for `--render-states`. Never shows the window.
-    func snapshotView(finishSound: Bool = false) -> NSView {
+    func snapshotView(tab: Int = 0, finishSound: Bool = false) -> NSView {
         let window = window ?? makeWindow()
         self.window = window
+        select(tab: tab)
         if let state = modelState { applyModelState(state) }
         repoRootsField.stringValue = Self.defaultRepoRoots.joined(separator: ", ")
         finishSoundCheckbox?.state = finishSound ? .on : .off
         harnessSavedLabel.stringValue = ""
         updateStyleControls()
-        display(shortcut: .standard, status: .registered, extensionSetUp: false)
+        display(shortcut: .standard, extensionSetUp: false)
+        shortcutCheck.show(
+            shortcut: .standard, status: .registered, keysArrived: false, overdue: false, doubleShift: false,
+            doubleArrived: false)
+        fit(window)
         return window.contentView!
     }
 
@@ -483,10 +540,12 @@ final class SettingsController: NSObject, NSWindowDelegate {
         shortcut.save()
         hotKey.register(shortcut)
         refresh()
+        if window?.isKeyWindow == true { shortcutCheck.arm() }
         onShortcutChanged()
     }
 
-    private func installCompanion() {
+    /// Registers the Chrome native messaging host. `then` hears how it went.
+    func installCompanion(then: @escaping @MainActor @Sendable (Bool) -> Void = { _ in }) {
         guard !ClipVariant.isDev else { return }
         let daemonPath = Helpers.bundledDaemonPath
         runCompanion(
@@ -495,6 +554,7 @@ final class SettingsController: NSObject, NSWindowDelegate {
         ) { ok in
             // Without a bundled daemon there is nothing to re-point after a move.
             if ok { UserDefaults.standard.set(daemonPath ?? "", forKey: Self.companionKey) }
+            then(ok)
         }
     }
 

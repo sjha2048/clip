@@ -26,10 +26,16 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         center.setNotificationCategories([
             UNNotificationCategory(identifier: Self.category, actions: [back], intentIdentifiers: [], options: [])
         ])
-        center.requestAuthorization(options: [.alert, .sound]) { @Sendable _, error in
+    }
+
+    /// macOS asks the user the first time only. Not asked at launch: the first need is when work goes
+    /// on out of sight. `then` runs once there is an answer.
+    func requestPermission(then: @escaping @Sendable () -> Void = {}) {
+        center?.requestAuthorization(options: [.alert, .sound]) { @Sendable _, error in
             if let error {
                 FileHandle.standardError.write(Data("clip: notification authorization: \(error)\n".utf8))
             }
+            then()
         }
     }
 
@@ -90,7 +96,9 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         }
         content.userInfo = info
         if info["returnUrl"] != nil { content.categoryIdentifier = Self.category }
-        center.add(UNNotificationRequest(identifier: identifier, content: content, trigger: nil))
+        let request = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
+        // Work started elsewhere, as in the Chrome side panel, can get here before any question.
+        requestPermission { center.add(request) }
     }
 
     nonisolated func userNotificationCenter(

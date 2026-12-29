@@ -75,7 +75,14 @@ export function collectPage(selectionOnly = false): RawPage {
     Array.from(root.querySelectorAll(selector)).slice(0, limit);
   const read = (el: Element | null | undefined, max = 9_000) =>
     el ? ((el as HTMLElement).innerText ?? el.textContent ?? "").slice(0, max) : "";
-  const pick = (root: ParentNode, selector: string) => read(root.querySelector(selector)).trim() || undefined;
+  const pick = (root: ParentNode, selector: string) => {
+    for (const el of all(root, selector, 50)) {
+      if (el.closest("[hidden], [aria-hidden='true']")) continue;
+      const value = read(el).trim();
+      if (value) return value;
+    }
+    return undefined;
+  };
   const pickAny = (root: ParentNode, selectors: string[]) => {
     for (const selector of selectors) {
       const value = pick(root, selector);
@@ -174,7 +181,8 @@ export function collectPage(selectionOnly = false): RawPage {
       const thread = el.closest("[data-resolved]");
       return {
         id: el.getAttribute("data-comment-id") || el.getAttribute("data-testid")?.match(/\d.*/)?.[0] || el.id ||
-          el.closest("[id^='discussion_r']")?.id || el.querySelector("[id^='discussion_r']")?.id,
+          el.closest("[id^='discussion_r']")?.id || el.querySelector("[id^='discussion_r']")?.id ||
+          el.querySelector("[data-comment-id]")?.getAttribute("data-comment-id") || undefined,
         author: pickAny(el, typeof author === "string" ? [author] : author),
         text: read(el.querySelector(body)),
         resolved: thread ? thread.getAttribute("data-resolved") === "true" : undefined,
@@ -267,10 +275,13 @@ export function collectPage(selectionOnly = false): RawPage {
           view,
           "[data-testid='issue.views.issue-base.foundation.summary.heading'], [data-testid='work.item.summary.heading'], #summary-val",
         ),
-        status: pick(
-          view,
-          "[data-testid*='status.status-field-wrapper'] button, [data-testid*='status-button'], [data-testid*='status-lozenge'], #status-val, #opsbar-transitions_more",
-        ),
+        status: pickAny(view, [
+          "[data-testid*='status.status-field-wrapper'] button",
+          "[data-testid*='status-button']",
+          "[data-testid*='status-lozenge']",
+          "#status-val",
+          "#opsbar-transitions_more",
+        ]),
         description: read(description?.querySelector(".ak-renderer-document") ?? description) || undefined,
       };
       const comment =
@@ -385,7 +396,7 @@ export function collectPage(selectionOnly = false): RawPage {
           )
           ?.getAttribute("class") ?? "",
     });
-    raw.checks = all(root, ".merge-status-item, .checks-list-item, [data-testid='check-run-row']")
+    raw.checks = all(root, ".merge-status-item, .checks-list-item, [data-testid='check-run-row']", 500)
       .filter((el) => !el.querySelector(".checks-list-item"))
       .map((el) => check(el, "[data-testid='check-run-name'], .checks-list-item-name, strong"));
     if (/\/actions\/runs\/\d+/.test(path)) {
@@ -401,7 +412,11 @@ export function collectPage(selectionOnly = false): RawPage {
       }
       raw.checks.push(...jobs);
     }
-    const headShas = all(document, "[data-head-sha], [src*='head_sha='], [data-url*='head_sha=']", 20).map(
+    const headShas = all(
+      document,
+      "[data-head-sha], [src*='head_sha='], [data-url*='head_sha='], [data-url*='end_commit_oid='], [src*='sha2=']",
+      20,
+    ).map(
       (el) =>
         el.getAttribute("data-head-sha") ?? el.getAttribute("src") ?? el.getAttribute("data-url") ?? "",
     );
@@ -659,7 +674,7 @@ export function parsePage(raw: RawPage): PageCapture {
       );
       if (/\/pull\/\d+/.test(page.pathname) || /\/actions\/runs\/\d+/.test(page.pathname)) {
         revision = raw.headShas
-          ?.map((value) => value.match(/(?:^|head_sha=)([0-9a-f]{40})(?![0-9a-f])/)?.[1])
+          ?.map((value) => value.match(/(?:^|head_sha=|end_commit_oid=|sha2=)([0-9a-f]{40})(?![0-9a-f])/)?.[1])
           .find(Boolean);
       }
       const lines = raw.diffLines;
