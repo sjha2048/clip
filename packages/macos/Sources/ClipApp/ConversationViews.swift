@@ -53,6 +53,8 @@ final class TrafficLight: NSButton {
 final class OptionButton: NSButton {
     private var handler: () -> Void = {}
     private var isHovered = false
+    private var keyText: String?
+    private var labelText = ""
 
     convenience init(key: String?, title: String, handler: @escaping () -> Void) {
         self.init(frame: .zero)
@@ -62,31 +64,45 @@ final class OptionButton: NSButton {
         refusesFirstResponder = true
         target = self
         action = #selector(fire)
+        keyText = key
+        labelText = title
+        setAccessibilityLabel(title)
+        restyle()
+    }
+
+    func restyle() {
         let style = NSMutableParagraphStyle()
         style.lineBreakMode = .byTruncatingTail
         let text = NSMutableAttributedString()
-        if let key {
+        if let keyText {
             text.append(NSAttributedString(
-                string: key + "  ",
+                string: keyText + "  ",
                 attributes: [.font: Theme.small, .foregroundColor: Theme.yellow, .paragraphStyle: style]))
         }
         text.append(NSAttributedString(
-            string: title, attributes: [.font: Theme.code, .foregroundColor: Theme.text, .paragraphStyle: style]))
+            string: labelText, attributes: [.font: Theme.code, .foregroundColor: Theme.text, .paragraphStyle: style]))
         attributedTitle = text
-        setAccessibilityLabel(title)
         let size = text.size()
-        setFrameSize(NSSize(width: ceil(size.width) + 12, height: 24))
+        setFrameSize(NSSize(width: ceil(size.width) + Theme.scaled(12), height: Theme.scaled(24)))
     }
 
     @objc private func fire() { handler() }
 
     override func draw(_ dirtyRect: NSRect) {
         if isHovered, isEnabled {
-            NSColor.white.withAlphaComponent(isHighlighted ? 0.16 : 0.08).setFill()
-            NSBezierPath(roundedRect: bounds, xRadius: 5, yRadius: 5).fill()
+            let fill = Theme.isLight
+                ? NSColor.black.withAlphaComponent(isHighlighted ? 0.12 : 0.06)
+                : NSColor.white.withAlphaComponent(isHighlighted ? 0.16 : 0.08)
+            fill.setFill()
+            NSBezierPath(roundedRect: bounds, xRadius: Theme.scaled(5), yRadius: Theme.scaled(5)).fill()
         }
+        let textSize = attributedTitle.size()
+        let inset = Theme.scaled(4)
+        let height = ceil(textSize.height)
         attributedTitle.draw(
-            with: NSRect(x: 4, y: 4, width: bounds.width - 8, height: bounds.height - 6),
+            with: NSRect(
+                x: inset, y: max(0, floor((bounds.height - height) / 2)),
+                width: bounds.width - inset * 2, height: height + 1),
             options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
     }
 
@@ -114,14 +130,19 @@ final class OptionButton: NSButton {
 
 /// The yellow box around something that waits for the user.
 class CardView: NSView {
-    static let padding: CGFloat = 14
+    static var padding: CGFloat { Theme.scaled(14) }
 
     override var isFlipped: Bool { true }
 
     override func draw(_ dirtyRect: NSRect) {
-        Theme.yellow.setStroke()
-        NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 8, yRadius: 8).stroke()
+        Theme.amber.setStroke()
+        NSBezierPath(
+            roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: Theme.scaled(8), yRadius: Theme.scaled(8)
+        ).stroke()
     }
+
+    /// Updates the cached fonts and colors after a text size or appearance change.
+    func restyle() {}
 
     /// Lays the content out for this width and returns the height it needs.
     @discardableResult
@@ -168,44 +189,62 @@ final class OptionsCard: CardView {
 
     required init?(coder: NSCoder) { fatalError("not used") }
 
+    override func restyle() {
+        heading.font = Theme.small
+        heading.textColor = Theme.dim
+        detail.font = Theme.body
+        detail.textColor = Theme.text
+        note.font = Theme.small
+        note.textColor = Theme.dim
+        buttons.forEach { $0.restyle() }
+        needsDisplay = true
+    }
+
     override func arrange(width: CGFloat) -> CGFloat {
         let inner = width - Self.padding * 2
-        var y: CGFloat = 13
-        let headingWidth = ceil(heading.attributedStringValue.size().width) + 4
+        var y: CGFloat = Theme.scaled(13)
+        let edge = Theme.scaled(2)
+        let slack = Theme.scaled(4)
+        let headingWidth = ceil(heading.attributedStringValue.size().width) + slack
         let detailSize = detail.attributedStringValue.size()
         let inline = detail.superview != nil && !detail.stringValue.contains("\n")
-            && headingWidth + 10 + ceil(detailSize.width) + 4 <= inner
+            && headingWidth + Theme.scaled(10) + ceil(detailSize.width) + slack <= inner
         if inline {
-            heading.frame = NSRect(x: Self.padding - 2, y: y + 2, width: headingWidth, height: 16)
-            detail.frame = NSRect(x: Self.padding + headingWidth + 8, y: y, width: inner - headingWidth - 8, height: 18)
-            y += 18
+            heading.frame = NSRect(x: Self.padding - edge, y: y + edge, width: headingWidth, height: Theme.scaled(16))
+            detail.frame = NSRect(
+                x: Self.padding + headingWidth + Theme.scaled(8), y: y,
+                width: inner - headingWidth - Theme.scaled(8), height: Theme.scaled(18))
+            y += Theme.scaled(18)
         } else {
-            let headingHeight = height(of: heading, width: inner + 4)
-            heading.frame = NSRect(x: Self.padding - 2, y: y, width: inner + 4, height: headingHeight)
+            let headingHeight = height(of: heading, width: inner + slack)
+            heading.frame = NSRect(x: Self.padding - edge, y: y, width: inner + slack, height: headingHeight)
             y += headingHeight
             if detail.superview != nil {
-                let detailHeight = height(of: detail, width: inner + 4)
-                detail.frame = NSRect(x: Self.padding - 2, y: y + 6, width: inner + 4, height: detailHeight)
-                y += detailHeight + 6
+                let detailHeight = height(of: detail, width: inner + slack)
+                detail.frame = NSRect(
+                    x: Self.padding - edge, y: y + Theme.scaled(6), width: inner + slack, height: detailHeight)
+                y += detailHeight + Theme.scaled(6)
             }
         }
         if note.superview != nil {
-            let noteHeight = height(of: note, width: inner + 4)
-            note.frame = NSRect(x: Self.padding - 2, y: y + 4, width: inner + 4, height: noteHeight)
-            y += noteHeight + 4
+            let noteHeight = height(of: note, width: inner + slack)
+            note.frame = NSRect(
+                x: Self.padding - edge, y: y + Theme.scaled(4), width: inner + slack, height: noteHeight)
+            y += noteHeight + Theme.scaled(4)
         }
-        y += 9
-        var x = Self.padding - 4
+        y += Theme.scaled(9)
+        let buttonHeight = buttons.first?.frame.height ?? Theme.scaled(24)
+        var x = Self.padding - slack
         for button in buttons {
-            let buttonWidth = min(button.frame.width, inner + 8)
-            if x > Self.padding - 4, stacked || x + buttonWidth > width - Self.padding + 4 {
-                x = Self.padding - 4
-                y += 26
+            let buttonWidth = min(button.frame.width, inner + Theme.scaled(8))
+            if x > Self.padding - slack, stacked || x + buttonWidth > width - Self.padding + slack {
+                x = Self.padding - slack
+                y += buttonHeight + Theme.scaled(2)
             }
-            button.frame = NSRect(x: x, y: y, width: buttonWidth, height: 24)
-            x += buttonWidth + 20
+            button.frame = NSRect(x: x, y: y, width: buttonWidth, height: buttonHeight)
+            x += buttonWidth + Theme.scaled(20)
         }
-        return y + 24 + 8
+        return y + buttonHeight + Theme.scaled(8)
     }
 }
 
@@ -231,6 +270,7 @@ final class QuestionCard: CardView, NSTextFieldDelegate {
     private var decline: OptionButton!
     private let onAnswer: (ConversationAnswer) -> Void
     private var boxes: [NSRect] = []
+    private var failedRow: Row?
 
     /// The field to type in at once: only when the form starts with one, not with choices.
     var firstInput: NSTextField? { rows.first?.input }
@@ -318,6 +358,32 @@ final class QuestionCard: CardView, NSTextFieldDelegate {
         return button
     }
 
+    private func style(_ button: NSButton) {
+        let title = button.attributedTitle.string.isEmpty ? button.title : button.attributedTitle.string
+        button.attributedTitle = NSAttributedString(
+            string: title, attributes: [.font: Theme.code, .foregroundColor: Theme.text])
+        button.sizeToFit()
+    }
+
+    override func restyle() {
+        message.font = Theme.body
+        message.textColor = Theme.text
+        problem.font = Theme.small
+        problem.textColor = Theme.red
+        for row in rows {
+            row.title.font = Theme.small
+            row.title.textColor = row === failedRow ? Theme.red : Theme.dim
+            row.hint?.font = Theme.font(11)
+            row.hint?.textColor = Theme.dim
+            row.input?.font = Theme.code
+            row.input?.textColor = Theme.text
+            row.choices.forEach(style)
+        }
+        send.restyle()
+        decline.restyle()
+        needsDisplay = true
+    }
+
     @objc private func picked() {}
 
     override var isAnswered: Bool {
@@ -332,7 +398,7 @@ final class QuestionCard: CardView, NSTextFieldDelegate {
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         for box in boxes {
-            let path = NSBezierPath(roundedRect: box, xRadius: 5, yRadius: 5)
+            let path = NSBezierPath(roundedRect: box, xRadius: Theme.scaled(5), yRadius: Theme.scaled(5))
             Theme.codeFill.setFill()
             path.fill()
             Theme.divider.setStroke()
@@ -342,54 +408,60 @@ final class QuestionCard: CardView, NSTextFieldDelegate {
 
     override func arrange(width: CGFloat) -> CGFloat {
         let inner = width - Self.padding * 2
-        let x = Self.padding - 2
-        var y: CGFloat = 13
+        let x = Self.padding - Theme.scaled(2)
+        let slack = Theme.scaled(4)
+        var y: CGFloat = Theme.scaled(13)
         boxes = []
-        let messageHeight = height(of: message, width: inner + 4)
-        message.frame = NSRect(x: x, y: y, width: inner + 4, height: messageHeight)
+        let messageHeight = height(of: message, width: inner + slack)
+        message.frame = NSRect(x: x, y: y, width: inner + slack, height: messageHeight)
         y += messageHeight
         for row in rows {
-            y += 12
-            let titleHeight = height(of: row.title, width: inner + 4)
-            row.title.frame = NSRect(x: x, y: y, width: inner + 4, height: titleHeight)
+            y += Theme.scaled(12)
+            let titleHeight = height(of: row.title, width: inner + slack)
+            row.title.frame = NSRect(x: x, y: y, width: inner + slack, height: titleHeight)
             y += titleHeight
             if let hint = row.hint {
-                let hintHeight = height(of: hint, width: inner + 4)
-                hint.frame = NSRect(x: x, y: y + 1, width: inner + 4, height: hintHeight)
-                y += hintHeight + 1
+                let hintHeight = height(of: hint, width: inner + slack)
+                hint.frame = NSRect(x: x, y: y + Theme.scaled(1), width: inner + slack, height: hintHeight)
+                y += hintHeight + Theme.scaled(1)
             }
-            y += 6
+            y += Theme.scaled(6)
             if let input = row.input {
-                boxes.append(NSRect(x: Self.padding + 0.5, y: y + 0.5, width: inner - 1, height: 27))
-                input.frame = NSRect(x: Self.padding + 8, y: y + 5, width: inner - 16, height: 18)
-                y += 28
+                boxes.append(NSRect(
+                    x: Self.padding + 0.5, y: y + 0.5, width: inner - 1, height: Theme.scaled(27)))
+                input.frame = NSRect(
+                    x: Self.padding + Theme.scaled(8), y: y + Theme.scaled(5),
+                    width: inner - Theme.scaled(16), height: Theme.scaled(18))
+                y += Theme.scaled(28)
             } else {
                 // Choices sit side by side and wrap; a checkbox alone is one line.
                 let box = row.choices.first?.superview.flatMap { $0 === self ? nil : $0 }
+                let lineHeight = max(row.choices.map { ceil($0.frame.height) }.max() ?? 0, Theme.scaled(20))
                 var left: CGFloat = 0
                 var top: CGFloat = 0
                 for button in row.choices {
                     let size = button.frame.size
                     if left > 0, left + size.width > inner {
                         left = 0
-                        top += 24
+                        top += lineHeight + Theme.scaled(4)
                     }
                     button.frame.origin = box == nil
                         ? NSPoint(x: Self.padding + left, y: y + top) : NSPoint(x: left, y: top)
-                    left += size.width + 20
+                    left += size.width + Theme.scaled(20)
                 }
-                let used = top + 20
+                let used = top + lineHeight
                 box?.frame = NSRect(x: Self.padding, y: y, width: inner, height: used)
                 y += used
             }
         }
-        y += 12
-        send.frame.origin = NSPoint(x: Self.padding - 4, y: y)
-        decline.frame.origin = NSPoint(x: send.frame.maxX + 20, y: y)
+        y += Theme.scaled(12)
+        send.frame.origin = NSPoint(x: Self.padding - Theme.scaled(4), y: y)
+        decline.frame.origin = NSPoint(x: send.frame.maxX + Theme.scaled(20), y: y)
         problem.frame = NSRect(
-            x: decline.frame.maxX + 20, y: y + 4, width: max(0, width - decline.frame.maxX - 34), height: 16)
+            x: decline.frame.maxX + Theme.scaled(20), y: y + Theme.scaled(4),
+            width: max(0, width - decline.frame.maxX - Theme.scaled(34)), height: Theme.scaled(16))
         needsDisplay = true
-        return y + 24 + 8
+        return y + send.frame.height + Theme.scaled(8)
     }
 
     /// Return moves to the next text field, and sends from the last one.
@@ -440,10 +512,12 @@ final class QuestionCard: CardView, NSTextFieldDelegate {
             values[field.name] = value
         }
         if let (row, error) = failure {
+            failedRow = row
             row.title.textColor = Theme.red
             problem.stringValue = error
             return
         }
+        failedRow = nil
         problem.stringValue = ""
         onAnswer(.values(values))
     }
@@ -455,12 +529,12 @@ final class FlippedView: NSView {
 
 /// The window's content.
 final class ConversationContentView: NSView {
-    static let titleHeight: CGFloat = 48
-    private static let footerHeight: CGFloat = 44
-    private static let margin: CGFloat = 20
+    static var titleHeight: CGFloat { Theme.scaled(48) }
+    private static var footerHeight: CGFloat { Theme.scaled(44) }
+    private static var margin: CGFloat { Theme.scaled(20) }
     private static let maxPromptLines: CGFloat = 8
 
-    private static let changeHeight: CGFloat = 36
+    private static var changeHeight: CGFloat { Theme.scaled(36) }
 
     let transcript = TranscriptView()
     let sessions = SessionListView()
@@ -483,6 +557,7 @@ final class ConversationContentView: NSView {
     private var lights: [TrafficLight] = []
     private var cards: [CardView] = []
     private var dividers: [CGFloat] = []
+    private var noticeIsError = false
 
     var onHide: () -> Void = {}
     var onShrink: () -> Void = {}
@@ -490,6 +565,7 @@ final class ConversationContentView: NSView {
     var onPin: () -> Void = {}
     var onSessions: () -> Void = {}
     var onNewSession: () -> Void = {}
+    var onAppearanceChange: () -> Void = {}
 
     /// False for a new page and while shrunk to the prompt.
     var showsTranscript = false {
@@ -568,8 +644,8 @@ final class ConversationContentView: NSView {
     init() {
         super.init(frame: NSRect(x: 0, y: 0, width: 680, height: 136))
         lights = [
-            TrafficLight(Theme.red, label: "Hide") { [weak self] in self?.onHide() },
-            TrafficLight(Theme.yellow, label: "Shrink to the prompt") { [weak self] in self?.onShrink() },
+            TrafficLight(Theme.color(0xED6A5E), label: "Hide") { [weak self] in self?.onHide() },
+            TrafficLight(Theme.color(0xF4BF4F), label: "Shrink to the prompt") { [weak self] in self?.onShrink() },
             TrafficLight(Theme.color(0x61C554), label: "Full height") { [weak self] in self?.onZoom() },
         ]
         titleLabel.alignment = .center
@@ -631,6 +707,11 @@ final class ConversationContentView: NSView {
         needsLayout = true
     }
 
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        onAppearanceChange()
+    }
+
     func setStatus(_ left: String, hints right: String) {
         status.stringValue = left
         hints.stringValue = right
@@ -646,9 +727,46 @@ final class ConversationContentView: NSView {
 
     func setNotice(_ text: String?, isError: Bool) {
         notice.stringValue = text ?? ""
+        noticeIsError = isError
         notice.textColor = isError ? Theme.red : Theme.dim
         notice.toolTip = text
         needsLayout = true
+    }
+
+    /// Re-applies fonts and colors after a text size or appearance change.
+    func restyle() {
+        change.font = Theme.code
+        change.textColor = Theme.link
+        waiting.font = Theme.code
+        waiting.textColor = Theme.yellow
+        pinButton.needsDisplay = true
+        reason.font = Theme.small
+        reason.textColor = Theme.dim
+        chevron.font = Theme.body
+        chevron.textColor = Theme.dim
+        titleLabel.font = Theme.font(13, .semibold)
+        titleLabel.textColor = Theme.text
+        held.font = Theme.small
+        held.textColor = Theme.dim
+        notice.font = Theme.small
+        notice.textColor = noticeIsError ? Theme.red : Theme.dim
+        status.font = Theme.small
+        status.textColor = Theme.dim
+        hints.font = Theme.small
+        hints.textColor = Theme.dim
+        if let sessionsTitle {
+            sessionsButton.attributedTitle = NSAttributedString(
+                string: sessionsTitle, attributes: [.font: Theme.small, .foregroundColor: Theme.link])
+        }
+        newSessionButton.restyle()
+        promptView.font = Theme.body
+        promptView.textColor = Theme.text
+        promptView.insertionPointColor = Theme.text
+        sessions.restyle()
+        transcript.restyle()
+        cards.forEach { $0.restyle() }
+        needsLayout = true
+        needsDisplay = true
     }
 
     func setCards(_ newCards: [CardView]) {
@@ -674,26 +792,28 @@ final class ConversationContentView: NSView {
     }
 
     private func reasonWidth(_ width: CGFloat) -> CGFloat {
-        width - Self.margin * 2 - newSessionButton.frame.width - 12
+        width - Self.margin * 2 - newSessionButton.frame.width - Theme.scaled(12)
     }
 
     private func promptHeight(width: CGFloat) -> CGFloat {
-        if readOnlyReason != nil { return max(44, height(of: reason, width: reasonWidth(width)) + 27) }
-        return max(44, textHeight(width: width) + 27)
+        if readOnlyReason != nil {
+            return max(Theme.scaled(44), height(of: reason, width: reasonWidth(width)) + Theme.scaled(27))
+        }
+        return max(Theme.scaled(44), textHeight(width: width) + Theme.scaled(27))
     }
 
     /// The text's height; 0 when there is none.
     private func wrappedHeight(_ field: NSTextField, width: CGFloat) -> CGFloat {
-        field.stringValue.isEmpty ? 0 : height(of: field, width: width - Self.margin * 2 + 4)
+        field.stringValue.isEmpty ? 0 : height(of: field, width: width - Self.margin * 2 + Theme.scaled(4))
     }
 
     /// The error and held lines with the space below each: the one next to the divider gets the screens' 16.
     private func lineHeights(width: CGFloat) -> [(field: NSTextField, text: CGFloat, block: CGFloat)] {
-        var space: CGFloat = 16
+        var space: CGFloat = Theme.scaled(16)
         return [notice, held].map { field in
             let text = wrappedHeight(field, width: width)
             guard text > 0 else { return (field, 0, 0) }
-            defer { space = 8 }
+            defer { space = Theme.scaled(8) }
             return (field, text, text + space)
         }
     }
@@ -705,13 +825,13 @@ final class ConversationContentView: NSView {
         // The transcript already leaves its own space below its last line.
         var y: CGFloat = 0
         for (index, card) in cards.enumerated() {
-            if index > 0 { y += 8 }
+            if index > 0 { y += Theme.scaled(8) }
             let cardHeight = card.arrange(width: inner)
             card.frame = NSRect(x: Self.margin, y: y, width: inner, height: cardHeight)
             card.needsDisplay = true
             y += cardHeight
         }
-        return y + 16
+        return y + Theme.scaled(16)
     }
 
     private var changeSpace: CGFloat { changeLine == nil ? 0 : Self.changeHeight }
@@ -721,7 +841,8 @@ final class ConversationContentView: NSView {
     /// which takes what is left and scrolls.
     func naturalHeight(width: CGFloat) -> CGFloat {
         if showsMenu {
-            return Self.titleHeight + sessions.contentHeight + lineHeights(width: width)[0].block + 4 + Self.footerHeight
+            return Self.titleHeight + sessions.contentHeight + lineHeights(width: width)[0].block
+                + Theme.scaled(4) + Self.footerHeight
         }
         return Self.titleHeight
             + changeSpace + waitingSpace
@@ -734,20 +855,39 @@ final class ConversationContentView: NSView {
         super.layout()
         let width = bounds.width
         let inner = width - Self.margin * 2
+        let lightSize = Theme.scaled(12)
         for (index, light) in lights.enumerated() {
-            light.frame = NSRect(x: 20 + CGFloat(index) * 20, y: 18, width: 12, height: 12)
+            light.frame = NSRect(
+                x: Theme.scaled(20) + CGFloat(index) * Theme.scaled(20),
+                y: floor((Self.titleHeight - lightSize) / 2), width: lightSize, height: lightSize)
         }
         let pinWidth = pinButton.width
-        pinButton.frame = NSRect(x: width - Self.margin - pinWidth + 4, y: 14, width: pinWidth, height: 20)
-        let buttonWidth = sessionsButton.isHidden ? 0 : ceil(sessionsButton.attributedTitle.size().width) + 8
-        sessionsButton.frame = NSRect(x: pinButton.frame.minX - 8 - buttonWidth, y: 14, width: buttonWidth, height: 20)
-        let titleInset = max(90, width - (sessionsButton.isHidden ? pinButton : sessionsButton).frame.minX + 8)
-        titleLabel.frame = NSRect(x: titleInset, y: 15, width: max(0, width - titleInset * 2), height: 18)
+        let buttonHeight = Theme.scaled(20)
+        let buttonY = floor((Self.titleHeight - buttonHeight) / 2)
+        pinButton.frame = NSRect(
+            x: width - Self.margin - pinWidth + Theme.scaled(4), y: buttonY, width: pinWidth, height: buttonHeight)
+        let buttonWidth = sessionsButton.isHidden
+            ? 0 : ceil(sessionsButton.attributedTitle.size().width) + Theme.scaled(8)
+        sessionsButton.frame = NSRect(
+            x: pinButton.frame.minX - Theme.scaled(8) - buttonWidth, y: buttonY, width: buttonWidth,
+            height: buttonHeight)
+        let titleInset = max(
+            Theme.scaled(90), width - (sessionsButton.isHidden ? pinButton : sessionsButton).frame.minX + Theme.scaled(8))
+        let titleHeight = Theme.scaled(18)
+        titleLabel.frame = NSRect(
+            x: titleInset, y: floor((Self.titleHeight - titleHeight) / 2),
+            width: max(0, width - titleInset * 2), height: titleHeight)
 
         let footerY = bounds.height - Self.footerHeight
-        let hintsWidth = min(ceil(hints.attributedStringValue.size().width) + 6, inner)
-        hints.frame = NSRect(x: width - Self.margin - hintsWidth + 2, y: footerY + 14, width: hintsWidth, height: 16)
-        status.frame = NSRect(x: Self.margin - 2, y: footerY + 14, width: max(0, inner - hintsWidth - 8), height: 16)
+        let footerLine = Theme.scaled(16)
+        let footerTextY = footerY + Theme.scaled(14)
+        let hintsWidth = min(ceil(hints.attributedStringValue.size().width) + Theme.scaled(6), inner)
+        hints.frame = NSRect(
+            x: width - Self.margin - hintsWidth + Theme.scaled(2), y: footerTextY, width: hintsWidth,
+            height: footerLine)
+        status.frame = NSRect(
+            x: Self.margin - Theme.scaled(2), y: footerTextY,
+            width: max(0, inner - hintsWidth - Theme.scaled(8)), height: footerLine)
 
         sessions.isHidden = !(showsMenu || showsList)
         for view: NSView in [waiting, change, held, notice, chevron, promptScroll, reason, newSessionButton, cardScroll] {
@@ -757,9 +897,12 @@ final class ConversationContentView: NSView {
             // A refusal is shown under the list, where it was asked for.
             let line = lineHeights(width: width)[0]
             notice.isHidden = line.block == 0
-            notice.frame = NSRect(x: Self.margin - 2, y: footerY - line.block, width: inner + 4, height: line.text)
+            notice.frame = NSRect(
+                x: Self.margin - Theme.scaled(2), y: footerY - line.block, width: inner + Theme.scaled(4),
+                height: line.text)
             sessions.frame = NSRect(
-                x: 0, y: Self.titleHeight, width: width, height: max(0, footerY - 4 - line.block - Self.titleHeight))
+                x: 0, y: Self.titleHeight, width: width,
+                height: max(0, footerY - Theme.scaled(4) - line.block - Self.titleHeight))
             dividers = [footerY]
             needsDisplay = true
             return
@@ -780,21 +923,26 @@ final class ConversationContentView: NSView {
         if readOnly {
             let reasonHeight = height(of: reason, width: reasonWidth(width))
             let y = promptY + floor((promptHeight - reasonHeight) / 2)
-            reason.frame = NSRect(x: Self.margin - 2, y: y, width: reasonWidth(width), height: reasonHeight)
+            reason.frame = NSRect(x: Self.margin - Theme.scaled(2), y: y, width: reasonWidth(width), height: reasonHeight)
             newSessionButton.frame.origin = NSPoint(
-                x: width - Self.margin - newSessionButton.frame.width + 4, y: promptY + floor((promptHeight - 24) / 2))
+                x: width - Self.margin - newSessionButton.frame.width + Theme.scaled(4),
+                y: promptY + floor((promptHeight - newSessionButton.frame.height) / 2))
         } else {
             let textHeight = textHeight(width: width)
             let textY = promptY + floor((promptHeight - textHeight) / 2) + 1
-            chevron.frame = NSRect(x: Self.margin - 2, y: textY - 1, width: 16, height: lineHeight + 2)
-            promptScroll.frame = NSRect(x: 40, y: textY, width: width - 60, height: textHeight)
+            chevron.frame = NSRect(
+                x: Self.margin - Theme.scaled(2), y: textY - Theme.scaled(1), width: Theme.scaled(16),
+                height: lineHeight + Theme.scaled(2))
+            promptScroll.frame = NSRect(
+                x: Theme.scaled(40), y: textY, width: width - Theme.scaled(60), height: textHeight)
         }
 
         var bottom = promptY
         for line in lineHeights(width: width) {
             line.field.isHidden = line.block == 0
             bottom -= line.block
-            line.field.frame = NSRect(x: Self.margin - 2, y: bottom, width: inner + 4, height: line.text)
+            line.field.frame = NSRect(
+                x: Self.margin - Theme.scaled(2), y: bottom, width: inner + Theme.scaled(4), height: line.text)
         }
 
         let cardsNatural = arrangeCards(width: width)
@@ -809,10 +957,14 @@ final class ConversationContentView: NSView {
         bottom -= cardsHeight
 
         change.isHidden = changeLine == nil
-        change.frame = NSRect(x: 38, y: bottom - 29, width: width - 58, height: 17)
+        change.frame = NSRect(
+            x: Theme.scaled(38), y: bottom - Theme.scaled(29), width: width - Theme.scaled(58),
+            height: Theme.scaled(17))
         bottom -= changeSpace
         waiting.isHidden = waitingLine == nil
-        waiting.frame = NSRect(x: 38, y: bottom - 29, width: width - 58, height: 17)
+        waiting.frame = NSRect(
+            x: Theme.scaled(38), y: bottom - Theme.scaled(29), width: width - Theme.scaled(58),
+            height: Theme.scaled(17))
         bottom -= waitingSpace
 
         transcript.frame = NSRect(x: 0, y: Self.titleHeight, width: width, height: max(0, bottom - Self.titleHeight))
@@ -833,11 +985,15 @@ final class ConversationContentView: NSView {
         }
         if changeLine != nil, !showsMenu {
             Theme.link.setFill()
-            NSBezierPath(ovalIn: NSRect(x: 22, y: change.frame.midY - 4, width: 8, height: 8)).fill()
+            let dot = Theme.scaled(8)
+            NSBezierPath(ovalIn: NSRect(x: Theme.scaled(22), y: change.frame.midY - dot / 2, width: dot, height: dot))
+                .fill()
         }
         if waitingLine != nil, !showsMenu {
-            Theme.yellow.setFill()
-            NSBezierPath(ovalIn: NSRect(x: 22, y: waiting.frame.midY - 4, width: 8, height: 8)).fill()
+            Theme.amber.setFill()
+            let dot = Theme.scaled(8)
+            NSBezierPath(ovalIn: NSRect(x: Theme.scaled(22), y: waiting.frame.midY - dot / 2, width: dot, height: dot))
+                .fill()
         }
         // A line under the title only while the transcript is scrolled beneath it.
         if showsTranscript, !transcript.isAtTop, transcript.frame.height > 0 {

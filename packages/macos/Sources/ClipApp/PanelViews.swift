@@ -11,9 +11,8 @@ final class ClipPanel: NSPanel {
 
     init(width: CGFloat) {
         super.init(
-            contentRect: NSRect(x: 0, y: 0, width: width, height: 136),
+            contentRect: NSRect(x: 0, y: 0, width: width, height: Theme.scaled(136)),
             styleMask: [.borderless, .resizable, .nonactivatingPanel], backing: .buffered, defer: false)
-        minSize = NSSize(width: 520, height: 136)
         isFloatingPanel = true
         level = .floating
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
@@ -23,7 +22,13 @@ final class ClipPanel: NSPanel {
         isOpaque = false
         backgroundColor = .clear
         hasShadow = true
-        appearance = NSAppearance(named: .darkAqua)
+        applyStyle()
+    }
+
+    /// Applies the chosen appearance and the minimum height that fits the text size.
+    func applyStyle() {
+        appearance = Theme.appearance.nsAppearance
+        minSize = NSSize(width: 520, height: Theme.scaled(136))
     }
 
     override var canBecomeKey: Bool { true }

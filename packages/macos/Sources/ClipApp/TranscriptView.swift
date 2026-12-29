@@ -8,10 +8,10 @@ final class TranscriptView: NSScrollView, NSTextViewDelegate {
     private static let diffLimit = 20
     /// Command output shows this many of its last lines until expanded.
     private static let outputTail = 8
-    private static let indent: CGFloat = 20
-    private static let inset = NSSize(width: 20, height: 8)
+    private static var indent: CGFloat { Theme.scaled(20) }
+    private static var inset: NSSize { NSSize(width: Theme.scaled(20), height: Theme.scaled(8)) }
     /// Below the last line, so that it is as far from the prompt's divider as in the screens.
-    private static let bottomSpace: CGFloat = 8
+    private static var bottomSpace: CGFloat { Theme.scaled(8) }
 
     /// The line that opens or closes a long diff or output.
     private final class Toggle: NSObject {
@@ -231,9 +231,28 @@ final class TranscriptView: NSScrollView, NSTextViewDelegate {
         return result
     }
 
+    /// Re-renders everything with the current fonts and colors.
+    func restyle() {
+        textView.textContainerInset = Self.inset
+        textView.linkTextAttributes = [.foregroundColor: Theme.link, .cursor: NSCursor.pointingHand]
+        guard storage.length > 0 else { return }
+        let anchor = followsEnd ? nil : readingAnchor()
+        blocks = []
+        adjusting = true
+        storage.setAttributedString(NSAttributedString())
+        adjusting = false
+        rebuild(dirty: [], appended: [:], anchor: anchor, keepIndex: true)
+    }
+
     /// Replaces the text of the blocks that differ from what is shown.
     private func rebuild(dirty: Set<String>, appended: [String: String]) {
         let anchor = followsEnd ? nil : readingAnchor()
+        rebuild(dirty: dirty, appended: appended, anchor: anchor, keepIndex: false)
+    }
+
+    private func rebuild(
+        dirty: Set<String>, appended: [String: String], anchor: (index: Int, offset: CGFloat)?, keepIndex: Bool
+    ) {
         var anchorIndex = anchor?.index ?? 0
         adjusting = true
         storage.beginEditing()
@@ -247,6 +266,7 @@ final class TranscriptView: NSScrollView, NSTextViewDelegate {
 
         func replace(_ range: NSRange, with text: NSAttributedString) {
             storage.replaceCharacters(in: range, with: text)
+            guard !keepIndex else { return }
             if NSMaxRange(range) <= anchorIndex {
                 anchorIndex += text.length - range.length
             } else if range.location < anchorIndex {
@@ -456,7 +476,10 @@ final class TranscriptView: NSScrollView, NSTextViewDelegate {
         out.append(NSAttributedString(string: "\n", attributes: [.font: Theme.body, .paragraphStyle: style]))
         Self.spaceOnce(out, from: start)
         // The first character may be two UTF-16 units, as an emoji is.
-        out.addAttribute(.clipDot, value: dot, range: (out.string as NSString).rangeOfComposedCharacterSequence(at: start))
+        out.addAttribute(
+            .clipDot,
+            value: ClipDot(color: dot, size: Theme.scaled(8), x: Theme.scaled(2), offset: Theme.scaled(5)),
+            range: (out.string as NSString).rangeOfComposedCharacterSequence(at: start))
         if let toolTip { out.addAttribute(.toolTip, value: toolTip, range: NSRange(location: start, length: out.length - start)) }
     }
 
@@ -464,7 +487,7 @@ final class TranscriptView: NSScrollView, NSTextViewDelegate {
         switch status {
         case "done": Theme.green
         case "failed": Theme.red
-        default: Theme.yellow
+        default: Theme.amber
         }
     }
 
@@ -544,11 +567,15 @@ final class TranscriptView: NSScrollView, NSTextViewDelegate {
         guard open else { return }
         let width = String(diff.lines.reduce(0) { max($0, $1.line ?? 0) }).count
         let hanging = CGFloat(width + 3) * Theme.cell * 13 / 14
-        let first = Theme.paragraph(indent: Self.indent + 10, hanging: hanging, tail: -8, before: long ? 5 : 7, height: 23)
-        let rest = Theme.paragraph(indent: Self.indent + 10, hanging: hanging, tail: -8, height: 23)
+        let first = Theme.paragraph(
+            indent: Self.indent + Theme.scaled(10), hanging: hanging, tail: -Theme.scaled(8),
+            before: long ? 5 : 7, height: 23)
+        let rest = Theme.paragraph(
+            indent: Self.indent + Theme.scaled(10), hanging: hanging, tail: -Theme.scaled(8), height: 23)
         for (index, row) in diff.lines.enumerated() {
             var attributes: [NSAttributedString.Key: Any] = [
-                .font: Theme.code, .paragraphStyle: index == 0 ? first : rest, .baselineOffset: 3.5,
+                .font: Theme.code, .paragraphStyle: index == 0 ? first : rest,
+                .baselineOffset: Theme.scaled(3.5),
             ]
             let sign: String
             switch row.kind {
@@ -588,9 +615,11 @@ final class TranscriptView: NSScrollView, NSTextViewDelegate {
                 key: key, into: out)
             if !open { lines = lines.suffix(Self.outputTail) }
         }
-        let fill = TextFill(Theme.codeFill, indent: Self.indent, padding: 6)
-        let first = Theme.paragraph(indent: Self.indent + 10, tail: -10, before: 13)
-        let rest = Theme.paragraph(indent: Self.indent + 10, tail: -10)
+        let fill = TextFill(Theme.codeFill, indent: Self.indent, padding: Theme.scaled(6))
+        let first = Theme.paragraph(
+            indent: Self.indent + Theme.scaled(10), tail: -Theme.scaled(10), before: 13)
+        let rest = Theme.paragraph(
+            indent: Self.indent + Theme.scaled(10), tail: -Theme.scaled(10))
         var rows = lines.map(String.init)
         if cut, hidden <= 0 || open { rows.insert("… earlier output was not kept", at: 0) }
         let start = out.length
@@ -666,18 +695,22 @@ private final class TranscriptLayoutManager: NSLayoutManager {
                         width: container.size.width - fill.indent,
                         height: last.maxY - first.minY + fill.padding * 2)
                     fill.color.setFill()
-                    let radius: CGFloat = fill.padding > 0 ? 6 : 0
+                    let radius: CGFloat = fill.padding > 0 ? fill.padding : 0
                     NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
                 }
                 index = NSMaxRange(run)
             }
             textStorage.enumerateAttribute(.clipDot, in: characters) { value, range, _ in
-                guard let color = value as? NSColor else { return }
+                guard let mark = value as? ClipDot else { return }
                 let glyph = glyphIndexForCharacter(at: range.location)
                 guard glyph < numberOfGlyphs else { return }
                 let line = lineFragmentUsedRect(forGlyphAt: glyph, effectiveRange: nil)
-                color.setFill()
-                NSBezierPath(ovalIn: NSRect(x: origin.x + 2, y: origin.y + line.minY + 5, width: 8, height: 8)).fill()
+                mark.color.setFill()
+                NSBezierPath(
+                    ovalIn: NSRect(
+                        x: origin.x + mark.x, y: origin.y + line.minY + mark.offset,
+                        width: mark.size, height: mark.size)
+                ).fill()
             }
         }
         super.drawBackground(forGlyphRange: glyphs, at: origin)

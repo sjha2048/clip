@@ -4,7 +4,7 @@ import AppKit
 
 @MainActor
 final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelegate {
-    private static let width: CGFloat = 680
+    private static let baseWidth: CGFloat = 680
     /// Key codes of 1…9, which are the same keys on every layout.
     private static let digitKeys: [UInt16] = [18, 19, 20, 21, 23, 22, 26, 28, 25]
 
@@ -47,11 +47,15 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
     /// How much of the conversation stays in view when a card makes the window grow.
     private static let cardContext: CGFloat = 96
 
-    let panel = ClipPanel(width: ConversationController.width)
+    let panel = ClipPanel(width: ConversationController.baseWidth * Theme.scale)
     let view = ConversationContentView()
     private let daemon: DaemonSending
     /// Set by `--render-states`: the views are filled but no window is ever shown.
     var offscreen = false
+    /// Called when ⌘+ / ⌘− / ⌘0 changed the text size, so Settings can show it.
+    var onStyleChanged: () -> Void = {}
+    private var renderedScale: CGFloat = Theme.scale
+    private var renderedLight = Theme.isLight
     var fixtureSource: (appName: String, capture: Capture?)?
     /// The clock the list's ages are told by.
     var now: () -> Date = Date.init
@@ -137,6 +141,7 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
     private var fullHeight = false
     private var userWidth: CGFloat?
     private var userHeight: CGFloat?
+    private var liveResizeStartSize: NSSize?
     /// Where the top of the window rests; it grows downwards from here.
     private var top: CGFloat = 0
     private var placing = false
@@ -201,6 +206,7 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
             self.panel.makeFirstResponder(self.textView)
             self.textView.paste(nil)
         }
+        view.onAppearanceChange = { [weak self] in self?.applyStyleChange() }
 
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
@@ -213,6 +219,20 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
     }
 
     private var isShown: Bool { offscreen || panel.isVisible }
+
+    private var defaultWidth: CGFloat { Self.baseWidth * Theme.scale }
+
+    /// Re-applies the current appearance and text size to the window.
+    func applyStyleChange() {
+        let scale = Theme.scale
+        let light = Theme.isLight
+        panel.applyStyle()
+        guard light != renderedLight || scale != renderedScale else { return }
+        renderedLight = light
+        renderedScale = scale
+        view.restyle()
+        render()
+    }
 
     // MARK: - Summon / Dismiss
 
@@ -401,14 +421,15 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
 
     private func showPanel() {
         if !offscreen { panel.animationBehavior = .none }
+        applyStyleChange()
         // A pinned window that is opened to something else stays where the user has it.
         if !panel.isVisible {
             let visible = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? visibleFrame
             let screen = offscreen ? visibleFrame : visible
             top = screen.maxY - screen.height * 0.18
-            place(NSRect(
-                x: screen.midX - (userWidth ?? Self.width) / 2, y: top - 136, width: userWidth ?? Self.width,
-                height: 136))
+            let width = min(userWidth ?? defaultWidth, screen.width - 24)
+            let height = Theme.scaled(136)
+            place(NSRect(x: screen.midX - width / 2, y: top - height, width: width, height: height))
         }
         render()
         guard !offscreen else { return }
@@ -437,25 +458,27 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         view.needsLayout = true
         guard !panel.inLiveResize else { return }
         let visible = visibleFrame
-        let width = min(userWidth ?? Self.width, visible.width - 24)
+        let width = min(userWidth.map { max($0, panel.minSize.width) } ?? defaultWidth, visible.width - 24)
         let expanded = view.showsTranscript || view.showsMenu
         // The conversation, also behind its menu and while one picked there opens.
         let conversation = !shrunk && (loaded || (menuOpen && conversationId != nil))
         if conversation, !menuOpen {
             let around = view.naturalHeight(width: width)
-            if view.hasCards { grown = max(grown, around + Self.cardContext) }
+            if view.hasCards { grown = max(grown, around + Theme.scaled(Self.cardContext)) }
             if !roomy {
                 roomy = WindowPolicy.needsRoom(
                     screen: visible.height, content: around + view.transcript.fittingHeight(width: width))
             }
         }
         let height = WindowPolicy.height(
-            screen: visible.height, expanded: expanded, full: fullHeight, chosen: userHeight,
+            screen: visible.height, expanded: expanded, full: fullHeight,
+            chosen: userHeight.map { max($0, panel.minSize.height) },
             conversation: conversation, roomy: roomy || menuOpen,
             content: conversation ? grown : view.naturalHeight(width: width))
         let ceiling = expanded && fullHeight ? visible.maxY - 12 : top
         let y = max(ceiling - height, visible.minY + 12)
-        let frame = NSRect(x: panel.frame.midX - width / 2, y: y, width: width, height: height)
+        let x = min(max(panel.frame.midX - width / 2, visible.minX + 12), visible.maxX - 12 - width)
+        let frame = NSRect(x: x, y: y, width: width, height: height)
         if frame != panel.frame { place(frame) }
     }
 
@@ -467,12 +490,21 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         view.needsLayout = true
     }
 
-    /// A size the user chose is kept.
+    func windowWillStartLiveResize(_ notification: Notification) {
+        liveResizeStartSize = panel.frame.size
+    }
+
+    /// A size the user chose is kept, each dimension only when it actually changed.
     func windowDidEndLiveResize(_ notification: Notification) {
-        userWidth = panel.frame.width
+        let start = liveResizeStartSize
+        liveResizeStartSize = nil
+        let end = panel.frame.size
+        let changedWidth = start.map { abs(end.width - $0.width) > 0.5 } ?? true
+        let changedHeight = start.map { abs(end.height - $0.height) > 0.5 } ?? true
+        if changedWidth { userWidth = end.width }
         top = panel.frame.maxY
-        if view.showsTranscript || view.showsMenu {
-            userHeight = panel.frame.height
+        if view.showsTranscript || view.showsMenu, changedHeight {
+            userHeight = end.height
             fullHeight = false
         }
         resize()
@@ -1134,14 +1166,30 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
     }
 
     private func command(_ event: NSEvent) -> Bool {
-        guard event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command else { return false }
+        let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
+        let key = event.charactersIgnoringModifiers?.lowercased()
+        if flags == .command || flags == [.command, .shift] {
+            if key == "+" || key == "=" {
+                if Theme.increaseScale() { styleChanged() }
+                return true
+            }
+            if key == "-" {
+                if Theme.decreaseScale() { styleChanged() }
+                return true
+            }
+            if key == "0" {
+                if Theme.resetScale() { styleChanged() }
+                return true
+            }
+        }
+        guard flags == .command else { return false }
         if let index = Self.digitKeys.firstIndex(of: event.keyCode) {
             // Held keys must not answer the next approval too.
             if !event.isARepeat { pick(index) }
             return true
         }
         // Caps Lock makes these capitals.
-        switch event.charactersIgnoringModifiers?.lowercased() {
+        switch key {
         case ".": stop()
         case "n": newSession()
         case "k": toggleMenu()
@@ -1151,6 +1199,11 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         default: return false
         }
         return true
+    }
+
+    private func styleChanged() {
+        applyStyleChange()
+        onStyleChanged()
     }
 
     // MARK: - Daemon Events

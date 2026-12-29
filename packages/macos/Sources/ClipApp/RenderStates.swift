@@ -50,6 +50,13 @@ struct RenderStates {
         }
     }
 
+    /// Scenes rendered at every text size and appearance to spot clipping and overlap.
+    private static let mainScenes: Set<String> = [
+        "01-new-page", "04-conversation", "05-long-reply", "07-diff-expanded", "08-command-output",
+        "09-approval-long", "10-question", "15-list-pull-request", "18-menu", "20-show-all-open",
+        "21-read-only", "26-decision", "29-draft-long", "31-pinned", "33-waiting-elsewhere-list",
+    ]
+
     func run() {
         Self.drawPanelsAsActive()
         do {
@@ -58,7 +65,25 @@ struct RenderStates {
             FileHandle.standardError.write(Data("clip: \(error)\n".utf8))
             exit(1)
         }
-        // The conversation window is dark in both appearances; Settings follows the system.
+        let scenes = Self.windowScenes() + Self.listScenes() + Self.returnScenes()
+        func render(_ selected: [(String, (WindowScene) -> Void)], suffix: String) {
+            for (name, fill) in selected {
+                let daemon = Recorder()
+                let controller = ConversationController(daemon: daemon)
+                controller.offscreen = true
+                controller.now = { Self.listNow }
+                controller.fixtureSource = (
+                    "Google Chrome", .tab(url: "https://github.com/example/clip/pull/11", title: "Model picker")
+                )
+                controller.present()
+                fill(WindowScene(controller: controller, daemon: daemon))
+                write(controller.view, background: .black, margin: 16, "window-\(name)\(suffix)")
+            }
+        }
+
+        // Settings follows the system; Clip's window follows Theme's chosen appearance.
+        Theme.setScale(WindowStyle.defaultScale, persist: false)
+        Theme.setAppearance(.system, persist: false)
         for appearance in [("light", NSAppearance.Name.aqua), ("dark", NSAppearance.Name.darkAqua)] {
             NSApp.appearance = NSAppearance(named: appearance.1)
             let hotKey = HotKeyController {}
@@ -81,15 +106,21 @@ struct RenderStates {
                 Self.menuBarPreview(waitingAndFinished), background: .windowBackgroundColor, margin: 8,
                 "menubar-finished-waiting-\(appearance.0)")
         }
-        for (name, fill) in Self.windowScenes() + Self.listScenes() + Self.returnScenes() {
-            let daemon = Recorder()
-            let controller = ConversationController(daemon: daemon)
-            controller.offscreen = true
-            controller.now = { Self.listNow }
-            controller.fixtureSource = ("Google Chrome", .tab(url: "https://github.com/example/clip/pull/11", title: "Model picker"))
-            controller.present()
-            fill(WindowScene(controller: controller, daemon: daemon))
-            write(controller.view, background: .black, margin: 16, "window-\(name)")
+        NSApp.appearance = nil
+
+        // Every scene at the default size and in dark, then the main scenes at each size and appearance.
+        Theme.setScale(WindowStyle.defaultScale, persist: false)
+        Theme.setAppearance(.dark, persist: false)
+        render(scenes, suffix: "")
+        for appearance in [Theme.Appearance.light, .dark] {
+            for scale in [CGFloat(0.85), CGFloat(1.0), CGFloat(1.6)] {
+                Theme.setScale(scale, persist: false)
+                Theme.setAppearance(appearance, persist: false)
+                let percent = Int((scale * 100).rounded())
+                render(
+                    scenes.filter { Self.mainScenes.contains($0.0) },
+                    suffix: "-\(percent)-\(appearance.rawValue)")
+            }
         }
     }
 

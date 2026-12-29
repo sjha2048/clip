@@ -64,6 +64,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let settings = SettingsController(hotKey: hotKey)
         settings.daemon = daemon
+        settings.onStyleChanged = { [weak window] in window?.applyStyleChange() }
+        window.onStyleChanged = { [weak settings] in settings?.styleChanged() }
         self.settings = settings
 
         let menuBar = MenuBarController()

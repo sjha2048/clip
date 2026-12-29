@@ -1,12 +1,14 @@
 import AppKit
 
-/// Settings window: shortcut recorder, Chrome companion opt-in/removal, and permission help.
+/// Settings window: window text size and appearance, shortcut recorder, Chrome companion
+/// opt-in/removal, and permission help.
 @MainActor
 final class SettingsController: NSObject, NSWindowDelegate {
     private static let companionKey = "companionDaemonPath"
 
     private let hotKey: HotKeyController
     var onShortcutChanged: () -> Void = {}
+    var onStyleChanged: () -> Void = {}
 
     private var window: NSWindow?
     private var recorder: Any?
@@ -20,6 +22,8 @@ final class SettingsController: NSObject, NSWindowDelegate {
     var daemon: DaemonSending?
     private let harnessPopup = NSPopUpButton()
     private let modelPopup = NSPopUpButton()
+    private let textSizePopup = NSPopUpButton()
+    private let appearancePopup = NSPopUpButton()
     private let modelReasonLabel = Views.wrapping(11.5, color: .secondaryLabelColor, lines: 4)
     private var finishSoundCheckbox: NSButton?
     private let repoRootsField = NSTextField()
@@ -109,6 +113,30 @@ final class SettingsController: NSObject, NSWindowDelegate {
         finishSound.state = UserDefaults.standard.bool(forKey: NotificationRules.finishSoundKey) ? .on : .off
         finishSoundCheckbox = finishSound
         section.addArrangedSubview(finishSound)
+
+        heading("Window")
+        let textSizeLabel = Views.label(12, weight: .medium, color: .labelColor)
+        textSizeLabel.stringValue = "Text size:"
+        textSizeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        textSizePopup.removeAllItems()
+        textSizePopup.addItems(withTitles: Theme.scaleSteps.map { "\(Int(($0 * 100).rounded()))%" })
+        textSizePopup.widthAnchor.constraint(equalToConstant: 96).isActive = true
+        textSizePopup.target = self
+        textSizePopup.action = #selector(textSizeChanged)
+        textSizePopup.setAccessibilityLabel("Text size")
+        section.addArrangedSubview(Views.row([textSizeLabel, textSizePopup]))
+
+        let appearanceLabel = Views.label(12, weight: .medium, color: .labelColor)
+        appearanceLabel.stringValue = "Appearance:"
+        appearanceLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        appearancePopup.removeAllItems()
+        appearancePopup.addItems(withTitles: Theme.Appearance.allCases.map(\.title))
+        appearancePopup.widthAnchor.constraint(equalToConstant: 120).isActive = true
+        appearancePopup.target = self
+        appearancePopup.action = #selector(appearanceChanged)
+        appearancePopup.setAccessibilityLabel("Appearance")
+        section.addArrangedSubview(Views.row([appearanceLabel, appearancePopup]))
+        updateStyleControls()
         heading("Chrome extension")
         if ClipVariant.isDev {
             note("The Chrome extension connects to the release Clip only. This build can't set it up or remove it.")
@@ -188,6 +216,7 @@ final class SettingsController: NSObject, NSWindowDelegate {
         finishSoundCheckbox?.state =
             UserDefaults.standard.bool(forKey: NotificationRules.finishSoundKey) ? .on : .off
         rootsSavedLabel.stringValue = ""
+        updateStyleControls()
         if let state = modelState {
             applyModelState(state)
         } else {
@@ -196,6 +225,36 @@ final class SettingsController: NSObject, NSWindowDelegate {
         display(
             shortcut: hotKey.shortcut, status: hotKey.status,
             extensionSetUp: UserDefaults.standard.string(forKey: Self.companionKey) != nil)
+    }
+
+    /// Keeps the settings controls in step with a text size changed by the window's shortcuts.
+    func styleChanged() {
+        updateStyleControls()
+    }
+
+    private func updateStyleControls() {
+        if let index = Theme.scaleSteps.firstIndex(where: { abs($0 - Theme.scale) < 0.001 }),
+           index < textSizePopup.numberOfItems {
+            textSizePopup.selectItem(at: index)
+        }
+        if let index = Theme.Appearance.allCases.firstIndex(of: Theme.appearance),
+           index < appearancePopup.numberOfItems {
+            appearancePopup.selectItem(at: index)
+        }
+    }
+
+    @objc private func textSizeChanged() {
+        let index = textSizePopup.indexOfSelectedItem
+        guard Theme.scaleSteps.indices.contains(index) else { return }
+        if Theme.setScale(Theme.scaleSteps[index]) { onStyleChanged() }
+    }
+
+    @objc private func appearanceChanged() {
+        let index = appearancePopup.indexOfSelectedItem
+        let modes = Theme.Appearance.allCases
+        guard modes.indices.contains(index) else { return }
+        Theme.setAppearance(modes[index])
+        onStyleChanged()
     }
 
     func updateModelState(_ state: ModelStateInfo) {
@@ -321,6 +380,7 @@ final class SettingsController: NSObject, NSWindowDelegate {
         repoRootsField.stringValue = Self.defaultRepoRoots.joined(separator: ", ")
         finishSoundCheckbox?.state = finishSound ? .on : .off
         harnessSavedLabel.stringValue = ""
+        updateStyleControls()
         display(shortcut: .standard, status: .registered, extensionSetUp: false)
         return window.contentView!
     }
