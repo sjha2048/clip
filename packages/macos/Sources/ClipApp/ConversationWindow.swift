@@ -5,6 +5,7 @@ import AppKit
 @MainActor
 final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelegate {
     private static let baseWidth: CGFloat = 680
+    private static let draftFile = ClipPaths.stateDir.appendingPathComponent("drafts.json")
     /// Key codes of 1…9, which are the same keys on every layout.
     private static let digitKeys: [UInt16] = [18, 19, 20, 21, 23, 22, 26, 28, 25]
 
@@ -21,15 +22,6 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         var stopped = false
     }
 
-    /// Unsent text kept for a page, with the session it was meant for.
-    private struct Draft {
-        let text: String
-        /// Nil is a new session.
-        let session: String?
-        /// The session is the user's choice, not just the list's first.
-        let chosen: Bool
-    }
-
     /// What was open on a page when the window was hidden; the shortcut goes back to it.
     private struct LeftOpen {
         let conversationId: String
@@ -39,7 +31,6 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         /// Nil is the end of the conversation.
         let place: TranscriptView.Place?
     }
-
     /// More sessions than this collapse behind "Show all".
     private static let listLimit = 5
     /// The key of text typed on a page Clip has not named yet.
@@ -122,7 +113,10 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
     private var requestCards: [String: (card: CardView, numbered: Bool)] = [:]
     private var announcementPlanner = AnnouncementPlanner()
 
-    private var drafts: [String: Draft] = [:]
+    private let draftStore: DraftStore
+    private var drafts: [String: Draft] = [:] {
+        didSet { saveDrafts() }
+    }
     private var labels: [String: String] = [:]
     /// The title of the page in front, with its name.
     private var pageTitle: String?
@@ -149,8 +143,10 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
 
     private var textView: PromptTextView { view.promptView }
 
-    init(daemon: DaemonSending) {
+    init(daemon: DaemonSending, draftStore: DraftStore? = nil) {
         self.daemon = daemon
+        self.draftStore = draftStore ?? DraftStore(fileURL: Self.draftFile)
+        self.drafts = self.draftStore.load()
         super.init()
         panel.contentView = view
         panel.delegate = self
@@ -216,6 +212,14 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
                   app.processIdentifier != getpid()
             else { return }
             MainActor.assumeIsolated { self?.previousApp = app }
+        }
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.stashDraft()
+                self?.draftStore.flush()
+            }
         }
     }
 
@@ -391,16 +395,29 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         }
     }
 
-    private func stashDraft() {
+    /// The unsent text in the prompt and the page it is for. A conversation still opening has no state
+    /// yet, and may belong to another page than the one in front.
+    private var promptDraft: (page: String, draft: Draft)? {
         let unbound = conversationId == nil ? Self.unboundPage : nil
-        // One still opening has no state yet, and may belong to another page than the one in front.
-        guard let taskId = state?.taskId ?? summary?.taskId ?? current.task?.taskId ?? unbound,
+        guard let page = state?.taskId ?? summary?.taskId ?? current.task?.taskId ?? unbound,
               !textView.string.isBlank
-        else { return }
+        else { return nil }
         // Once the list is up the prompt names its target, also one the user did not choose.
-        drafts[taskId] = Draft(
+        return (page, Draft(
             text: textView.string, session: conversationId ?? selection,
-            chosen: conversationId != nil || userChose || listShown)
+            chosen: conversationId != nil || userChose || listShown))
+    }
+
+    private func stashDraft() {
+        if let (page, draft) = promptDraft { drafts[page] = draft }
+    }
+
+    private func saveDrafts() {
+        var all = drafts
+        if let (page, draft) = promptDraft { all[page] = draft }
+        // Without a page it would come back on whichever unnamed page is next, days later.
+        all[Self.unboundPage] = nil
+        draftStore.save(all)
     }
 
     /// Back on the start screen, what was typed there comes back, if it is still aimed the same way.
@@ -607,6 +624,9 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
 
     private func bound(_ task: DurableTask, snapshot: JSONValue?, changes: [ChangeEntry]) {
         current.task = task
+        if case .object(let fields) = snapshot, case .string("revoked") = fields["accessState"] {
+            drafts[task.taskId] = nil
+        }
         self.snapshot = snapshot
         self.changes = changes
         labels[task.taskId] = switch task.kind {
@@ -630,8 +650,8 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         if textView.string.isEmpty, let draft = drafts[task.taskId],
            conversationId == nil || draft.session == conversationId {
             drafts[task.taskId] = nil
-            setText(draft.text)
             if draft.chosen { (selection, userChose) = (draft.session, true) }
+            setText(draft.text)
         }
         if listTask != task.taskId { requestList(task.taskId) }
         flushQueued()
@@ -942,6 +962,14 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         // A refused ⌘T says nothing about whether the conversation can be shown.
         let terminal = terminalAsked.remove(id) != nil
         let wasShown = conversationId == id
+        var removedTaskIds: Set<String> = []
+        if message == ConversationMessage.removed {
+            if let state, state.conversationId == id { removedTaskIds.insert(state.taskId) }
+            if let summary, summary.conversationId == id { removedTaskIds.insert(summary.taskId) }
+            for row in pageSessions + elsewhere where row.conversationId == id {
+                removedTaskIds.insert(row.taskId)
+            }
+        }
         var concernsThisWindow = wasShown || terminal
         if wasShown {
             requestCards.values.forEach { $0.card.isAnswered = false }
@@ -965,6 +993,7 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         }
         if !terminal, let index = unconfirmed.firstIndex(where: { $0.conversationId == id }) {
             let sent = unconfirmed.remove(at: index)
+            if message == ConversationMessage.removed { removedTaskIds.insert(sent.taskId) }
             concernsThisWindow = true
             if sent.start != nil {
                 unconfirmed.removeAll { $0.conversationId == id }
@@ -977,6 +1006,7 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
             giveBack(sent, first: sent.start != nil, wasShown: wasShown)
             if !isShown { onBackgroundFailure(message, sent.taskId) }
         }
+        for taskId in removedTaskIds { drafts[taskId] = nil }
         guard isShown, concernsThisWindow else { return }
         notice = (message, true)
         render()
@@ -1357,6 +1387,7 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         textView.setSelectedRange(NSRange(location: (text as NSString).length, length: 0))
         textView.needsDisplay = true
         view.needsLayout = true
+        saveDrafts()
     }
 
     func textView(_ textView: NSTextView, shouldChangeTextIn range: NSRange, replacementString: String?) -> Bool {
@@ -1364,6 +1395,7 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
     }
 
     func textDidChange(_ notification: Notification) {
+        saveDrafts()
         if notice != nil || view.showsList {
             notice = nil
             render()

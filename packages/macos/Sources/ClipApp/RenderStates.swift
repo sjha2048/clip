@@ -69,7 +69,7 @@ struct RenderStates {
         func render(_ selected: [(String, (WindowScene) -> Void)], suffix: String) {
             for (name, fill) in selected {
                 let daemon = Recorder()
-                let controller = ConversationController(daemon: daemon)
+                let controller = ConversationController(daemon: daemon, draftStore: DraftStore(fileURL: nil))
                 controller.offscreen = true
                 controller.now = { Self.listNow }
                 controller.fixtureSource = (

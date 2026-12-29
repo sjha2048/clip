@@ -22,7 +22,7 @@ final class WarmBenchmark {
 
     private static let probe: [(character: String, keyCode: UInt16)] = [("c", 8), ("l", 37), ("i", 34), ("p", 35)]
 
-    private let window = ConversationController(daemon: NoDaemon())
+    private let window = ConversationController(daemon: NoDaemon(), draftStore: DraftStore(fileURL: nil))
     private var prompt: PromptTextView { window.view.promptView }
     private let iterations: Int
 
