@@ -28,9 +28,18 @@ interface Choice {
   path: string;
 }
 
-/** The checkout a new session on the task's page uses, whether or not it still exists. */
-export function repoRootFor(stateDir: string, task: DurableTask, repo: RepoRef | undefined): string | undefined {
-  return loadPins(stateDir)[task.scopedKey] ?? (repo ? matchLocalRepo(repo, stateDir) : undefined) ?? task.repoRoot;
+/**
+ * The checkout a new session on the task's page uses, whether or not it still exists. `key` is the one
+ * the task is about to have.
+ */
+export function repoRootFor(
+  stateDir: string,
+  task: DurableTask,
+  repo: RepoRef | undefined,
+  key = task.scopedKey,
+): string | undefined {
+  const pins = loadPins(stateDir);
+  return pins[key] ?? pins[task.scopedKey] ?? (repo ? matchLocalRepo(repo, stateDir) : undefined) ?? task.repoRoot;
 }
 
 /** The checkout a worktree belongs to: its `.git` file points at `<checkout>/.git/worktrees/<id>`. */

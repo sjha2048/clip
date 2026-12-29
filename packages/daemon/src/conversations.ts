@@ -341,18 +341,24 @@ export class Conversations {
       throw new Error(`Clip can't find ${command}, so this wasn't sent. Choose Set Up Clip… in the menu bar.`);
     }
 
-    const capture = snapshot ?? this.opts.runtime.snapshotOf(task);
-    this.opts.runtime.acceptSnapshot(task, capture);
-    const root = repoRootFor(this.opts.stateDir, task, capture.artifact?.repo);
+    // Accepting the page moves the task's sessions to its profile, so every refusal comes before it.
+    const { runtime, stateDir } = this.opts;
+    const capture = snapshot ?? runtime.snapshotOf(task);
+    const key = runtime.keyWith(task, capture);
+    const root = repoRootFor(stateDir, task, capture.artifact?.repo, key);
     if (root !== undefined && fs.statSync(root, { throwIfNoEntry: false })?.isDirectory() !== true) {
       throw new Error(`The checkout at ${root} is gone. Choose another folder for this page, then try again.`);
     }
+    if (this.store.findRunningConversation(key) ?? this.store.findRunningConversation(task.scopedKey)) {
+      throw new Error(RUNNING_ELSEWHERE);
+    }
+
+    runtime.acceptSnapshot(task, capture);
     task.objective ??= prompt.slice(0, 240);
     this.store.upsertTask(task);
     for (const other of this.live.values()) {
       if (other.row.taskId === taskId) other.row.scopedKey = task.scopedKey;
     }
-    if (this.store.findRunningConversation(task.scopedKey)) throw new Error(RUNNING_ELSEWHERE);
 
     const now = Date.now();
     const conversation = this.add({
@@ -714,7 +720,8 @@ export class Conversations {
     if (!handed) conversation.unsent = true;
     if (!added) this.push(conversation, conversation.transcript.addMessage(prompt));
     this.push(conversation, conversation.transcript.endTurn());
-    if (status === "stopped" && (signal.aborted || !conversation.redirected)) note = "Stopped";
+    // Said instead, a message takes the place of the note, unless it was taken back since.
+    if (status === "stopped" && (signal.aborted || !conversation.redirected || held === undefined)) note = "Stopped";
     // The held message starts a turn at once, which would clear the error unseen.
     if (status === "failed" && held !== undefined) note = failure;
     if (note) this.push(conversation, conversation.transcript.setNote(`clip-turn-${row.turns}`, note));

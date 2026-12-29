@@ -350,6 +350,16 @@ describe("github", () => {
     expect(capture.coverage).toBe("partial");
   });
 
+  test("a comment read twice keeps the thread state of either", () => {
+    const comments = [
+      { id: "discussion_r7", text: "Rename this" },
+      { id: "discussion_r7", text: "Rename this", resolved: false, thread: "t7" },
+    ];
+    expect(parsePage(page("github", "https://github.com/acme/web/pull/7", { comments })).structured?.reviewComments).toEqual([
+      { id: "7", author: undefined, text: "Rename this", resolved: false, thread: "t7" },
+    ]);
+  });
+
   test("keeps whether a comment's thread is resolved only where the page says", () => {
     const capture = parsePage(
       page("github", "https://github.com/acme/web/pull/7", {

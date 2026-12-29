@@ -690,6 +690,37 @@ describe("decidePermission", () => {
     }
   });
 
+  test("asks before single files are removed elsewhere, except temporary ones", () => {
+    for (const command of ["rm -f /etc/hosts", "rm ~/.ssh/id_ed25519", "rm ../other/a.txt", "cd ~ && rm notes.txt"]) {
+      expect(judge(command)).toEqual({ action: "ask", reason: "Deletes files outside this project" });
+    }
+    for (const command of ["rm -f a.txt", "rm /tmp/out.log", 'rm -f "$file"', `rm ${FOLDER}/a.txt`]) {
+      expect(judge(command)).toEqual({ action: "allow" });
+    }
+  });
+
+  test("finds what a shell runs however its options are written", () => {
+    for (const flags of ["-ce", "-c --", "-lc", "-c -o pipefail", "-euo pipefail -c"]) {
+      expect(judge(`bash ${flags} 'git push --force'`)).toMatchObject({ action: "ask" });
+      expect(judge(`bash ${flags} 'bun test'`)).toEqual({ action: "allow" });
+    }
+    expect(judge("pnpm -F @acme/pkg publish")).toMatchObject({ reason: "Publishes a package" });
+  });
+
+  test("refuses only a push that a draft can send: one to a branch", () => {
+    expect(judge("git push origin HEAD:refs/heads/fix/tab", PR)).toMatchObject({ action: "refuse" });
+    for (const target of ["refs/for/main", "refs/notes/commits", "refs/heads/clip/pr-42"]) {
+      expect(judge(`git push origin HEAD:${target}`, PR)).toMatchObject({ action: "ask" });
+    }
+  });
+
+  test("takes the name of a file tool's file as it is", () => {
+    for (const file of ["src/routes/$id.tsx", "src/{a,b}.ts"]) {
+      const toolCall = { toolCallId: "t", rawInput: { path: file } };
+      expect(decidePermission({ toolCall, options: ROUTINE }, PAGE)).toEqual({ action: "allow" });
+    }
+  });
+
   test("asks whenever omp's own settings do, which offers no 'Always reject'", () => {
     const settings = { action: "ask", reason: "Your omp settings ask about this" } as const;
     const forced = [option("allow_once"), option("reject_once")];

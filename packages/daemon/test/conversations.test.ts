@@ -749,6 +749,21 @@ describe("conversations", () => {
     expect(log("cancel")).toHaveLength(1);
   });
 
+  test("what was to be done instead can be taken back, which leaves the turn stopped and says so", async () => {
+    const { start } = await setup();
+    const window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    const id = await window.start(task.taskId, "CARRYON", "waiting");
+
+    const from = window.messages.length;
+    const request = firstRequest(window, id).id;
+    window.send({ type: "conversation_prompt", conversationId: id, prompt: "Move it", rejects: request });
+    window.send({ type: "conversation_take_back", conversationId: id });
+    expect((await window.next("conversation_taken_back", from)).held).toBe("Move it");
+    await window.reaches(id, from, "stopped");
+    expect(window.lines(id)).toEqual(["message: CARRYON", "note: Stopped"]);
+  });
+
   test("what was to be done instead still arrives when the turn fails or has already ended", async () => {
     const { start, log } = await setup();
     const window = await start();
@@ -1219,6 +1234,35 @@ describe("conversations", () => {
     expect((await window.next("task_folder", from)).folder).toMatchObject({ path: chosen, chosen: true });
     const started = await window.start(task.taskId, "try");
     expect(window.states.get(started)?.status).toBe("idle");
+  });
+
+  test("a refused start changes nothing about the page's earlier sessions", async () => {
+    const env = await setup();
+    const window = await env.start();
+    const { runtime } = env.daemon;
+    const { task } = await window.page(TICKET, "PAY-214", "Refunds fail");
+    const earlier = await window.start(task.taskId, "hello");
+    const checkout = path.join(env.root, "gone-checkout");
+    fs.mkdirSync(checkout);
+    setPinnedRepo(env.stateDir, task.scopedKey, checkout);
+    fs.rmSync(checkout, { recursive: true });
+
+    // The same page in a Chrome profile, where the user picks the work done before it was known.
+    const known = await runtime.invoke("inv", { url: TICKET, title: "PAY-214", text: "Refunds fail", scope: { profile: "work" } });
+    expect(known.bindingStatus).toBe("ambiguous");
+    const start = { type: "conversation_start", taskId: task.taskId, prompt: "try", snapshot: known.snapshot } as const;
+    expect(await window.refused({ ...start, conversationId: crypto.randomUUID() })).toContain("is gone");
+    expect(runtime.store.getTask(task.taskId)!.scopedKey).toBe(task.scopedKey);
+    expect(runtime.store.listConversations(task.scopedKey).map((row) => row.id)).toEqual([earlier]);
+
+    fs.mkdirSync(checkout);
+    const id = crypto.randomUUID();
+    const from = window.messages.length;
+    window.send({ ...start, conversationId: id });
+    await window.reaches(id, from, "idle");
+    const { scopedKey } = runtime.store.getTask(task.taskId)!;
+    expect(scopedKey).not.toBe(task.scopedKey);
+    expect(runtime.store.listConversations(scopedKey).map((row) => row.id).sort()).toEqual([earlier, id].sort());
   });
 
   test("a session on an address-only page keeps its read line after being left and reopened", async () => {

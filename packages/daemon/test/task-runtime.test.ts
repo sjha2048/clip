@@ -308,6 +308,20 @@ describe("identity", () => {
     expect(personal.task.taskId).not.toBe(task.taskId);
   });
 
+  test("a choice between tasks says nothing of what changed on a page whose access was removed", async () => {
+    await open(jira(["Downloads resume"]));
+    const { task } = await open(jira(["Downloads resume", "A secret criterion"]));
+    await send(task);
+    runtime.recordDecision(task.taskId, { text: "Resume first", status: "confirmed" });
+    const changed = (await open(jira(["Downloads resume", "Another secret"]))).task;
+    expect(JSON.stringify(changed.pendingChanges)).toContain("secret");
+    runtime.revokeSource("jira:APP-7");
+    const choice = await open({ ...jira(["Downloads resume"]), scope: { profile: "work" } });
+    const earlier = choice.candidates!.find((candidate) => candidate.task.taskId === task.taskId)!;
+    expect(earlier.task.pendingChanges).toEqual([]);
+    expect([choice.pendingChanges, choice.task.pendingChanges, earlier.suggestions]).toEqual([[], [], []]);
+  });
+
   test("content captured in one Chrome profile cannot be sent to another profile's task", async () => {
     const work = await open({ ...notion("Work text"), scope: { profile: "work" } });
     const personal = await open({ ...notion("Personal text"), scope: { profile: "personal" } });

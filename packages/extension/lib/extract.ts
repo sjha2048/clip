@@ -503,18 +503,22 @@ export function parsePage(raw: RawPage): PageCapture {
     return items.slice(0, MAX_ITEMS);
   };
   const messages = (list: RawMessage[] | undefined) => {
-    const seen = new Set<string>();
+    const seen = new Map<string, { resolved?: boolean; thread?: string }>();
     return capped(
       (list ?? []).flatMap((m) => {
         const text = clean(m.text);
         if (!text) return [];
         const id = m.id?.match(/(\d+)(?!.*\d)/)?.[1];
-        if (id) {
-          if (seen.has(id)) return [];
-          seen.add(id);
-        }
         const state = m.resolved === undefined ? undefined : { resolved: m.resolved, thread: m.thread };
-        return [{ id, author: line(m.author) || undefined, text, ...state }];
+        const known = id === undefined ? undefined : seen.get(id);
+        if (known) {
+          // A wrapper seen first may not say whether its thread is resolved.
+          if (known.resolved === undefined) Object.assign(known, state);
+          return [];
+        }
+        const message = { id, author: line(m.author) || undefined, text, ...state };
+        if (id) seen.set(id, message);
+        return [message];
       }),
     );
   };

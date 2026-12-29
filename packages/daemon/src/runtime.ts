@@ -362,20 +362,23 @@ export class TaskRuntime {
   }
 
   private describe(invocationId: string, { task, snapshot, choice, earlier, missing }: Binding): InvocationResult {
+    const revoked = this.store.revocations();
+    // Changes quote the page, so removed access withholds them.
+    const shown = (of: DurableTask): DurableTask => (revoked([of.scopedKey]) ? { ...of, pendingChanges: [] } : of);
     return {
       invocationId,
       bindingStatus: choice ? "ambiguous" : task.kind === "scratch" ? "scratch" : "bound",
       ambiguityReason: choice?.reason,
       candidates: choice?.candidates.map((candidate) => ({
         ...candidate,
+        task: shown(candidate.task),
         read: candidate.read ?? this.readOf(candidate.task, candidate.snapshot, { missing }),
         suggestions: this.suggestions(candidate.task, candidate.snapshot),
       })),
-      task,
+      task: shown(task),
       snapshot,
       read: this.readOf(task, snapshot, { earlier, missing }),
-      // Changes quote the page, so removed access withholds them.
-      pendingChanges: this.store.revocations()([task.scopedKey]) ? [] : task.pendingChanges,
+      pendingChanges: shown(task).pendingChanges,
       suggestions: this.suggestions(task, snapshot),
     };
   }
@@ -656,8 +659,14 @@ export class TaskRuntime {
    * the task.
    */
   acceptSnapshot(task: DurableTask, snapshot: SourceSnapshot): void {
+    this.adoptProfile(task, snapshot, this.keyWith(task, snapshot));
+  }
+
+  /** The key the task will have once the snapshot is accepted. Throws if the snapshot is not its own. */
+  keyWith(task: DurableTask, snapshot: SourceSnapshot): string {
     this.requireOwnSnapshot(task, snapshot);
-    this.adoptProfile(task, snapshot);
+    const { scope, scopedKey } = snapshot.artifact;
+    return scope?.profile && scopedKey && !task.scope?.profile ? scopedKey : task.scopedKey;
   }
 
   /** What the browser showed of the task's page, if this daemon has seen it. */
@@ -675,9 +684,8 @@ export class TaskRuntime {
   }
 
   /** History made before the profile was known moves to the profile the user chose it from. */
-  private adoptProfile(task: DurableTask, snapshot: SourceSnapshot): void {
-    const { scope, scopedKey } = snapshot.artifact;
-    if (!scope?.profile || !scopedKey || task.scope?.profile || scopedKey === task.scopedKey) return;
+  private adoptProfile(task: DurableTask, { artifact: { scope } }: SourceSnapshot, scopedKey: string): void {
+    if (scopedKey === task.scopedKey) return;
     for (const other of this.store.findTasksByScopedKey(scopedKey)) {
       if (!this.hasHistory(other)) this.store.deleteTask(other.taskId);
     }

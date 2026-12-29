@@ -7,6 +7,7 @@
  * do the same things unseen.
  */
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { PermissionOption, ToolCallUpdate } from "@agentclientprotocol/sdk";
 import { parseShell, type ShellCommand, type ShellNode } from "./shell.ts";
@@ -45,7 +46,8 @@ export function readCheckout(dir: string, env: Record<string, string>): Checkout
     }
   };
   const root = git("rev-parse", "--show-toplevel");
-  const [head, ...changes] = (root && git("status", "--porcelain", "--branch"))?.split("\n") ?? [];
+  const [head, ...changes] =
+    (root && git("--no-optional-locks", "status", "--porcelain", "--branch"))?.split("\n") ?? [];
   if (!root || !head || head.startsWith("## No commits")) return undefined;
   const [branch, upstream] = head.slice("## ".length).split(" [", 1)[0]!.split("...");
   return { root, branch: branch === "HEAD (no branch)" ? undefined : branch, upstream, dirty: changes.length > 0 };
@@ -486,6 +488,20 @@ function real(dir: string, target: string): string {
   return at;
 }
 
+/** Where commands keep files they throw away. */
+const TEMPORARY = ["/tmp", os.tmpdir()].map((dir) => `${real("/", dir)}/`);
+
+/** The script after a shell's `-c`: its first argument that is not an option. */
+function shellScript(args: string[]): string {
+  let at = 0;
+  while (/^[-+]/.test(args[at] ?? "")) {
+    const option = args[at++]!;
+    if (option === "--") break;
+    if (/^[-+][oO]$/.test(option)) at++;
+  }
+  return args[at] ?? "";
+}
+
 /** One tool call being judged. */
 class Request {
   private readonly folder: string;
@@ -514,10 +530,12 @@ class Request {
       ...PATH_FIELDS.flatMap((field) => input?.[field] ?? []).filter((value) => typeof value === "string"),
     ];
     if (named.length === 0) yield UNREAD;
+    const { home } = this.session;
     for (const file of named) {
-      const found = this.locate(file, this.folder);
-      if (found?.startsWith(`${this.folder}/`)) continue;
-      yield SYSTEM_FOLDER.test(file) || SYSTEM_TREE.test(found ?? file) ? SYSTEM : FILES;
+      // A name as it is, not a word of a command: "$id.tsx" stands for itself.
+      const found = real(this.folder, home ? file.replace(/^~(?=\/|$)/, () => home) : file);
+      if (found.startsWith(`${this.folder}/`)) continue;
+      yield SYSTEM_FOLDER.test(file) || SYSTEM_TREE.test(found) ? SYSTEM : FILES;
     }
   }
 
@@ -582,9 +600,9 @@ class Request {
       if (piped || command.words.some((word) => FETCHED.test(word))) yield DANGEROUS;
       if (name === "eval") yield* this.script(args.join(" "), dir);
       if (!shell) return;
-      const flag = args.findIndex((arg) => /^-[a-z]*c$/.test(arg));
+      const flag = args.findIndex((arg) => /^-[a-zA-Z]*c/.test(arg));
       if (flag !== -1) {
-        yield* this.script(args[flag + 1] ?? "", dir);
+        yield* this.script(shellScript(args.slice(flag + 1)), dir);
         return;
       }
       // What else a shell reads: its here-documents, and what is written to it through the pipe.
@@ -638,8 +656,9 @@ class Request {
       case "bun":
       case "cargo": {
         const valued = ["--filter", "--registry", "--prefix", "--dir", "--cwd", "--workspace", "-C"];
-        // `-w` names a workspace for npm; for pnpm it is a switch.
-        const words = operands(args, new Set(name === "npm" ? [...valued, "-w"] : valued)).filter((w) => !w.startsWith("+"));
+        // `-w` names a workspace for npm; for pnpm it is a switch, and `-F` is its filter.
+        const own = name === "npm" ? ["-w"] : name === "pnpm" ? ["-F"] : [];
+        const words = operands(args, new Set([...valued, ...own])).filter((w) => !w.startsWith("+"));
         let at = words[0] === "workspace" && name === "yarn" ? 2 : 0;
         if (words[at] === "npm" && name === "yarn") at++;
         if (words[at] === "publish" && !args.includes("--dry-run")) yield PUBLISH;
@@ -827,14 +846,16 @@ class Request {
     if (!env.CLIP_TASK_ID || dir === undefined || more.length > 0 || (remote ?? "origin") !== "origin") return false;
     if (args.some((arg) => arg.startsWith("-") && !PLAIN_PUSH.test(arg))) return false;
     // `clip draft push` looks at the pull request's work tree, and elsewhere at the folder it runs in.
-    const drafted = checkout(env.CLIP_WORKTREE_PATH ?? cwd);
-    if (!drafted || checkout(dir)?.root !== drafted.root) return false;
+    const from = env.CLIP_WORKTREE_PATH ?? cwd;
+    const drafted = checkout(from);
+    if (!drafted || (real("/", from) !== dir && checkout(dir)?.root !== drafted.root)) return false;
     if (remote === undefined && drafted.upstream && !drafted.upstream.startsWith("origin/")) return false;
     const branch = this.switched ?? drafted.branch;
     const colon = ref.indexOf(":");
     const source = colon === -1 ? ref : ref.slice(0, colon);
-    const named = colon === -1 ? "" : ref.slice(colon + 1);
-    if (colon !== -1 && (!source || !named || named.startsWith("refs/tags/"))) return false;
+    const named = colon === -1 ? "" : ref.slice(colon + 1).replace(/^refs\/heads\//, "");
+    // A draft always goes to a branch.
+    if (colon !== -1 && (!source || !named || named.startsWith("refs/"))) return false;
     if (source && source !== "HEAD" && source !== "@" && source !== branch && !CURRENT_BRANCH.test(source)) return false;
     const target = named || env.CLIP_PR_BRANCH || branch;
     // It takes no work tree with uncommitted changes, unless the line commits them first.
@@ -902,8 +923,12 @@ class Request {
     const forced = flags.some((flag) => flag === "--force" || /^-[^-]*f/.test(flag));
     if (flags.includes("--no-preserve-root") || ((recursive || forced) && targets.some((t) => SYSTEM_FOLDER.test(t)))) {
       yield DANGEROUS;
-    } else if (recursive && (open || !targets.every((t) => this.locate(t, dir)?.startsWith(`${this.folder}/`)))) {
-      yield DELETE;
+    } else if (recursive) {
+      if (open || !targets.every((t) => this.locate(t, dir)?.startsWith(`${this.folder}/`))) yield DELETE;
+    } else {
+      // Single files are asked about where they can be told to matter.
+      const known = targets.flatMap((target) => this.locate(target, dir) ?? []);
+      if (known.some((at) => ![`${this.folder}/`, ...TEMPORARY].some((place) => at.startsWith(place)))) yield DELETE;
     }
   }
 

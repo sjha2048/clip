@@ -124,7 +124,7 @@ flowchart LR
     - a command over `ssh`, and files sent with `scp` or `rsync`
     - publishing a package, `sudo`
     - discarding work with git
-    - `rm -r`, `find -delete` and `rsync --delete` outside the session's folder, and any path there that omp's delete, move and edit tools name, with links followed
+    - `rm`, `find -delete` and `rsync --delete` outside the session's folder, except single files in the temporary folder, and any path there that omp's delete, move and edit tools name, with links followed
     - what omp itself treats as critical, and whatever the user's approval settings make omp ask
 
   Each service tool has one table entry that names what only reads, so an action Clip does not know asks. These rules are Clip's, in `packages/daemon/src/permission.ts`. They read the command as text: a guard against accidents, not a sandbox. Passing `yolo` to omp was rejected, because it also switches off omp's own checks and would let a push through unseen. Pushes and GitHub replies still go through `clip draft`, and the window shows each draft as an approval card. The text of a reply can be edited there. A push shows its commits and diff, sends only the drafted commit, never by force, and is refused when the remote branch has moved.
