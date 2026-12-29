@@ -149,25 +149,26 @@ describe("ACP client with a scripted agent", () => {
     ]);
   });
 
-  test("answers approvals with the chosen option, also several at once", async () => {
+  test("answers approvals with the chosen option, also several at once, and never for good", async () => {
     const { client, events, options } = setup();
     const session = await client.start(options);
 
     const turn = session.prompt(text("APPROVE"));
     const approval = await events.next("approval");
     expect(approval.toolCall).toMatchObject({ toolCallId: "rm", title: "Run rm" });
+    expect(approval.reason).toBe("Runs as administrator");
     expect(approval.options).toEqual([
       { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
-      { optionId: "allow_always", name: "Always allow", kind: "allow_always" },
       { optionId: "reject_once", name: "Reject", kind: "reject_once" },
     ]);
+    expect(() => session.approve(approval.requestId, "allow_always")).toThrow("not offered");
     expect(() => session.approve(approval.requestId, "reject_always")).toThrow("not offered");
     expect(() => session.approve("unknown", "allow_once")).toThrow("No open approval");
-    session.approve(approval.requestId, "allow_always");
-    expect(() => session.approve(approval.requestId, "allow_always")).toThrow("No open approval");
+    session.approve(approval.requestId, "allow_once");
+    expect(() => session.approve(approval.requestId, "allow_once")).toThrow("No open approval");
     expect(await turn).toBe("end_turn");
     expect(events.of("request_closed")).toEqual([{ type: "request_closed", requestId: approval.requestId }]);
-    expect(events.messages()).toEqual(["Chose allow_always"]);
+    expect(events.messages()).toEqual(["Chose allow_once"]);
 
     const from = events.all.length;
     const both = session.prompt(text("TWO"));
@@ -177,6 +178,49 @@ describe("ACP client with a scripted agent", () => {
     session.approve(first.requestId, "allow_once");
     expect(await both).toBe("end_turn");
     expect(events.messages(from)).toEqual(["Chose allow_once and reject_once"]);
+  });
+
+  test("allows ordinary commands and refuses a push towards a draft, without asking", async () => {
+    const { client, events, options, log } = setup();
+    const session = await client.start(options);
+    expect(await session.prompt(text("RUN git status\ngit push\nbun test"))).toBe("end_turn");
+    // "Always allow" is offered too: taking it would end the asking, and pushes would pass unseen.
+    expect(log("outcome").map((record) => record.outcome.optionId)).toEqual(["allow_once", "reject_once", "allow_once"]);
+    expect(events.of("approval")).toEqual([]);
+    expect(events.of("refused")).toMatchObject([
+      { toolCall: { rawInput: { command: "git push" } }, reason: "Not run: pushes need your approval as a draft" },
+    ]);
+  });
+
+  test("asks again about a risky command that was just allowed", async () => {
+    const { client, events, options } = setup();
+    const session = await client.start(options);
+    const turn = session.prompt(text("RUN sudo true\nsudo true"));
+    session.approve((await events.next("approval")).requestId, "allow_once");
+    session.approve((await events.next("approval", 0, 2)).requestId, "reject_once");
+    expect(await turn).toBe("end_turn");
+    expect(events.messages()).toEqual(["Chose allow_once reject_once"]);
+  });
+
+  test("asks what omp's approval settings ask", async () => {
+    const { client, events, options } = setup();
+    const session = await client.start(options);
+    const turn = session.prompt(text("SETTINGS"));
+    const approval = await events.next("approval");
+    expect(approval.reason).toBe("Your omp settings ask about this");
+    expect(approval.options.map((option) => option.kind)).toEqual(["allow_once", "reject_once"]);
+    session.approve(approval.requestId, "reject_once");
+    expect(await turn).toBe("end_turn");
+  });
+
+  test("cancels, not allows, what is asked after a stop", async () => {
+    const { client, events, options, log } = setup();
+    const session = await client.start(options);
+    const turn = session.prompt(text("LATE"));
+    await events.next("update");
+    await session.stop();
+    expect(await turn).toBe("cancelled");
+    expect(log("outcome").map((record) => record.outcome)).toEqual([{ outcome: "cancelled" }]);
   });
 
   test("closes an approval the agent withdraws", async () => {
@@ -787,11 +831,9 @@ function fakeModel() {
         { type: "resource", resource: { uri: "https://example.com/pr/1", text: "PAGE-MARKER" } },
         ...text("REMOVE the file"),
       ]);
-      const approval = await events.next("approval");
-      expect(JSON.stringify(approval.toolCall)).toContain("rm gone.txt");
-      expect(fs.existsSync(doomed)).toBe(true);
-      session.approve(approval.requestId, "allow_once");
       expect(await turn).toBe("end_turn");
+      // omp asked before this ordinary command, and Clip allowed it.
+      expect(events.of("approval")).toEqual([]);
       expect(fs.existsSync(doomed)).toBe(false);
       expect(events.messages().join("")).toContain("Removed it.");
 

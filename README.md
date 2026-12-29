@@ -20,7 +20,7 @@ Stop copying PR diffs, review comments, Jira tickets, and Notion specs back and 
 
 Use it two ways, with shared memory and workstreams:
 
-- **Mac app:** press **⌥Space** on any page and ask. One window opens, runs **`omp`**, and shows its replies, diffs, commands and approvals. Hide it anytime: the work goes on, and macOS notifies you when it finishes or needs an answer.
+- **Mac app:** press **⌥Space** on any page and ask. One window opens, runs **`omp`**, and shows its replies, diffs and commands. Commands run without asking; risky ones ask first. Hide it anytime: the work goes on, and macOS notifies you when it finishes or needs an answer.
 - **Chrome side panel:** a full terminal running **`omp`**, **`pi`** or **`opencode`**, attached to the active tab.
 
 **Install the Mac app** (Apple Silicon, macOS 14 or later):
@@ -111,7 +111,7 @@ You can also download `Clip-<version>-arm64.dmg` from [GitHub Releases](https://
 | `⌥Space` | Show or hide Clip from anywhere (configurable in Settings) |
 | `Return` / `Shift+Return` | Send, or open the selected session / new line |
 | `↑` / `↓` | Choose a session in the list |
-| `⌘1`…`⌘4` | Answer an approval |
+| `⌘1` / `⌘2` | Allow once or reject a risky command |
 | `⌘.` | Stop the current turn |
 | `⌘N` | New session on this page |
 | `⌘K` | Sessions on this page, and running ones on other pages |
@@ -150,11 +150,27 @@ Clip tells the agent when a capture is partial, and does not treat unseen conten
 
 ### Approvals
 
-In the Mac window, `omp` asks before running commands its own rules do not recognise, and you answer there. Clip adds no rules of its own.
+In the Mac window, commands run without asking. Before a risky one, a card shows the command and why, with **Allow once** and **Reject**:
+
+- a push that a draft cannot send: by force, deleting a branch, tags or to another remote
+- posting or changing something on GitHub: `gh pr create`, `merge`, `close` or `review`, releases, deleting a repository, a comment elsewhere, or a write with `gh api`
+- publishing a package with `npm`, `pnpm`, `yarn`, `bun` or `cargo`
+- `sudo`
+- discarding work with `git reset --hard` or `git clean -f`
+- deleting folders outside the session's folder with `rm -r`
+- what `omp` marks as dangerous, such as `rm -rf /`, a download piped to a shell or a shutdown
+
+Two things are refused, so that the agent drafts them instead: a plain `git push`, and a comment or reply on the session's own pull request.
 
 Pushes, GitHub replies and comments that the agent drafted with `clip draft` are sent only when you approve them, in the window or side panel of the page they were drafted on. The Mac window shows them one at a time, as a card with the full text. A push sends the commit that was drafted, not later ones. Clip cannot post to Slack, Jira, Notion or Confluence, so those stay text for you to copy.
 
-Clip tells the agent not to publish anything itself, but it does not sandbox it: an agent with its own credentials or tools can still act on its own. Use the agent's permission settings for work you do not trust.
+Your `omp` settings matter here:
+
+- If you allow commands yourself (`tools.approvalMode: yolo`, or an `allow` rule for `bash`), `omp` does not ask Clip, and nothing above is checked.
+- Clip cannot see that your settings want you asked about a shell command (a `prompt` rule, a restricted folder or a stricter `tools.approvalMode`). Such a command runs unless it is listed above.
+- What your settings ask about other tools still reaches you, as a card or a question.
+
+This guards against accidents. It is not a sandbox: Clip reads the text of a command, so a script, code run by another of `omp`'s tools, or an agent with its own credentials can do the same things unseen. Do not rely on it for work you do not trust.
 
 ## Chrome side panel
 

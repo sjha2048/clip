@@ -1,7 +1,10 @@
 /**
  * Stand-in for an ACP agent. Keeps each session's history in $FAKE_ACP_DIR so that another process
  * can load it, appends what happens to log.jsonl there, and behaves according to the first word of
- * a prompt: APPROVE, TWO (two requests at once), WITHDRAW, STREAM (until cancelled), DIE (exits
+ * a prompt. It asks as omp does, about `sudo <id>` unless said otherwise: APPROVE, RUN <commands,
+ * one a line> (each shown as a tool call, asked about and ended like omp's bash), SETTINGS (asked as
+ * omp's approval settings ask), LATE (asks once the turn is cancelled), TWO (two requests at once),
+ * WITHDRAW, STREAM (until cancelled), DIE (exits
  * when cancelled), STUBBORN (ignores cancel and SIGTERM), TARDY (answers only once told to exit,
  * then takes a while to), STAY (asks, and stays even without a client), CRASH, HUGE (a message
  * past the client's limit), FAIL, ASKFAIL (asks, then fails), LINGER (answers, then takes a while
@@ -52,6 +55,7 @@ const OPTIONS: PermissionOption[] = [
   { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
   { optionId: "allow_always", name: "Always allow", kind: "allow_always" },
   { optionId: "reject_once", name: "Reject", kind: "reject_once" },
+  { optionId: "reject_always", name: "Always reject", kind: "reject_always" },
 ];
 
 const FORM: ElicitationSchema = {
@@ -152,10 +156,17 @@ agent()
       remember(sessionId, chunk("agent_message_chunk", reply));
       await send(chunk("agent_message_chunk", reply));
     };
-    const ask = async (toolCallId: string, cancellationSignal?: AbortSignal) => {
+    const ask = async (
+      toolCallId: string,
+      {
+        cancellationSignal,
+        rawInput = { command: `sudo ${toolCallId}` },
+        options = OPTIONS,
+      }: { cancellationSignal?: AbortSignal; rawInput?: object; options?: PermissionOption[] } = {},
+    ) => {
       const { outcome } = await client.request(
         methods.client.session.requestPermission,
-        { sessionId, toolCall: { toolCallId, title: `Run ${toolCallId}` }, options: OPTIONS },
+        { sessionId, toolCall: { toolCallId, title: `Run ${toolCallId}`, rawInput }, options },
         { cancellationSignal },
       );
       log({ type: "outcome", toolCallId, outcome });
@@ -215,6 +226,43 @@ agent()
         await say(`Chose ${choice}`);
         break;
       }
+      case "RUN": {
+        const choices: string[] = [];
+        for (const command of text.slice("RUN ".length).split("\n")) {
+          const toolCallId = `run-${history(sessionId).length}`;
+          const tool = async (update: SessionUpdate) => {
+            remember(sessionId, update);
+            await send(update);
+          };
+          await tool({
+            sessionUpdate: "tool_call",
+            toolCallId,
+            title: `$ ${command}`,
+            kind: "execute",
+            status: "pending",
+            rawInput: { command },
+          });
+          const choice = await ask(toolCallId, { rawInput: { command } });
+          choices.push(choice);
+          const ran = choice === "allow_once";
+          await tool({
+            sessionUpdate: "tool_call_update",
+            toolCallId,
+            status: ran ? "completed" : "failed",
+            content: [{ type: "content", content: { type: "text", text: ran ? "ran" : "Tool call rejected by user" } }],
+          });
+        }
+        await say(`Chose ${choices.join(" ")}`);
+        break;
+      }
+      case "SETTINGS":
+        await say(`Chose ${await ask("eval", { rawInput: { code: "print(1)" }, options: OPTIONS.slice(0, 3) })}`);
+        break;
+      case "LATE":
+        await say("working");
+        await cancelled;
+        await ask("late", { rawInput: { command: "ls" } });
+        return { stopReason: "cancelled" };
       case "TWO": {
         const [one, two] = await Promise.all([ask("one"), ask("two")]);
         await say(`Chose ${one} and ${two}`);
@@ -222,7 +270,8 @@ agent()
       }
       case "WITHDRAW": {
         const withdraw = new AbortController();
-        const pending = detail === "question" ? form(withdraw.signal) : ask("rm", withdraw.signal);
+        const pending =
+          detail === "question" ? form(withdraw.signal) : ask("rm", { cancellationSignal: withdraw.signal });
         const answer = pending.catch(() => {});
         await say("asked");
         withdraw.abort();

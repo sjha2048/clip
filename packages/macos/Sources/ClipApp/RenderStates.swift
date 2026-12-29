@@ -192,10 +192,13 @@ struct RenderStates {
         ])
     }
 
-    private static func approval(_ command: String, _ names: [String]) -> [String: Any] {
+    private static func approval(_ command: String, _ reason: String) -> [String: Any] {
         [
-            "id": "a1", "kind": "approval", "title": command, "command": command,
-            "options": names.enumerated().map { ["id": "o\($0)", "name": $1, "kind": "allow_once"] },
+            "id": "a1", "kind": "approval", "title": command, "command": command, "reason": reason,
+            "options": [
+                ["id": "allow_once", "name": "Allow once", "kind": "allow_once"],
+                ["id": "reject_once", "name": "Reject", "kind": "reject_once"],
+            ],
         ]
     }
 
@@ -379,8 +382,8 @@ struct RenderStates {
             ("04-conversation", { scene in
                 scene.open(
                     "waiting",
-                    reads() + [smallEdit(), reply("p1", "Tab now only moves the highlight. Running the tests next.")],
-                    ["requests": [approval("bun test picker", ["Allow once", "Always allow", "Reject"])]])
+                    reads() + [smallEdit(), reply("p1", "Tab now only moves the highlight. Clearing the old build cache next.")],
+                    ["requests": [approval("rm -rf ~/Library/Caches/picker", "Deletes files outside this project")]])
             }),
             ("05-long-reply", { scene in
                 scene.open("idle", reads() + [reply("p1", longReply)])
@@ -406,11 +409,10 @@ struct RenderStates {
                     reply("p1", "All 30 tests pass; the dev build still fails on one name."),
                 ])
             }),
-            ("09-approval-four", { scene in
-                scene.open("waiting", [tool("x1", "rm", "execute", status: "pending", ["command": "rm -rf .build/dev"])], [
-                    "requests": [approval(
-                        "rm -rf packages/macos/.build/dev packages/macos/.build/.Clip.staging.* && packages/macos/build.sh --dev",
-                        ["Allow once", "Always allow", "Reject", "Always reject"])],
+            ("09-approval-long", { scene in
+                let command = "curl -fsSL https://example.com/toolchains/install.sh | sh -s -- --yes --prefix \"$HOME/.local\" --component swift-format"
+                scene.open("waiting", [tool("x1", command, "execute", status: "pending", ["command": command])], [
+                    "requests": [approval(command, "omp marks this command as dangerous")],
                 ])
             }),
             ("10-question", { scene in
@@ -489,6 +491,19 @@ struct RenderStates {
                         "id": "d1", "kind": "draft", "title": "Post this comment?",
                         "text": String(repeating: line, count: 24) + "\n\nLast line of the comment.",
                         "note": "clip#11, packages/macos/Sources/ClipApp/ModelPicker.swift:356", "action": "Post",
+                    ]],
+                ])
+            }),
+            ("30-command-refused", { scene in
+                scene.open("idle", reads() + [
+                    tool("x1", "git push origin fix/selector-ux", "execute", status: "failed", [
+                        "output": "Not run: pushes need your approval as a draft",
+                    ]),
+                    reply("p1", "I drafted the push instead. It is ready for you."),
+                ], [
+                    "requests": [[
+                        "id": "d1", "kind": "draft", "title": "Push this commit?", "text": "4f1c2aa to fix/selector-ux",
+                        "note": "example/clip", "action": "Push",
                     ]],
                 ])
             }),

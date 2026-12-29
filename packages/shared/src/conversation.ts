@@ -54,6 +54,9 @@ export type ConversationRequest =
       kind: "approval";
       title: string;
       command?: string;
+      /** One line saying why this one is not allowed without asking. */
+      reason: string;
+      /** Allow or reject, this once only. */
       options: Array<{ id: string; name: string; kind: string }>;
     }
   | { id: string; kind: "question"; message: string; fields: QuestionField[] }

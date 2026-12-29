@@ -1263,13 +1263,10 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
 
     private func approvalCard(_ request: ConversationRequest, numbered: Bool) -> OptionsCard {
         let command = request.command.flatMap { $0.isEmpty ? nil : $0 }
-        let title = request.title ?? ""
-        // The agent's own title is shown when it says more than the command does.
-        let note = command.flatMap { title.isEmpty || title.contains($0) || $0.contains(title) ? nil : title }
         let options = request.options ?? []
         return OptionsCard(
-            heading: command == nil ? "Allow this?" : "Run this command?", detail: command ?? title, note: note,
-            options: options.map(\.name), numbered: numbered, stacked: false
+            heading: command == nil ? "Allow this?" : "Run this command?", detail: command ?? request.title,
+            note: request.reason, options: options.map(\.name), numbered: numbered, stacked: false
         ) { [weak self] index in self?.answer(request.id, .option(options[index].id)) }
     }
 

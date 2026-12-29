@@ -114,13 +114,14 @@ struct QuestionField: Decodable, Sendable {
     let initial: JSONValue?
 }
 
-/// An open approval (`title`, `command`, `options`), question (`message`, `fields`), proposed
+/// An open approval (`title`, `command`, `reason`, `options`), question (`message`, `fields`), proposed
 /// decision (`text`, `rationale`) or draft to send (`title`, `text`, `note`, `action`).
 struct ConversationRequest: Decodable, Sendable {
     let id: String
     let kind: String
     let title: String?
     let command: String?
+    let reason: String?
     let options: [ApprovalOption]?
     let message: String?
     let fields: [QuestionField]?

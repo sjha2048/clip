@@ -37,9 +37,9 @@ After sending, the same window grows downwards. The prompt moves to the bottom:
 - **Look:** solid dark grey, rounded corners, monospace text. This replaces the sharp frosted style of ADR 0004.
 - **Buttons:** red hides, yellow shrinks to the prompt, green switches between normal and full height.
 - **Hiding never stops work.** A notification brings the session back, as today.
-- **Keys:** `⏎` send, `⇧⏎` new line, `Esc` hide, `⌘.` stop, `⌘N` new session, `⌘K` sessions, `⌘1`–`⌘4` answer an approval. Plain `⏎` never approves anything.
+- **Keys:** `⏎` send, `⇧⏎` new line, `Esc` hide, `⌘.` stop, `⌘N` new session, `⌘K` sessions, `⌘1` and `⌘2` allow once or reject a risky command. Plain `⏎` never approves anything.
 
-Clip draws eight things: your message, the reply, a tool line, a diff, command output, an approval, a question and the status line. Anything it does not know becomes a plain tool line. Reads and searches are one line, diffs longer than about 20 lines start collapsed, and command output shows its last lines.
+Clip draws eight things: your message, the reply, a tool line, a diff, command output, an approval (of a risky command or a draft), a question and the status line. Anything it does not know becomes a plain tool line. Reads and searches are one line, diffs longer than about 20 lines start collapsed, and command output shows its last lines.
 
 **Open in Terminal** is the way out for everything else, such as the agent's own settings screens. It opens the user's terminal app on the same session. Clip does not embed a terminal in this window.
 
@@ -110,7 +110,12 @@ flowchart LR
 - **One process per open session.** The `clip` command inside a session reads its task from environment variables, so sessions cannot share a process. An idle process stops after two minutes and is loaded again when needed.
 - **Page context:** sent as an embedded resource with the first message, and again only when the page has changed. Today every run repeats it.
 - **Folder:** a PR session runs in the PR's worktree, prepared the same way as for the terminal. Other pages use the matched checkout or their workspace folder.
-- **Approvals:** over ACP, omp asks before commands its rules do not recognise and before deleting files, unless the user has set `tools.approvalMode: yolo` themselves. Ordinary edits do not ask. Clip shows these requests and adds no rules of its own. Pushes and GitHub replies still go through `clip draft`, and the window shows each draft as an approval card.
+- **Approvals:** over ACP, omp asks before every shell command and before deleting or moving files, unless the user's own settings allow them (`tools.approvalMode: yolo`, or an `allow` rule). Ordinary edits do not ask. People approve almost every such prompt unread, so the daemon answers them and only the risky ones become a card:
+  - **Allowed at once:** every ordinary command, always for this call only. After "always allow" omp would stop asking.
+  - **Refused:** a plain push, and a comment or reply on the session's pull request, so that the agent uses `clip draft`. The tool line says why.
+  - **Asked:** what `clip draft` cannot send, other publishing and remote changes, `sudo`, discarding work, `rm -r` outside the session's folder, and what omp itself treats as critical. So is whatever the user's approval settings make omp ask.
+
+  These rules are Clip's, in `packages/daemon/src/permission.ts`. They read the command as text: a guard against accidents, not a sandbox. Passing `yolo` to omp was rejected, because it also switches off omp's own checks and would let a push through unseen. Pushes and GitHub replies still go through `clip draft`, and the window shows each draft as an approval card.
 
 ### Other agents
 
@@ -135,6 +140,7 @@ With omp 19.8.14, an isolated home folder and a fake local model:
 - A new session was ready 0.4 s after starting the process.
 - An edit arrived as a diff with the file path and the old and new text.
 - A command with `rm` raised a permission request with "Allow once", "Always allow" and "Reject".
+- With omp 19.8.16, a request before a shell command offers "allow once", "allow always", "reject once" and "reject always" whether the command is ordinary or critical, and whether or not the user's own rules would ask. A request for another tool that comes from the user's approval settings has no "reject always". So Clip treats a request without it as one the user wants to see, and finds critical commands itself.
 - After that process was killed, a second one listed the session and replayed its message, edit, command and reply in 0.4 s from start.
 
 Not checked yet:

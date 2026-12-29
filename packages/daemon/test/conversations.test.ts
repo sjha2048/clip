@@ -376,6 +376,52 @@ function open(window: Window, id: string, requestId: string): boolean {
 }
 
 describe("conversations", () => {
+  test("ordinary commands run unasked, and a refused push says why, also once loaded again", async () => {
+    const { start, log } = await setup();
+    const window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    const id = await window.start(task.taskId, "RUN ls\ngit push\nwc -l notes");
+
+    expect(window.messages.filter((m) => m.type === "conversation_state" && m.state.status === "waiting")).toEqual([]);
+    const refused = {
+      title: "git push",
+      action: "execute",
+      status: "failed",
+      output: "Not run: pushes need your approval as a draft",
+    } as const;
+    const tools = () => window.items.get(id)!.flatMap((item) => (item.kind === "tool" ? [item.tool] : []));
+    // What the agent said of the call afterwards did not replace the reason.
+    expect(tools()[1]).toEqual(refused);
+    expect(tools().map((tool) => tool.status)).toEqual(["done", "failed", "done"]);
+    expect(window.lines(id).at(-1)).toBe("reply: Chose allow_once reject_once allow_once");
+
+    window.send({ type: "conversation_leave", conversationId: id });
+    const from = window.messages.length;
+    window.send({ type: "conversation_open", conversationId: id });
+    await window.next("conversation_opened", from);
+    expect(log("load")).toHaveLength(1);
+    expect(tools()[1]).toEqual(refused);
+    expect(tools().map((tool) => tool.status)).toEqual(["done", "failed", "done"]);
+  });
+
+  test("a risky command waits on a card each time", async () => {
+    const { start } = await setup();
+    const window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    const id = await window.start(task.taskId, "RUN sudo true\nsudo true", "waiting");
+
+    const first = firstRequest(window, id);
+    expect(first).toMatchObject({ kind: "approval", command: "sudo true", reason: "Runs as administrator" });
+    window.send({ type: "conversation_answer", conversationId: id, requestId: first.id, optionId: "allow_once" });
+    await window.until(() => {
+      const [request] = window.states.get(id)!.requests;
+      return request !== undefined && request.id !== first.id;
+    });
+    expect(window.states.get(id)!.status).toBe("waiting");
+    await answer(window, id, "reject_once");
+    expect(window.lines(id).at(-1)).toBe("reply: Chose allow_once reject_once");
+  });
+
   test("a start is shown at once, then the approval is answered and the turn finishes", async () => {
     const { stateDir, start, log, received } = await setup();
     const window = await start();
@@ -391,9 +437,10 @@ describe("conversations", () => {
     expect(firstRequest(window, id)).toMatchObject({
       kind: "approval",
       title: "Run rm",
+      command: "sudo rm",
+      reason: "Runs as administrator",
       options: [
         { id: "allow_once", name: "Allow once", kind: "allow_once" },
-        { id: "allow_always", name: "Always allow", kind: "allow_always" },
         { id: "reject_once", name: "Reject", kind: "reject_once" },
       ],
     });
@@ -401,7 +448,7 @@ describe("conversations", () => {
       type: "conversation_answer",
       conversationId: id,
       requestId: firstRequest(window, id).id,
-      optionId: "reject_always",
+      optionId: "allow_always",
     });
     expect(wrong).toContain("not offered");
 
@@ -1379,14 +1426,11 @@ describe("conversations", () => {
       let window = await boot();
       const url = "https://github.com/acme/demo-repo/pull/42";
       const { task } = await window.page(url, "The change", "PAGE-MARKER");
-      const id = await window.start(task.taskId, "REMOVE-AND-EDIT please", "waiting", "failed");
+      const id = await window.start(task.taskId, "REMOVE-AND-EDIT please", "idle", "failed");
       const worktree = daemon!.runtime.store.getConversation(id)!.cwd!;
       expect(worktree).toStartWith(path.join(stateDir, "worktrees"));
-      const request = firstRequest(window, id);
-      expect(request).toMatchObject({ kind: "approval", command: "rm gone.txt" });
-      if (request.kind !== "approval") throw new Error("not an approval");
-      expect(fs.existsSync(path.join(worktree, "gone.txt"))).toBe(true);
-      await answer(window, id, request.options.find((option) => option.kind === "allow_once")!.id);
+      // Removing a file in the worktree is ordinary.
+      expect(window.messages.filter((m) => m.type === "conversation_state" && m.state.status === "waiting")).toEqual([]);
 
       const edited = () =>
         window.items.get(id)!.flatMap((item) => (item.kind === "tool" ? (item.tool.diffs ?? []) : []));

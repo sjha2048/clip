@@ -50,6 +50,8 @@ interface Call {
   content?: ToolCallContent[];
   locations?: ToolCallLocation[];
   rawInput?: unknown;
+  /** Why Clip rejected the call, which then never ran. */
+  refused?: string;
 }
 
 /** The text item that further chunks still belong to. Any item added after it closes it. */
@@ -102,6 +104,12 @@ export class Transcript {
   #plan?: number;
   #calls = new Map<string, { index: number; call: Call }>();
   #notes = new Map<string, number>();
+  /** Why calls were rejected, by their ID. The agent's history does not say, so it is kept outside. */
+  readonly #refusals?: ReadonlyMap<string, string>;
+
+  constructor(refusals?: ReadonlyMap<string, string>) {
+    this.#refusals = refusals;
+  }
 
   get items(): readonly ConversationItem[] {
     return this.#items;
@@ -252,6 +260,7 @@ export class Transcript {
       content: update.content ?? last?.content,
       locations: update.locations ?? last?.locations,
       rawInput: update.rawInput ?? last?.rawInput,
+      refused: this.#refusals?.get(update.toolCallId),
     };
     if (!known) {
       const index = this.#items.length;
@@ -299,6 +308,12 @@ function sameDiffs(a: Call, b: Call): boolean {
  */
 function toolItem(call: Call, before?: ToolItem, keepDiffs = false): ToolItem {
   const action = ACTIONS[call.kind ?? ""] ?? "other";
+  if (call.refused !== undefined) {
+    // No `command`, which the window would say it ran.
+    const command = (call.rawInput as { command?: unknown } | null | undefined)?.command;
+    const title = typeof command === "string" ? command.split("\n", 1)[0]! : (before?.title ?? call.title ?? "Tool");
+    return { title, action, status: "failed", output: call.refused };
+  }
   const tool: ToolItem = {
     title: call.title?.split("\n", 1)[0]!.trim() || call.name || "Tool",
     action,

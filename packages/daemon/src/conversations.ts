@@ -142,6 +142,11 @@ function earlierId(taskId: string): string {
 
 export class Conversations {
   private readonly live = new Map<string, Conversation>();
+  /**
+   * Why calls were rejected, by conversation and call ID. It outlasts the conversation in memory,
+   * whose history is loaded again from the agent.
+   */
+  private readonly refusals = new Map<string, Map<string, string>>();
   /** Drafts the user has decided whose outcome is not saved yet. */
   private readonly deciding = new Set<string>();
   /** Desktop clients, which are told about every conversation's state. */
@@ -189,6 +194,7 @@ export class Conversations {
       // The terminal's script names the page.
       removeTerminalRecord(this.opts.stateDir, id);
       this.inTerminal.delete(id);
+      this.refusals.delete(id);
       const conversation = this.live.get(id);
       if (!conversation) continue;
       this.live.delete(id);
@@ -702,7 +708,7 @@ export class Conversations {
       };
       session = await this.opts.acp.start(options);
     } else {
-      const history = new Transcript();
+      const history = new Transcript(this.refusalsOf(row.id));
       session = await this.opts.acp.load(row.sessionId, {
         agent,
         cwd,
@@ -753,16 +759,25 @@ export class Conversations {
         return;
       }
       case "approval": {
-        const input = event.toolCall.rawInput as { command?: unknown } | undefined;
-        const command = typeof input?.command === "string" ? input.command : undefined;
+        const input = event.toolCall.rawInput as { command?: unknown; code?: unknown; path?: unknown } | undefined;
+        // A shell command, or the code of a tool that runs some.
+        const command = [input?.command, input?.code].find((value) => typeof value === "string");
+        const file = typeof input?.path === "string" ? input.path : undefined;
         conversation.requests.push({
           id: event.requestId,
           kind: "approval",
-          title: event.toolCall.title || command || "Permission needed",
+          title: event.toolCall.title || command || file || "Permission needed",
           command,
+          reason: event.reason,
           options: event.options.map((option) => ({ id: option.optionId, name: option.name, kind: option.kind })),
         });
         this.requestsChanged(conversation);
+        return;
+      }
+      case "refused": {
+        const { toolCall, reason } = event;
+        this.refusalsOf(row.id).set(toolCall.toolCallId, reason);
+        this.push(conversation, conversation.transcript.apply({ ...toolCall, sessionUpdate: "tool_call_update" }));
         return;
       }
       case "question":
@@ -804,10 +819,16 @@ export class Conversations {
 
   // ---- Conversations in memory ----
 
+  private refusalsOf(id: string): Map<string, string> {
+    let refused = this.refusals.get(id);
+    if (!refused) this.refusals.set(id, (refused = new Map()));
+    return refused;
+  }
+
   private add(row: ConversationRow): Conversation {
     const conversation: Conversation = {
       row,
-      transcript: new Transcript(),
+      transcript: new Transcript(this.refusalsOf(row.id)),
       requests: [],
       viewers: new Set(),
       opening: new Set(),

@@ -169,7 +169,7 @@
           <tbody>
             <tr><th scope="row"><kbd>⌥Space</kbd></th><td>Show or hide</td></tr>
             <tr><th scope="row"><kbd>Return</kbd></th><td>Send, or open the selected session</td></tr>
-            <tr><th scope="row"><kbd>⌘1</kbd> to <kbd>⌘4</kbd></th><td>Answer an approval</td></tr>
+            <tr><th scope="row"><kbd>⌘1</kbd> or <kbd>⌘2</kbd></th><td>Allow once or reject a risky command</td></tr>
             <tr><th scope="row"><kbd>⌘.</kbd></th><td>Stop the current turn</td></tr>
             <tr><th scope="row"><kbd>⌘N</kbd></th><td>New session on this page</td></tr>
             <tr><th scope="row"><kbd>⌘K</kbd></th><td>Sessions on this page, and running ones on other pages</td></tr>
@@ -182,7 +182,8 @@
         <h2 id="h-access">What Clip can see and do</h2>
         <p>By itself, Clip reads the address and title of the current tab, and only when you open it. Private windows are skipped in Chrome, Brave, Edge and other Chromium browsers, but not in Safari or Arc.</p>
         <p>Clip has no account, API key or model of its own. It runs omp with your own settings and login, so page content goes to the model provider you set up there.</p>
-        <p>Memory and settings are stored in <code>~/.clip</code>; omp keeps the conversations. Clip does not sandbox the agent: it can do whatever omp allows.</p>
+        <p>Commands run without asking. Clip asks first before risky ones, such as a force push, <code>sudo</code> or deleting folders outside the project. A plain push or a reply on the pull request is drafted, and sent once you approve it.</p>
+        <p>Memory and settings are stored in <code>~/.clip</code>; omp keeps the conversations. Clip is not a sandbox: it reads the text of commands, and a script can do the same things unseen.</p>
       </section>
     </div>
 
