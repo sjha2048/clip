@@ -57,6 +57,8 @@ struct ChangeEntry: Decodable, Sendable {
 
 struct DurableTask: Decodable, Sendable {
     let taskId: String
+    /// The page: passages of one page are separate tasks that share it.
+    let scopedKey: String?
     let kind: String
     let label: String
     let pendingChanges: [ChangeEntry]

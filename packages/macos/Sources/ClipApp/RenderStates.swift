@@ -81,7 +81,7 @@ struct RenderStates {
                 Self.menuBarPreview(waitingAndFinished), background: .windowBackgroundColor, margin: 8,
                 "menubar-finished-waiting-\(appearance.0)")
         }
-        for (name, fill) in Self.windowScenes() + Self.listScenes() {
+        for (name, fill) in Self.windowScenes() + Self.listScenes() + Self.returnScenes() {
             let daemon = Recorder()
             let controller = ConversationController(daemon: daemon)
             controller.offscreen = true
@@ -407,6 +407,94 @@ struct RenderStates {
         ]
     }
 
+    private static func command(_ key: String, _ keyCode: UInt16, _ controller: ConversationController) {
+        _ = controller.panel.performKeyEquivalent(with: NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0, windowNumber: 0,
+            context: nil, characters: key, charactersIgnoringModifiers: key, isARepeat: false, keyCode: keyCode)!)
+    }
+
+    /// The app's own list, which says what runs and waits before a page's list does.
+    private static func overview(_ scene: WindowScene) {
+        scene.deliver(["type": "conversation_list", "page": [Any](), "elsewhere": [
+            session("o1", "Does the plan cover declined cards?", "waiting", at: date(12, 26, 9), turns: 2, [
+                "taskId": "other1", "pageLabel": "PAY-214",
+            ]),
+            session("o2", "Update the install script", "working", at: date(12, 26, 13), turns: 1, [
+                "taskId": "other2", "pageLabel": "clip #14",
+                "startedAt": (listNow.timeIntervalSince1970 - 200) * 1000,
+            ]),
+        ]])
+    }
+
+    private static func waitingElsewhere() -> [[String: Any]] {
+        [session("o1", "Does the plan cover declined cards?", "waiting", at: date(12, 26, 9), turns: 2, [
+            "taskId": "other1", "pageLabel": "PAY-214",
+        ])]
+    }
+
+    private static func ambiguous(_ scene: WindowScene) {
+        let task = task(["label": "clip #11 · model picker"])
+        scene.bind([
+            "bindingStatus": "ambiguous", "ambiguityReason": "This page is open in more than one Chrome profile.",
+            "candidates": [
+                ["task": task, "snapshot": [String: Any](), "label": "Chrome profile 1: continue \"Review keyboard handling\""],
+                ["task": task, "snapshot": [String: Any](), "label": "Chrome profile 2: no earlier work"],
+            ],
+        ])
+    }
+
+    private static func returnScenes() -> [(String, (WindowScene) -> Void)] {
+        /// A long conversation, read up to its middle.
+        func read(_ scene: WindowScene) -> [[String: Any]] {
+            var items: [[String: Any]] = []
+            for turn in 1...12 {
+                items.append(["id": "m\(turn + 1)", "kind": "message", "text": "Check case \(turn) as well"])
+                items.append(reply("p\(turn)", "Case \(turn) is covered by `test\(turn)`; nothing to change."))
+            }
+            scene.open("idle", items)
+            scene.controller.view.layoutSubtreeIfNeeded()
+            scene.controller.view.transcript.scroll(toFraction: 0.5)
+            return [["id": "m1", "kind": "message", "text": "fix the Tab bug in the picker"]] + items
+        }
+        return [
+            ("31-pinned", { scene in
+                scene.open("working", reads() + [smallEdit()])
+                command("p", 35, scene.controller)
+            }),
+            ("32-waiting-elsewhere", { $0.bind(elsewhere: waitingElsewhere()) }),
+            ("33-waiting-elsewhere-list", { scene in
+                scene.bind(commits(), sessions: pullRequestSessions(), elsewhere: waitingElsewhere())
+            }),
+            ("34-menu-from-list", { scene in
+                scene.bind(sessions: Array(pullRequestSessions().prefix(2)), elsewhere: waitingElsewhere())
+                command("k", 40, scene.controller)
+            }),
+            ("35-menu-ambiguous", { scene in
+                overview(scene)
+                ambiguous(scene)
+                command("k", 40, scene.controller)
+            }),
+            ("36-ambiguous-waiting", { scene in
+                overview(scene)
+                ambiguous(scene)
+            }),
+            ("37-before-leaving", { scene in
+                _ = read(scene)
+                scene.type("and what about Shift-Tab?")
+            }),
+            ("38-returned", { scene in
+                let items = read(scene)
+                scene.type("and what about Shift-Tab?")
+                scene.controller.hide(restoreFocus: false)
+                scene.controller.present()
+                scene.bind(sessions: [
+                    session(scene.daemon.conversationId, "fix the Tab bug in the picker", at: date(12, 26, 14), turns: 13),
+                ])
+                scene.deliver(["type": "conversation_opened", "state": scene.state("idle"), "items": items])
+            }),
+        ]
+    }
+
     private static func windowScenes() -> [(String, (WindowScene) -> Void)] {
         [
             ("01-new-page", { $0.bind() }),
@@ -499,16 +587,7 @@ struct RenderStates {
                 scene.open("idle", items)
                 scene.controller.view.transcript.scroll(toFraction: 0.5)
             }),
-            ("14-ambiguous", { scene in
-                let task = task(["label": "clip #11 · model picker"])
-                scene.bind([
-                    "bindingStatus": "ambiguous", "ambiguityReason": "This page is open in more than one Chrome profile.",
-                    "candidates": [
-                        ["task": task, "snapshot": [String: Any](), "label": "Chrome profile 1: continue \"Review keyboard handling\""],
-                        ["task": task, "snapshot": [String: Any](), "label": "Chrome profile 2: no earlier work"],
-                    ],
-                ])
-            }),
+            ("14-ambiguous", { ambiguous($0) }),
             ("26-decision", { scene in
                 scene.open("idle", reads() + [reply("p1", "I kept the cache capped and proposed that as a decision.")], [
                     "requests": [[

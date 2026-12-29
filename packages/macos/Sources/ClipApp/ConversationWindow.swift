@@ -30,8 +30,22 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         let chosen: Bool
     }
 
+    /// What was open on a page when the window was hidden; the shortcut goes back to it.
+    private struct LeftOpen {
+        let conversationId: String
+        /// The page's own list has it.
+        let onPage: Bool
+        let at: Date
+        /// Nil is the end of the conversation.
+        let place: TranscriptView.Place?
+    }
+
     /// More sessions than this collapse behind "Show all".
     private static let listLimit = 5
+    /// The key of text typed on a page Clip has not named yet.
+    private static let unboundPage = ""
+    /// How much of the conversation stays in view when a card makes the window grow.
+    private static let cardContext: CGFloat = 96
 
     let panel = ClipPanel(width: ConversationController.width)
     let view = ConversationContentView()
@@ -62,6 +76,8 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
     private var listPending = false
     private var pageSessions: [ConversationSummary] = []
     private var elsewhere: [ConversationSummary] = []
+    /// Running or waiting on any page, from the app's own list: all there is before the page's.
+    private var overview: [ConversationSummary] = []
     private var showAll = false
     /// The session Return goes to; nil starts a new one.
     private var selection: String?
@@ -69,6 +85,12 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
     private var userChose = false
     /// Opened for one task: show its first session as soon as the list says which.
     private var openSelected = false
+    /// The first list of this page may still take the window back to what was open on it.
+    private var mayReturn = true
+    /// By page.
+    private var leftOpen: [String: LeftOpen] = [:]
+    /// The conversation being opened because it was open here, until it is there.
+    private var returning: LeftOpen?
     private var menuOpen = false
     private var menuSelection: String?
     private var clock: Task<Void, Never>?
@@ -104,7 +126,14 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
     private var agentLine = "omp"
     private var notice: (text: String, isError: Bool)?
 
+    private var pinned = false {
+        didSet { view.isPinned = pinned }
+    }
     private var shrunk = false
+    /// The height a card has made this conversation's window grow to.
+    private var grown: CGFloat = 0
+    /// The conversation outgrew the short window. It does not shrink back while it is open.
+    private var roomy = false
     private var fullHeight = false
     private var userWidth: CGFloat?
     private var userHeight: CGFloat?
@@ -144,6 +173,7 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
             self.shrunk = false
             self.render()
         }
+        view.onPin = { [weak self] in self?.pinned.toggle() }
         view.onSessions = { [weak self] in self?.toggleMenu() }
         view.onNewSession = { [weak self] in self?.newSession() }
         view.sessions.onPick = { [weak self] id in self?.pickSession(id) }
@@ -195,8 +225,10 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
     }
 
     func present() {
-        if panel.isVisible, panel.isKeyWindow {
-            panel.makeFirstResponder(textView)
+        // A pinned window is still there: it only takes the keyboard back.
+        if panel.isVisible, panel.isKeyWindow || pinned {
+            if !panel.isKeyWindow { panel.makeKeyAndOrderFront(nil) }
+            focusInput()
             return
         }
         rememberPreviousApp()
@@ -219,6 +251,7 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
     }
 
     private func begin(_ invocation: Invocation) {
+        if isShown { remember() }
         stashDraft()
         detach()
         current = invocation
@@ -241,8 +274,10 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         selection = nil
         userChose = false
         openSelected = false
+        mayReturn = true
         menuOpen = false
         notice = nil
+        drafts[Self.unboundPage] = nil
     }
 
     /// Opens one conversation, from a notification or the menu bar.
@@ -276,6 +311,8 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         summary = nil
         listedReadOnly = nil
         shrunk = false
+        (grown, roomy) = (0, false)
+        returning = nil
         returnedHeld = nil
         heldByTerminal = false
         requestCards = [:]
@@ -283,6 +320,9 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
 
     func hide(restoreFocus: Bool) {
         guard isShown else { return }
+        // A pinned window can be hidden while the keyboard is already elsewhere; it stays there.
+        let restores = restoreFocus && (!pinned || panel.isKeyWindow)
+        remember()
         stashDraft()
         current.queued = false
         detach()
@@ -290,16 +330,17 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         clock?.cancel()
         setText("")
         panel.orderOut(nil)
-        if restoreFocus, let previousApp, !previousApp.isTerminated { previousApp.activate() }
+        pinned = false
+        if restores, let previousApp, !previousApp.isTerminated { previousApp.activate() }
     }
 
     func isViewing(conversationId id: String) -> Bool {
         panel.isVisible && loaded && !menuOpen && conversationId == id
     }
 
-    /// Clicking anywhere outside Clip hides the window. The work goes on.
+    /// Clicking anywhere outside Clip hides the window, unless it is pinned. The work goes on.
     func windowDidResignKey(_ notification: Notification) {
-        guard !offscreen, panel.isVisible else { return }
+        guard !offscreen, !pinned, panel.isVisible else { return }
         hide(restoreFocus: false)
     }
 
@@ -309,12 +350,44 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         }
     }
 
+    private static func pageKey(_ task: DurableTask) -> String { task.scopedKey ?? task.taskId }
+
+    /// Notes what the shortcut should come back to on this page. Before the page's list there is
+    /// nothing new to note.
+    private func remember() {
+        guard let task = current.task else { return }
+        let page = Self.pageKey(task)
+        if let id = conversationId {
+            // One still opening was not seen again: what was noted about it stays.
+            if !loaded, leftOpen[page]?.conversationId == id { return }
+            let place = loaded && view.transcript.conversationId == id ? view.transcript.place : nil
+            let onPage = (state?.taskId ?? summary?.taskId ?? task.taskId) == task.taskId
+                || pageSessions.contains { $0.conversationId == id }
+            leftOpen[page] = LeftOpen(conversationId: id, onPage: onPage, at: now(), place: place)
+        } else if listShown {
+            leftOpen[page] = nil
+        }
+    }
+
     private func stashDraft() {
-        guard let taskId = state?.taskId ?? current.task?.taskId, !textView.string.isBlank else { return }
+        let unbound = conversationId == nil ? Self.unboundPage : nil
+        // One still opening has no state yet, and may belong to another page than the one in front.
+        guard let taskId = state?.taskId ?? summary?.taskId ?? current.task?.taskId ?? unbound,
+              !textView.string.isBlank
+        else { return }
         // Once the list is up the prompt names its target, also one the user did not choose.
         drafts[taskId] = Draft(
             text: textView.string, session: conversationId ?? selection,
             chosen: conversationId != nil || userChose || listShown)
+    }
+
+    /// Back on the start screen, what was typed there comes back, if it is still aimed the same way.
+    private func restoreStartText() {
+        let page = current.task?.taskId ?? Self.unboundPage
+        guard conversationId == nil, textView.string.isEmpty, let draft = drafts[page], draft.session == selection
+        else { return }
+        drafts[page] = nil
+        setText(draft.text)
     }
 
     // MARK: - Window size
@@ -328,10 +401,15 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
 
     private func showPanel() {
         if !offscreen { panel.animationBehavior = .none }
-        let visible = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? visibleFrame
-        let screen = offscreen ? visibleFrame : visible
-        top = screen.maxY - screen.height * 0.18
-        place(NSRect(x: screen.midX - (userWidth ?? Self.width) / 2, y: top - 136, width: userWidth ?? Self.width, height: 136))
+        // A pinned window that is opened to something else stays where the user has it.
+        if !panel.isVisible {
+            let visible = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? visibleFrame
+            let screen = offscreen ? visibleFrame : visible
+            top = screen.maxY - screen.height * 0.18
+            place(NSRect(
+                x: screen.midX - (userWidth ?? Self.width) / 2, y: top - 136, width: userWidth ?? Self.width,
+                height: 136))
+        }
         render()
         guard !offscreen else { return }
         panel.makeKeyAndOrderFront(nil)
@@ -354,22 +432,27 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         view.needsLayout = true
     }
 
-    /// Fits the window to what it holds: the prompt's height, or up to 60% of the screen.
+    /// Fits the start screen to what it holds. A conversation keeps its height while it streams.
     private func resize() {
         view.needsLayout = true
         guard !panel.inLiveResize else { return }
         let visible = visibleFrame
         let width = min(userWidth ?? Self.width, visible.width - 24)
-        let maximum = visible.height - 24
-        let height: CGFloat
         let expanded = view.showsTranscript || view.showsMenu
-        if expanded, fullHeight {
-            height = maximum
-        } else if expanded, let userHeight {
-            height = min(userHeight, maximum)
-        } else {
-            height = min(view.naturalHeight(width: width), floor(visible.height * 0.6))
+        // The conversation, also behind its menu and while one picked there opens.
+        let conversation = !shrunk && (loaded || (menuOpen && conversationId != nil))
+        if conversation, !menuOpen {
+            let around = view.naturalHeight(width: width)
+            if view.hasCards { grown = max(grown, around + Self.cardContext) }
+            if !roomy {
+                roomy = WindowPolicy.needsRoom(
+                    screen: visible.height, content: around + view.transcript.fittingHeight(width: width))
+            }
         }
+        let height = WindowPolicy.height(
+            screen: visible.height, expanded: expanded, full: fullHeight, chosen: userHeight,
+            conversation: conversation, roomy: roomy || menuOpen,
+            content: conversation ? grown : view.naturalHeight(width: width))
         let ceiling = expanded && fullHeight ? visible.maxY - 12 : top
         let y = max(ceiling - height, visible.minY + 12)
         let frame = NSRect(x: panel.frame.midX - width / 2, y: y, width: width, height: height)
@@ -503,6 +586,8 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
             current.queued = false
             return
         }
+        // Typed before the page had a name, and left there for a session opened over it.
+        if let parked = drafts.removeValue(forKey: Self.unboundPage) { drafts[task.taskId] = parked }
         // A kept reply must not land in another conversation that is already open.
         if textView.string.isEmpty, let draft = drafts[task.taskId],
            conversationId == nil || draft.session == conversationId {
@@ -531,6 +616,9 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         pageSessions = page.sorted(by: ConversationSummary.listOrder)
         elsewhere = others.sorted(by: ConversationSummary.listOrder)
         listPending = false
+        // Asked before the selection moves: it says what the typed text is aimed at.
+        let back = returnTarget()
+        mayReturn = false
         let gone = selection != nil && !pageSessions.contains { $0.conversationId == selection }
         if gone, !textView.string.isBlank {
             // What is typed was meant for a session that is no longer there: aim it nowhere else.
@@ -551,16 +639,43 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
                 if wasInTerminal, row.readOnly == nil { send(.conversationOpen(conversationId: id), for: id) }
             }
         }
-        if menuOpen, !(pageSessions + elsewhere).contains(where: { $0.conversationId == menuSelection }) {
-            menuSelection = (pageSessions + elsewhere).first?.conversationId
-        }
+        settleMenu()
         if openSelected {
             openSelected = false
             if conversationId == nil, !userChose, let id = selection { attach(id) }
         }
+        if let back { reopen(back) }
         flushQueued()
         render()
     }
+
+    /// What was open on this page, if the shortcut should show it again.
+    private func returnTarget() -> LeftOpen? {
+        guard mayReturn, current.requestedTaskId == nil, conversationId == nil, !menuOpen,
+              let task = current.task, let open = leftOpen[Self.pageKey(task)]
+        else { return nil }
+        let row = (pageSessions + elsewhere).first { $0.conversationId == open.conversationId }
+        let returns = WindowPolicy.returns(
+            running: row?.status.isRunning == true, listed: row != nil, onPage: open.onPage,
+            hiddenFor: now().timeIntervalSince(open.at),
+            aimedElsewhere: !textView.string.isBlank && userChose && selection != open.conversationId)
+        return returns ? open : nil
+    }
+
+    private func reopen(_ open: LeftOpen) {
+        // Return was pressed before the user saw where the text would go: it waits.
+        current.queued = false
+        if pageSessions.contains(where: { $0.conversationId == open.conversationId }) {
+            (selection, userChose) = (open.conversationId, true)
+        }
+        attach(open.conversationId)
+        returning = open
+    }
+
+    /// Sessions running or waiting on other pages.
+    private var otherSessions: [ConversationSummary] { listShown ? elsewhere : overview }
+
+    private var menuRows: [ConversationSummary] { pageSessions + otherSessions }
 
     /// Return was pressed before the page and its sessions were known.
     private func flushQueued() {
@@ -575,7 +690,7 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
     }
 
     private func moveSelection(_ delta: Int) {
-        let rows = menuOpen ? pageSessions + elsewhere : pageSessions
+        let rows = menuOpen ? menuRows : pageSessions
         // While a session is opening from the list, the prompt must keep naming it.
         guard !rows.isEmpty, menuOpen || conversationId == nil else { return }
         let from = menuOpen ? menuSelection : selection
@@ -599,7 +714,8 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
                 if loaded { closeMenu() }
                 return
             }
-            // What was typed belongs to the conversation being left.
+            // What was typed belongs to the conversation, or the start screen, being left.
+            current.queued = false
             stashDraft()
             setText("")
             detach()
@@ -621,18 +737,33 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
             closeMenu()
             return
         }
-        guard loaded, let id = conversationId else { return }
+        // A conversation still opening keeps the window until it is there.
+        guard conversationId == nil || loaded else { return }
+        let rows = menuRows
+        guard loaded || !rows.isEmpty else { return }
         menuOpen = true
-        let rows = pageSessions + elsewhere
-        menuSelection = rows.contains { $0.conversationId == id } ? id : rows.first?.conversationId
+        // Away from a conversation, a session waiting elsewhere is the likeliest wish.
+        let wanted = conversationId
+            ?? otherSessions.first { $0.status == .waiting }?.conversationId ?? selection
+        menuSelection = rows.contains { $0.conversationId == wanted } ? wanted : rows.first?.conversationId
         render()
         panel.makeFirstResponder(view.sessions.keyView)
+    }
+
+    /// After a new list: the menu chooses only what it shows, and closes when it has nothing left.
+    private func settleMenu() {
+        guard menuOpen, !menuRows.contains(where: { $0.conversationId == menuSelection }) else { return }
+        menuSelection = menuRows.first?.conversationId
+        if menuSelection == nil, !loaded { closeMenu() }
     }
 
     private func closeMenu() {
         menuOpen = false
         // Closing while another session is still opening gives that up.
-        if !loaded { detach() }
+        if !loaded {
+            detach()
+            restoreStartText()
+        }
         render()
         focusInput()
     }
@@ -667,7 +798,7 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         // Asked already: the daemon answers once.
         guard let id = target, !terminalAsked.contains(id) else { return }
         // A refusal names only the conversation, so a ⌘T must not be in flight beside a message.
-        let row = (pageSessions + elsewhere).first { $0.conversationId == id }
+        let row = menuRows.first { $0.conversationId == id }
         let running = id == conversationId && state != nil ? isRunning : row?.status.isRunning == true
         if running || unconfirmed.contains(where: { $0.conversationId == id }) {
             notice = ("Wait for this turn to finish, or stop it, before opening the terminal.", false)
@@ -686,7 +817,7 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         conversationId = id
         state = nil
         loaded = false
-        summary = (pageSessions + elsewhere).first { $0.conversationId == id }
+        summary = menuRows.first { $0.conversationId == id }
         listedReadOnly = summary?.readOnly
         heldByTerminal = false
         send(.conversationOpen(conversationId: id), for: id)
@@ -791,6 +922,7 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
             if (!loaded && !terminal) || message == ConversationMessage.removed {
                 current.queued = false
                 forget()
+                restoreStartText()
             }
         }
         if !terminal, let index = unconfirmed.firstIndex(where: { $0.conversationId == id }) {
@@ -906,6 +1038,8 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         listedReadOnly = nil
         loaded = false
         menuOpen = false
+        (grown, roomy) = (0, false)
+        returning = nil
         requestCards = [:]
         view.transcript.clear()
     }
@@ -973,8 +1107,10 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         detach()
         (selection, userChose) = (nil, true)
         openSelected = false
+        mayReturn = false
         notice = nil
         view.transcript.clear()
+        restoreStartText()
         render()
         panel.makeFirstResponder(textView)
     }
@@ -989,7 +1125,7 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
     private func pick(_ index: Int) {
         // Never answer something the menu hides.
         guard !menuOpen else { return }
-        if !candidates.isEmpty {
+        if !candidates.isEmpty, conversationId == nil {
             choose(index)
         } else if loaded, let request = state?.requests.first(where: \.isApproval),
                   let options = request.options, options.indices.contains(index) {
@@ -1008,7 +1144,9 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         switch event.charactersIgnoringModifiers?.lowercased() {
         case ".": stop()
         case "n": newSession()
-        case "k" where conversationId != nil: toggleMenu()
+        case "k": toggleMenu()
+        case "p":
+            if !event.isARepeat { pinned.toggle() }
         case "t": openInTerminal()
         default: return false
         }
@@ -1027,6 +1165,8 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
             confirm(new)
             guard new.conversationId == conversationId else { return }
             let arriving = !loaded
+            let returned = returning
+            returning = nil
             state = new
             loaded = true
             menuOpen = false
@@ -1038,7 +1178,19 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
                 daemon.send(.conversationTakeBack(conversationId: new.conversationId))
             }
             view.transcript.show(new.conversationId, items)
+            // Unsent text comes back with the session it was written for.
+            if arriving, textView.string.isEmpty, let draft = drafts[new.taskId],
+               draft.session == new.conversationId {
+                drafts[new.taskId] = nil
+                setText(draft.text)
+            }
+            if returned != nil { current.queued = false }
+            if let place = returned?.place { view.transcript.expand(place.expanded) }
             render()
+            if let place = returned?.place {
+                view.layoutSubtreeIfNeeded()
+                view.transcript.scroll(to: place)
+            }
             if arriving { focusInput() }
             if current.queued {
                 current.queued = false
@@ -1080,7 +1232,15 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
             for row in [page, others].joined() where row.readOnly == ConversationMessage.inTerminal {
                 terminalAsked.remove(row.conversationId)
             }
-            guard let taskId, taskId == listTask else { return }
+            guard let taskId else {
+                overview = others.filter(\.status.isRunning).sorted(by: ConversationSummary.listOrder)
+                if isShown, !listShown {
+                    settleMenu()
+                    if menuOpen || conversationId == nil { render() }
+                }
+                return
+            }
+            guard taskId == listTask else { return }
             listed(page: page, others: others)
 
         case .error(let error):
@@ -1113,6 +1273,7 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         // No answer is coming for a ⌘T, and states may be missed.
         terminalAsked = []
         heldSeen = [:]
+        overview = []
         // The daemon may have released a held message before the reply was lost.
         for takeBack in takeBacks.dropConnection() {
             takeBacks.restore(conversationId: takeBack.conversationId, text: takeBack.text)
@@ -1213,8 +1374,16 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         if panel.isVisible, view.showsTranscript, let id = conversationId {
             onViewed(id)
         }
-        view.showsList = !menuOpen && !loaded && candidates.isEmpty && !pageSessions.isEmpty
-        view.sessionsTitle = menuOpen ? "Sessions ▴" : (loaded ? "Sessions ▾" : nil)
+        view.showsList = !menuOpen && !loaded && candidates.isEmpty && !pageSessions.isEmpty && returning == nil
+        // On the start screen a session waiting on another page must not go unnoticed.
+        let waiting = loaded || menuOpen || conversationId != nil
+            ? 0 : otherSessions.count { $0.status == .waiting }
+        view.waitingLine = switch waiting {
+        case 0: nil
+        case 1: "Waiting for you on another page · ⌘K"
+        default: "\(waiting) sessions on other pages wait for you · ⌘K"
+        }
+        view.sessionsTitle = menuOpen ? "Sessions ▴" : (loaded || waiting > 0 ? "Sessions ▾" : nil)
         view.title = title
         textView.textColor = current.queued ? Theme.dim : Theme.text
         renderList()
@@ -1250,8 +1419,8 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
                         $0, chip: $0.passage, turns: false, isOpen: $0.conversationId == conversationId, now: now)
                 }))
             }
-            if !elsewhere.isEmpty {
-                sections.append(SessionSection(heading: "Working on other pages", rows: elsewhere.map {
+            if !otherSessions.isEmpty {
+                sections.append(SessionSection(heading: "Working on other pages", rows: otherSessions.map {
                     SessionRowText.row(
                         $0, chip: $0.pageLabel, turns: false, isOpen: $0.conversationId == conversationId, now: now)
                 }))
@@ -1277,7 +1446,7 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
     }
 
     private func renderCards() {
-        if let candidateCard {
+        if let candidateCard, conversationId == nil {
             view.setCards([candidateCard])
             return
         }
@@ -1417,7 +1586,7 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         }
 
         let hints: String
-        if !candidates.isEmpty {
+        if !candidates.isEmpty, conversationId == nil {
             hints = "⌘1 Choose · Esc Hide"
         } else if current.bindingError != nil, conversationId == nil {
             hints = "⏎ Retry · Esc Hide"
@@ -1436,7 +1605,7 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
 
     /// Always names the session the text will go to.
     private var placeholder: String {
-        if loaded { return isRunning ? "Reply when this turn ends…" : "Reply…" }
+        if loaded || returning != nil { return isRunning ? "Reply when this turn ends…" : "Reply…" }
         if view.showsList {
             guard let session = selected else { return "Ask in a new session…" }
             let title = session.title.count > 52 ? session.title.prefix(51) + "…" : session.title[...]

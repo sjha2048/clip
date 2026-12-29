@@ -469,6 +469,8 @@ final class ConversationContentView: NSView {
     private let reason = label(Theme.small, Theme.dim, lines: 3)
     private var newSessionButton: OptionButton!
     private var sessionsButton: NSButton!
+    private var pinButton: PinButton!
+    private let waiting = label(Theme.code, Theme.yellow)
     private let promptScroll = NSScrollView()
     private let chevron = label(Theme.body, Theme.dim)
     private let titleLabel = label(Theme.font(13, .semibold), Theme.text)
@@ -485,6 +487,7 @@ final class ConversationContentView: NSView {
     var onHide: () -> Void = {}
     var onShrink: () -> Void = {}
     var onZoom: () -> Void = {}
+    var onPin: () -> Void = {}
     var onSessions: () -> Void = {}
     var onNewSession: () -> Void = {}
 
@@ -514,6 +517,26 @@ final class ConversationContentView: NSView {
             needsLayout = true
         }
     }
+
+    /// That a session on another page waits for an answer.
+    var waitingLine: String? {
+        didSet {
+            waiting.stringValue = waitingLine ?? ""
+            waiting.toolTip = waitingLine
+            needsLayout = true
+        }
+    }
+
+    var isPinned: Bool {
+        get { pinButton.isPinned }
+        set {
+            pinButton.isPinned = newValue
+            needsLayout = true
+        }
+    }
+
+    /// Open requests, which the window makes room for.
+    var hasCards: Bool { !cards.isEmpty }
 
     /// Why the conversation shown can't be continued; it takes the prompt's place.
     var readOnlyReason: String? {
@@ -559,6 +582,7 @@ final class ConversationContentView: NSView {
         sessionsButton.refusesFirstResponder = true
         sessionsButton.isHidden = true
         sessionsButton.setAccessibilityLabel("Sessions")
+        pinButton = PinButton { [weak self] in self?.onPin() }
 
         promptView.font = Theme.body
         promptView.textColor = Theme.text
@@ -589,8 +613,8 @@ final class ConversationContentView: NSView {
         transcript.isHidden = true
         transcript.onScroll = { [weak self] in self?.needsDisplay = true }
         let views: [NSView] = [
-            transcript, cardScroll, change, held, notice, chevron, promptScroll, reason, newSessionButton, sessions,
-            status, hints, titleLabel, sessionsButton,
+            transcript, cardScroll, waiting, change, held, notice, chevron, promptScroll, reason, newSessionButton,
+            sessions, status, hints, titleLabel, sessionsButton, pinButton,
         ]
         (views + lights).forEach(addSubview)
     }
@@ -690,14 +714,17 @@ final class ConversationContentView: NSView {
         return y + 16
     }
 
-    /// The height at which everything is visible without scrolling.
+    private var changeSpace: CGFloat { changeLine == nil ? 0 : Self.changeHeight }
+    private var waitingSpace: CGFloat { waitingLine == nil ? 0 : Self.changeHeight }
+
+    /// The height at which everything is visible without scrolling, not counting the transcript,
+    /// which takes what is left and scrolls.
     func naturalHeight(width: CGFloat) -> CGFloat {
         if showsMenu {
             return Self.titleHeight + sessions.contentHeight + lineHeights(width: width)[0].block + 4 + Self.footerHeight
         }
         return Self.titleHeight
-            + (showsTranscript ? transcript.fittingHeight(width: width) : 0)
-            + (changeLine == nil ? 0 : Self.changeHeight)
+            + changeSpace + waitingSpace
             + arrangeCards(width: width)
             + lineHeights(width: width).reduce(0) { $0 + $1.block }
             + promptHeight(width: width) + (showsList ? sessions.contentHeight : 0) + Self.footerHeight
@@ -710,9 +737,11 @@ final class ConversationContentView: NSView {
         for (index, light) in lights.enumerated() {
             light.frame = NSRect(x: 20 + CGFloat(index) * 20, y: 18, width: 12, height: 12)
         }
+        let pinWidth = pinButton.width
+        pinButton.frame = NSRect(x: width - Self.margin - pinWidth + 4, y: 14, width: pinWidth, height: 20)
         let buttonWidth = sessionsButton.isHidden ? 0 : ceil(sessionsButton.attributedTitle.size().width) + 8
-        sessionsButton.frame = NSRect(x: width - Self.margin - buttonWidth + 4, y: 14, width: buttonWidth, height: 20)
-        let titleInset = max(90, buttonWidth + 28)
+        sessionsButton.frame = NSRect(x: pinButton.frame.minX - 8 - buttonWidth, y: 14, width: buttonWidth, height: 20)
+        let titleInset = max(90, width - (sessionsButton.isHidden ? pinButton : sessionsButton).frame.minX + 8)
         titleLabel.frame = NSRect(x: titleInset, y: 15, width: max(0, width - titleInset * 2), height: 18)
 
         let footerY = bounds.height - Self.footerHeight
@@ -721,7 +750,7 @@ final class ConversationContentView: NSView {
         status.frame = NSRect(x: Self.margin - 2, y: footerY + 14, width: max(0, inner - hintsWidth - 8), height: 16)
 
         sessions.isHidden = !(showsMenu || showsList)
-        for view: NSView in [change, held, notice, chevron, promptScroll, reason, newSessionButton, cardScroll] {
+        for view: NSView in [waiting, change, held, notice, chevron, promptScroll, reason, newSessionButton, cardScroll] {
             view.isHidden = showsMenu
         }
         if showsMenu {
@@ -737,9 +766,9 @@ final class ConversationContentView: NSView {
         }
 
         let promptHeight = promptHeight(width: width)
-        let changeSpace = changeLine == nil ? 0 : Self.changeHeight
+        let linesSpace = changeSpace + waitingSpace
         let listHeight = showsList
-            ? max(0, min(sessions.contentHeight, footerY - Self.titleHeight - changeSpace - promptHeight)) : 0
+            ? max(0, min(sessions.contentHeight, footerY - Self.titleHeight - linesSpace - promptHeight)) : 0
         let promptY = footerY - listHeight - promptHeight
         sessions.frame = NSRect(x: 0, y: promptY + promptHeight, width: width, height: listHeight)
 
@@ -769,7 +798,7 @@ final class ConversationContentView: NSView {
         }
 
         let cardsNatural = arrangeCards(width: width)
-        let cardsHeight = max(0, min(cardsNatural, bottom - Self.titleHeight - changeSpace))
+        let cardsHeight = max(0, min(cardsNatural, bottom - Self.titleHeight - linesSpace))
         cardList.frame = NSRect(x: 0, y: 0, width: width, height: cardsNatural)
         cardScroll.frame = NSRect(x: 0, y: bottom - cardsHeight, width: width, height: cardsHeight)
         cardScroll.isHidden = cards.isEmpty
@@ -782,6 +811,9 @@ final class ConversationContentView: NSView {
         change.isHidden = changeLine == nil
         change.frame = NSRect(x: 38, y: bottom - 29, width: width - 58, height: 17)
         bottom -= changeSpace
+        waiting.isHidden = waitingLine == nil
+        waiting.frame = NSRect(x: 38, y: bottom - 29, width: width - 58, height: 17)
+        bottom -= waitingSpace
 
         transcript.frame = NSRect(x: 0, y: Self.titleHeight, width: width, height: max(0, bottom - Self.titleHeight))
         // The list needs no line above the status line.
@@ -802,6 +834,10 @@ final class ConversationContentView: NSView {
         if changeLine != nil, !showsMenu {
             Theme.link.setFill()
             NSBezierPath(ovalIn: NSRect(x: 22, y: change.frame.midY - 4, width: 8, height: 8)).fill()
+        }
+        if waitingLine != nil, !showsMenu {
+            Theme.yellow.setFill()
+            NSBezierPath(ovalIn: NSRect(x: 22, y: waiting.frame.midY - 4, width: 8, height: 8)).fill()
         }
         // A line under the title only while the transcript is scrolled beneath it.
         if showsTranscript, !transcript.isAtTop, transcript.frame.height > 0 {

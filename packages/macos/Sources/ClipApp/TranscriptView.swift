@@ -25,6 +25,15 @@ final class TranscriptView: NSScrollView, NSTextViewDelegate {
         let gap: CGFloat
     }
 
+    /// Where the user was reading a conversation, to put it back after the window was hidden.
+    struct Place {
+        /// The block at the top of the view: its first item, how far into it, and how far above the
+        /// edge that line starts. Nil follows the end.
+        let top: (item: String, character: Int, offset: CGFloat)?
+        /// The diffs and outputs opened up.
+        let expanded: Set<String>
+    }
+
     private struct Block {
         var ids: [String]
         var gap: CGFloat
@@ -128,6 +137,43 @@ final class TranscriptView: NSScrollView, NSTextViewDelegate {
             }
         }
         rebuild(dirty: dirty, appended: appended)
+    }
+
+    var place: Place {
+        guard !followsEnd, let anchor = readingAnchor() else { return Place(top: nil, expanded: expanded) }
+        var start = 0
+        for block in blocks {
+            if anchor.index < start + block.length {
+                return Place(top: (block.ids[0], anchor.index - start, anchor.offset), expanded: expanded)
+            }
+            start += block.length
+        }
+        return Place(top: nil, expanded: expanded)
+    }
+
+    /// Opens up what was open at a remembered place, before its height is asked for.
+    func expand(_ keys: Set<String>) {
+        let changed = keys.symmetricDifference(expanded)
+        guard !changed.isEmpty else { return }
+        expanded = keys
+        rebuild(dirty: Set(changed.map(Self.itemId)), appended: [:])
+    }
+
+    /// Goes back to a remembered place. The view must be laid out.
+    func scroll(to place: Place) {
+        followsEnd = place.top == nil
+        var anchor: (index: Int, offset: CGFloat)?
+        if let top = place.top {
+            var start = 0
+            for block in blocks {
+                if block.ids.contains(top.item) {
+                    anchor = (start + min(top.character, max(block.length - 1, 0)), top.offset)
+                    break
+                }
+                start += block.length
+            }
+        }
+        settle(anchor)
     }
 
     /// Goes back to the end, as after sending a message.
@@ -327,10 +373,14 @@ final class TranscriptView: NSScrollView, NSTextViewDelegate {
         if expanded.remove(key) == nil { expanded.insert(key) }
         // The line that was clicked stays where it is.
         followsEnd = false
-        // Item ids come from the agent and may contain "#": the suffix is after the last one.
-        rebuild(dirty: [String(key[..<(key.lastIndex(of: "#") ?? key.endIndex)])], appended: [:])
+        rebuild(dirty: [Self.itemId(of: key)], appended: [:])
         onToggle()
         followsEnd = contentView.bounds.maxY >= textView.frame.height - 8
+    }
+
+    /// Item ids come from the agent and may contain "#": the suffix is after the last one.
+    private static func itemId(of key: String) -> String {
+        String(key[..<(key.lastIndex(of: "#") ?? key.endIndex)])
     }
 
     func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
