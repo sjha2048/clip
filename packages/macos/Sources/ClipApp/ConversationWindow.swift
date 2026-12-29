@@ -1738,7 +1738,8 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
             let setUp = extensionSetUp()
             bar.line = PageWording.summary(
                 read, age: age, source: source, takesExtension: takesExtension, extensionSetUp: setUp)
-            bar.isWarning = read.state == "url-only"
+            // Said on every page without the extension, so it waits behind the ⓘ.
+            bar.isCollapsed = read.state == "url-only"
             if bar.line != nil, read.state != "nothing" {
                 bar.details = PageWording.details(
                     read, age: age, takesExtension: takesExtension, extensionSetUp: setUp)

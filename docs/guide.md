@@ -36,7 +36,7 @@ You can also download `Clip-<version>-arm64.dmg` from [GitHub Releases](https://
 
 1. The first launch checks that `omp` works, that the shortcut reaches Clip, and whether Clip can read page text. **Set Up Clip…** in the menu bar shows it again.
 2. Clip lives in the menu bar. On any page, press **⌥Space** (configurable in Settings). macOS asks once per browser for permission to read the active tab's address and title.
-   - **New page:** type a prompt and press Return. The window grows into the conversation. A line at the top says what the agent gets of the page, and which folder it works in.
+   - **New page:** type a prompt and press Return. The window grows into the conversation. A line at the top says what the agent gets of the page, and which folder it works in. When that is only the address and title, the line is an **ⓘ** button; click it or press **⌘I** to read why.
    - **Suggested first questions** appear only when the page gives a reason, such as failed checks, open review comments or acceptance criteria. Choosing one fills in the prompt; you still press Return.
    - **Page with earlier sessions:** they are listed under the prompt, with what changed on the page since your last visit. Type to continue the selected one, or press **⌘N** for a new one.
    - **Hide it anytime:** press **⌥Space** or **Esc**, or click outside. The work goes on, and a notification brings you back when a session finishes or needs an answer. Within half an hour, or while it is still running, Clip reopens on that session.

@@ -38,7 +38,7 @@ After sending, the same window grows downwards. The prompt moves to the bottom:
 - **Buttons:** red hides, yellow shrinks to the prompt, green switches between normal and full height.
 - **Hiding never stops work.** A notification brings the session back, as today. The shortcut goes back to the conversation that was open, while it runs and for 30 minutes after.
 - **Pinning** (`⌘P`) keeps the window open when another app is in front.
-- **Under the title,** one line says what the agent gets of the page (`⌘I` opens the details) and which folder the session works in. For a new session `⌘O` chooses it. Clip offers the folder last chosen for a page from the same place, and never applies it by itself.
+- **Under the title,** one line says what the agent gets of the page (`⌘I` opens the details; when that is only the address and title, the line is an `ⓘ` until opened) and which folder the session works in. For a new session `⌘O` chooses it. Clip offers the folder last chosen for a page from the same place, and never applies it by itself.
 - **While a turn runs,** the status line names the step and the time. When it ends, routine steps fold into "N steps" and one line says which files changed and which commands passed or failed. No time estimates: the agent does not know them.
 - **Suggested first questions** come from local rules, only when the page has a reason for one, and only fill in the prompt.
 - **Keys:** `⏎` send, `⇧⏎` new line, `Esc` hide, `⌘.` stop, `⌘N` new session, `⌘K` sessions, `⌘P` pin, `⌘I` what Clip read, `⌘O` folder, `⌘+` `⌘−` `⌘0` text size, `⌘1` and `⌘2` allow once or reject a risky command. Plain `⏎` never approves anything; in the field on a command's card it rejects the command and sends what to do instead.

@@ -189,7 +189,8 @@ private final class TextButton: NSButton {
 struct PageBarContent {
     /// Nil hides the line.
     var line: String?
-    var isWarning = false
+    /// The line shows as an ⓘ button until it is opened.
+    var isCollapsed = false
     /// Shown under the line when it is open.
     var details: [String] = []
     var expanded = false
@@ -237,10 +238,12 @@ final class PageBarView: NSView {
         details.textColor = Theme.dim
         line.isHidden = content.line == nil
         let chevron = content.details.isEmpty ? "" : content.expanded ? "▾ " : "▸ "
+        let collapsed = content.isCollapsed && !content.expanded
         line.show(
-            chevron + (content.line ?? ""), spoken: content.line, color: content.isWarning ? Theme.yellow : Theme.dim)
+            collapsed ? "ⓘ" : chevron + (content.line ?? ""), spoken: content.line, color: Theme.dim)
         line.isEnabled = !content.details.isEmpty
-        line.toolTip = content.details.isEmpty ? nil : "What Clip read (⌘I)"
+        line.toolTip = content.details.isEmpty ? nil
+            : collapsed ? "\(content.line ?? "") (⌘I)" : "What Clip read (⌘I)"
         folder.isHidden = content.folder == nil
         folder.show(
             (content.folder ?? "") + (content.picksFolder ? " ▾" : ""), spoken: content.folder,
@@ -289,7 +292,9 @@ final class PageBarView: NSView {
         let width = bounds.width
         let sizes = widths(width)
         let row = rowHeight(sizes.line)
-        line.frame = NSRect(x: Self.margin, y: 0, width: min(sizes.line, line.textWidth), height: row)
+        // The ⓘ alone would be too narrow to click.
+        line.frame = NSRect(
+            x: Self.margin, y: 0, width: min(sizes.line, max(line.textWidth, Theme.scaled(20))), height: row)
         var right = width - Self.margin
         folder.frame = NSRect(x: right - sizes.folder, y: 0, width: sizes.folder, height: Self.lineHeight)
         if !folder.isHidden { right -= sizes.folder + Self.gap }
