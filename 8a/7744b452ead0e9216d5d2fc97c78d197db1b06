@@ -1,0 +1,20 @@
+README.md
+  h_5a0a1d6be5b4d2 286
+packages/daemon/src/transcript.ts
+  h_5a0a1d6be5b4d2 361-362
+packages/daemon/src/turn.ts
+  h_5a0a1d6be5b4d2 117,124
+packages/daemon/test/turn.test.ts
+  h_5a0a1d6be5b4d2 245-259
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "8a7744b452ead0e9216d5d2fc97c78d197db1b06",
+  "prompts": {},
+  "humans": {
+    "h_5a0a1d6be5b4d2": {
+      "author": "sjha2048 <sjha200000@gmail.com>"
+    }
+  }
+}
