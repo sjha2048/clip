@@ -173,6 +173,8 @@ export interface OutboundActionPayload {
   worktreePath?: string;
   branch?: string;
   commitSha?: string;
+  /** Where the remote branch was when a push was drafted, as the daemon read it; null if it was not there. */
+  remoteSha?: string | null;
 }
 
 export interface PendingApproval {
@@ -183,6 +185,8 @@ export interface PendingApproval {
   kind: OutboundActionKind;
   summary: string;
   payload: OutboundActionPayload;
+  /** The user changed `payload.body` from what the agent drafted. */
+  edited?: true;
   /** "sending": approved, and its outcome is not known yet. */
   status: "pending" | "sending" | "approved" | "rejected" | "failed";
   result?: string;
@@ -467,6 +471,11 @@ export type ClientMessage =
       type: "conversation_prompt";
       conversationId: string;
       prompt: string;
+      /**
+       * An open approval that the message answers: it is rejected, and the turn ends so that the
+       * message is heard at once. A request no longer open leaves an ordinary message.
+       */
+      rejects?: string;
     }
   | {
       /** Snapshot plus live changes for this client; loads from the agent if needed. */
@@ -485,6 +494,11 @@ export type ClientMessage =
       optionId?: string;
       values?: Record<string, QuestionValue>;
       decline?: true;
+      /**
+       * A draft's text as the user changed it. With `optionId` exactly this is posted; alone it is
+       * only kept with the draft.
+       */
+      text?: string;
     }
   | {
       /** Also drops the held message. */
@@ -856,7 +870,12 @@ export function isClientMessage(value: unknown): value is ClientMessage {
         (v.snapshot === undefined || (typeof v.snapshot === "object" && v.snapshot !== null))
       );
     case "conversation_prompt":
-      return isUuid(v.conversationId) && typeof v.prompt === "string" && v.prompt.trim().length > 0;
+      return (
+        isUuid(v.conversationId) &&
+        typeof v.prompt === "string" &&
+        v.prompt.trim().length > 0 &&
+        (v.rejects === undefined || isId(v.rejects))
+      );
     case "conversation_open":
     case "conversation_leave":
     case "conversation_stop":
@@ -870,7 +889,8 @@ export function isClientMessage(value: unknown): value is ClientMessage {
         (v.optionId === undefined || isId(v.optionId)) &&
         (v.values === undefined || isAnswerValues(v.values)) &&
         (v.decline === undefined || v.decline === true) &&
-        (v.optionId !== undefined || v.values !== undefined || v.decline === true)
+        (v.text === undefined || typeof v.text === "string") &&
+        (v.optionId !== undefined || v.values !== undefined || v.decline === true || v.text !== undefined)
       );
     case "conversation_list":
       return v.taskId === undefined || isId(v.taskId);

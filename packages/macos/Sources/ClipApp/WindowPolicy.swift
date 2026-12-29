@@ -28,6 +28,12 @@ enum WindowPolicy {
         content > (screen * shortShare).rounded(.down)
     }
 
+    /// The height the user or full height gives the window, whatever its content; else nil.
+    static func sized(screen: CGFloat, expanded: Bool, full: Bool, chosen: CGFloat?) -> CGFloat? {
+        guard expanded else { return nil }
+        return full ? screen - 24 : chosen.map { min($0, screen - 24) }
+    }
+
     /// The window's height. A conversation is short until it needs room, then has one height, so that
     /// it holds still while a reply streams; `content` can only raise it, for a card that would not
     /// fit. Everything else fits its `content`. A size the user chose wins while `expanded`.
@@ -35,11 +41,9 @@ enum WindowPolicy {
         screen: CGFloat, expanded: Bool, full: Bool, chosen: CGFloat?, conversation: Bool, roomy: Bool,
         content: @autoclosure () -> CGFloat
     ) -> CGFloat {
-        let most = screen - 24
-        if expanded, full { return most }
-        if expanded, let chosen { return min(chosen, most) }
+        if let sized = sized(screen: screen, expanded: expanded, full: full, chosen: chosen) { return sized }
         let usual = usual(screen: screen)
         guard conversation else { return min(content(), usual) }
-        return min(max(roomy ? usual : (screen * shortShare).rounded(.down), content()), most)
+        return min(max(roomy ? usual : (screen * shortShare).rounded(.down), content()), screen - 24)
     }
 }

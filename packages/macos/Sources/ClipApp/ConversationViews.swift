@@ -3,7 +3,7 @@
 import AppKit
 
 @MainActor
-private func label(_ font: NSFont, _ color: NSColor, lines: Int = 1) -> NSTextField {
+func label(_ font: NSFont, _ color: NSColor, lines: Int = 1) -> NSTextField {
     let label = lines == 1 ? NSTextField(labelWithString: "") : NSTextField(wrappingLabelWithString: "")
     label.font = font
     label.textColor = color
@@ -42,8 +42,31 @@ extension NSView {
 }
 
 @MainActor
-private func height(of field: NSTextField, width: CGFloat) -> CGFloat {
+func height(of field: NSTextField, width: CGFloat) -> CGFloat {
     ceil(field.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: width, height: .greatestFiniteMagnitude)).height ?? 0)
+}
+
+/// A one-line field of a card, drawn on the box `drawInputBox` draws.
+@MainActor
+func inputField() -> NSTextField {
+    let input = NSTextField()
+    input.font = Theme.code
+    input.textColor = Theme.text
+    input.isBordered = false
+    input.drawsBackground = false
+    input.focusRingType = .none
+    input.usesSingleLineMode = true
+    input.cell?.isScrollable = true
+    return input
+}
+
+@MainActor
+func drawInputBox(_ box: NSRect) {
+    let path = NSBezierPath(roundedRect: box, xRadius: Theme.scaled(5), yRadius: Theme.scaled(5))
+    Theme.codeFill.setFill()
+    path.fill()
+    Theme.divider.setStroke()
+    path.stroke()
 }
 
 /// Red hides, yellow shrinks to the prompt, green switches to full height.
@@ -191,7 +214,7 @@ class CardView: NSView {
 }
 
 /// An approval ("Run this command?") or a choice between targets: a question and numbered answers.
-final class OptionsCard: CardView {
+class OptionsCard: CardView {
     private let heading = label(Theme.small, Theme.dim, lines: 0)
     private let detail = label(Theme.body, Theme.text, lines: 0)
     private let note = label(Theme.small, Theme.dim, lines: 0)
@@ -367,14 +390,7 @@ final class QuestionCard: CardView, NSTextFieldDelegate {
             }
             addSubview(box)
         default:
-            let input = NSTextField()
-            input.font = Theme.code
-            input.textColor = Theme.text
-            input.isBordered = false
-            input.drawsBackground = false
-            input.focusRingType = .none
-            input.usesSingleLineMode = true
-            input.cell?.isScrollable = true
+            let input = inputField()
             input.delegate = self
             switch field.initial {
             case .string(let value): input.stringValue = value
@@ -443,13 +459,7 @@ final class QuestionCard: CardView, NSTextFieldDelegate {
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
-        for box in boxes {
-            let path = NSBezierPath(roundedRect: box, xRadius: Theme.scaled(5), yRadius: Theme.scaled(5))
-            Theme.codeFill.setFill()
-            path.fill()
-            Theme.divider.setStroke()
-            path.stroke()
-        }
+        boxes.forEach(drawInputBox)
     }
 
     override func arrange(width: CGFloat) -> CGFloat {
@@ -622,6 +632,10 @@ final class ConversationContentView: NSView {
     private static let maxPromptLines: CGFloat = 8
 
     private static var changeHeight: CGFloat { Theme.scaled(36) }
+    /// Of the conversation, left in view above a draft that is taller than the window.
+    private static var keptTranscript: CGFloat { Theme.scaled(72) }
+    /// Of the window, the most a draft's text takes.
+    static let draftShare: CGFloat = 0.4
 
     let transcript = TranscriptView()
     let pageBar = PageBarView()
@@ -644,9 +658,11 @@ final class ConversationContentView: NSView {
     private let cardScroll = NSScrollView()
     private let cardList = FlippedView()
     private var lights: [TrafficLight] = []
-    private var cards: [CardView] = []
+    private(set) var cards: [CardView] = []
     private var dividers: [CGFloat] = []
     private var noticeIsError = false
+    /// `draftShare` of the height the window has, or will grow to at most.
+    var draftLimit: CGFloat = 240
 
     var onHide: () -> Void = {}
     var onShrink: () -> Void = {}
@@ -927,13 +943,14 @@ final class ConversationContentView: NSView {
     }
 
     /// Stacks the open requests and returns their height, including the space below them.
-    private func arrangeCards(width: CGFloat) -> CGFloat {
+    private func arrangeCards(width: CGFloat, draftLimit: CGFloat) -> CGFloat {
         guard !cards.isEmpty else { return 0 }
         let inner = width - Self.margin * 2
         // The transcript already leaves its own space below its last line.
         var y: CGFloat = 0
         for (index, card) in cards.enumerated() {
             if index > 0 { y += Theme.scaled(8) }
+            (card as? DraftCard)?.textLimit = draftLimit
             let cardHeight = card.arrange(width: inner)
             card.frame = NSRect(x: Self.margin, y: y, width: inner, height: cardHeight)
             card.needsDisplay = true
@@ -954,7 +971,7 @@ final class ConversationContentView: NSView {
         }
         let base = Self.titleHeight + pageBar.height(width: width)
             + changeSpace + waitingSpace
-            + arrangeCards(width: width)
+            + arrangeCards(width: width, draftLimit: draftLimit)
             + lineHeights(width: width).reduce(0) { $0 + $1.block }
             + promptHeight(width: width) + (showsList ? sessions.contentHeight : 0)
             + Self.footerHeight
@@ -1073,8 +1090,16 @@ final class ConversationContentView: NSView {
                 x: Self.margin - Theme.scaled(2), y: bottom, width: inner + Theme.scaled(4), height: line.text)
         }
 
-        let cardsNatural = arrangeCards(width: width)
-        let cardsHeight = max(0, min(cardsNatural, bottom - top - linesSpace))
+        var cardsNatural = arrangeCards(width: width, draftLimit: draftLimit)
+        var room = bottom - top - linesSpace
+        if cards.contains(where: { $0 is DraftCard }) {
+            if showsTranscript { room -= min(Self.keptTranscript, transcript.fittingHeight(width: width)) }
+            // The text gives up what the window lacks, so that the answers stay in view.
+            if cardsNatural > room {
+                cardsNatural = arrangeCards(width: width, draftLimit: draftLimit - (cardsNatural - room))
+            }
+        }
+        let cardsHeight = max(0, min(cardsNatural, room))
         cardList.frame = NSRect(x: 0, y: 0, width: width, height: cardsNatural)
         cardScroll.frame = NSRect(x: 0, y: bottom - cardsHeight, width: width, height: cardsHeight)
         cardScroll.isHidden = cards.isEmpty

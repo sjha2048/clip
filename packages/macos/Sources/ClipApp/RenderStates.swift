@@ -340,6 +340,78 @@ struct RenderStates {
         ]
     }
 
+    /// The draft card of a push, with what the daemon read from git; nil while it reads.
+    private static func pushDraft(_ push: [String: Any]?) -> [String: Any] {
+        var draft: [String: Any] = [
+            "id": "d1", "kind": "draft", "title": "Push these 12 commits?", "text": "4f1c2aa to fix/selector-ux",
+            "note": "example/clip", "action": "Push",
+        ]
+        if let push { draft["push"] = push } else { draft["title"] = "Push this commit?" }
+        return draft
+    }
+
+    private static func pushChanges() -> [String: Any] {
+        let diff = """
+        diff --git a/packages/macos/Sources/ClipApp/Settings.swift b/packages/macos/Sources/ClipApp/Settings.swift
+        index 1c2f9aa..4f1c2aa 100644
+        --- a/packages/macos/Sources/ClipApp/Settings.swift
+        +++ b/packages/macos/Sources/ClipApp/Settings.swift
+        @@ -1206,7 +1206,7 @@ final class SettingsController {
+             private func moveHighlight(_ delta: Int) {
+                 let next = highlighted + delta
+                 guard harnessIds.indices.contains(next) else { return }
+        -        setModelChoice(harness: harnessIds[next])
+        +        highlight(next)
+             }
+        """
+        let subjects = [
+            "Move the highlight without saving the harness", "Restore the earlier choice on Esc",
+            "Keep Shift-Tab going back", "Add a test for the picker",
+            "Rename highlight and commit so that their names say which of the two writes the choice to disk",
+            "Read the harness list once", "Fix a typo", "Drop the unused popover", "Name the constants",
+            "Cover an empty list",
+        ]
+        return [
+            "commits": subjects, "commitCount": 12, "files": 3, "added": 42, "removed": 17,
+            "diff": String(repeating: diff + "\n", count: 3),
+        ]
+    }
+
+    private static func pushScene(_ push: [String: Any]?) -> (WindowScene) -> Void {
+        { scene in
+            scene.open("idle", reads() + [reply("p1", "Fixed and committed. The push is ready for you.")], [
+                "requests": [pushDraft(push)],
+            ])
+        }
+    }
+
+    private static func commentDraft(_ text: String) -> [String: Any] {
+        [
+            "id": "d1", "kind": "draft", "title": "Post this comment?", "text": text,
+            "note": "clip#11, packages/macos/Sources/ClipApp/ModelPicker.swift:356", "action": "Post",
+            "editable": true,
+        ]
+    }
+
+    private static func find<View: NSView>(_ type: View.Type, in view: NSView, where match: (View) -> Bool) -> View? {
+        if let found = view as? View, match(found) { return found }
+        for child in view.subviews {
+            if let found = find(type, in: child, where: match) { return found }
+        }
+        return nil
+    }
+
+    /// Types into the field of the approval card, as the user would.
+    private static func typeInstead(_ text: String, _ scene: WindowScene) -> (ApprovalCard, NSTextField)? {
+        guard let card = scene.controller.view.cards.first as? ApprovalCard,
+              let field = find(NSTextField.self, in: card, where: { $0.isEditable })
+        else { return nil }
+        field.stringValue = text
+        card.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: field))
+        scene.controller.view.needsLayout = true
+        return (card, field)
+    }
+
     private static let longReply = """
     ## What was wrong
 
@@ -753,31 +825,20 @@ struct RenderStates {
                     ]],
                 ])
             }),
-            ("27-draft-push", { scene in
-                scene.open("idle", reads() + [reply("p1", "Fixed and committed. The push is ready for you.")], [
-                    "requests": [[
-                        "id": "d1", "kind": "draft", "title": "Push this commit?", "text": "4f1c2aa to fix/selector-ux",
-                        "note": "example/clip", "action": "Push",
-                    ]],
-                ])
-            }),
+            ("27-draft-push", pushScene(["changes": pushChanges()])),
             ("28-draft-reply", { scene in
                 scene.open("idle", reads() + [reply("p1", "The reply is ready for you.")], [
                     "requests": [[
                         "id": "d1", "kind": "draft", "title": "Post this reply and resolve the thread?",
                         "text": "Good catch. Tab now moves the highlight without saving, and Esc restores the earlier choice.\n\nFixed in 4f1c2aa.",
-                        "note": "clip#11, comment 2210", "action": "Post",
+                        "note": "clip#11, comment 2210", "action": "Post", "editable": true,
                     ]],
                 ])
             }),
             ("29-draft-long", { scene in
                 let line = "The picker keeps its own copy of the list, so a late reply from the daemon can move the highlight. "
                 scene.open("idle", reads() + [reply("p1", "The comment is ready for you.")], [
-                    "requests": [[
-                        "id": "d1", "kind": "draft", "title": "Post this comment?",
-                        "text": String(repeating: line, count: 24) + "\n\nLast line of the comment.",
-                        "note": "clip#11, packages/macos/Sources/ClipApp/ModelPicker.swift:356", "action": "Post",
-                    ]],
+                    "requests": [commentDraft(String(repeating: line, count: 24) + "\n\nLast line of the comment.")],
                 ])
             }),
             ("31-step-reading", { scene in
@@ -836,11 +897,48 @@ struct RenderStates {
                         "output": "Not run: pushes need your approval as a draft",
                     ]),
                     reply("p1", "I drafted the push instead. It is ready for you."),
-                ], [
-                    "requests": [[
-                        "id": "d1", "kind": "draft", "title": "Push this commit?", "text": "4f1c2aa to fix/selector-ux",
-                        "note": "example/clip", "action": "Push",
-                    ]],
+                ], ["requests": [pushDraft(["changes": pushChanges()])]])
+            }),
+            ("31-approval-instead", { scene in
+                scene.open("waiting", reads() + [reply("p1", "Clearing the old build cache next.")], [
+                    "requests": [approval("rm -rf ~/Library/Caches/picker", "Deletes files outside this project")],
+                ])
+                _ = typeInstead("Move it to the Trash instead", scene)
+            }),
+            ("32-approval-instead-sent", { scene in
+                scene.open("waiting", reads(), [
+                    "requests": [approval("rm -rf ~/Library/Caches/picker", "Deletes files outside this project")],
+                ])
+                if let (card, field) = typeInstead("Move it to the Trash instead", scene) {
+                    _ = card.control(field, textView: NSTextView(), doCommandBy: #selector(NSResponder.insertNewline(_:)))
+                }
+                scene.deliver(["type": "conversation_state", "state": scene.state("working", ["held": "Move it to the Trash instead"])])
+            }),
+            ("33-draft-push-diff", { scene in
+                pushScene(["changes": pushChanges()])(scene)
+                (scene.controller.view.cards.first as? DraftCard)?.toggleDiff()
+            }),
+            ("34-draft-push-moved", pushScene([
+                "changes": pushChanges(),
+                "blocked": "origin/fix/selector-ux moved since this was drafted, so Clip won't push over it.",
+            ])),
+            ("35-draft-push-reading", pushScene(nil)),
+            ("36-draft-empty", { scene in
+                scene.open("idle", reads() + [reply("p1", "The comment is ready for you.")], [
+                    "requests": [commentDraft("Off by one.")],
+                ])
+                if let card = scene.controller.view.cards.first, let text = find(NSTextView.self, in: card, where: { $0.isEditable }) {
+                    text.selectAll(nil)
+                    text.insertText("", replacementRange: NSRange(location: NSNotFound, length: 0))
+                }
+            }),
+            ("37-draft-under-approval", { scene in
+                let line = "The picker keeps its own copy of the list, so a late reply from the daemon can move the highlight. "
+                scene.open("waiting", reads() + [reply("p1", "The comment is ready, and one command needs you.")], [
+                    "requests": [
+                        approval("sudo xcode-select --switch /Applications/Xcode.app", "Runs as administrator"),
+                        commentDraft(String(repeating: line, count: 24)),
+                    ],
                 ])
             }),
         ]

@@ -445,6 +445,19 @@ export class AcpSession {
     this.closeRequest(requestId);
   }
 
+  /** Rejects the call and ends the turn, so that what the user says instead is heard at once. */
+  async redirect(requestId: string): Promise<void> {
+    const request = this.requests.get(requestId);
+    if (request?.kind !== "approval") throw new Error(`No open approval ${requestId}`);
+    const turn = this.turn;
+    const reject = request.options.find(({ kind }) => kind === "reject_once");
+    // Without a way to say no, cancelling the turn answers for it.
+    if (reject) this.approve(requestId, reject.optionId);
+    // The SDK writes the answer a few microtasks on, and the cancel must not overtake it.
+    await Bun.sleep(0);
+    if (turn && this.turn === turn && !turn.cancelled) this.cancel(turn);
+  }
+
   /** `null` declines. A wrong or missing value throws and leaves the question open. */
   answer(requestId: string, values: Record<string, QuestionValue> | null): void {
     const request = this.requests.get(requestId);

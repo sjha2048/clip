@@ -374,6 +374,64 @@ async function draftComment(window: Window, stateDir: string, id: string, body: 
   return draft;
 }
 
+/** A checkout whose `feature` branch is two commits ahead of the one its remote has. */
+function pushRepo(root: string) {
+  const bare = path.join(root, "remote.git");
+  const work = path.join(root, "work");
+  const git = (cwd: string, ...args: string[]): string => {
+    const result = Bun.spawnSync(["git", "-C", cwd, "-c", "user.name=T", "-c", "user.email=t@example.com", ...args]);
+    if (!result.success) throw new Error(`git ${args.join(" ")}: ${result.stderr.toString()}`);
+    return result.stdout.toString().trim();
+  };
+  const commit = (file: string, text: string, subject: string): void => {
+    fs.writeFileSync(path.join(work, file), `${text}\n`);
+    git(work, "add", file);
+    git(work, "commit", "-qm", subject);
+  };
+  git(root, "init", "-q", "--bare", bare);
+  git(root, "init", "-q", "-b", "feature", work);
+  git(work, "remote", "add", "origin", bare);
+  commit("app.txt", "one", "Initial");
+  commit("app.txt", "two", "Already there");
+  git(work, "push", "-q", "origin", "feature");
+  commit("app.txt", "three", "First change");
+  commit("more.txt", "more", "Second change");
+  return {
+    work,
+    commit,
+    head: () => git(work, "rev-parse", "HEAD"),
+    remote: (branch: string) => git(bare, "rev-parse", branch),
+    rewind: (branch: string) => git(bare, "update-ref", `refs/heads/${branch}`, `${branch}~1`),
+  };
+}
+
+/** What `clip draft push` does from inside a session; settles once the card says what it sends. */
+async function draftPush(
+  window: Window,
+  stateDir: string,
+  id: string,
+  worktreePath: string,
+  branch: string,
+  commitSha: string,
+) {
+  const { taskId } = window.states.get(id)!;
+  const key = taskApprovalKey(taskId);
+  const item = enqueueApproval(stateDir, {
+    key,
+    taskId,
+    kind: "git-push",
+    summary: `Push to origin/${branch}`,
+    payload: { worktreePath, branch, commitSha },
+  });
+  window.send({ type: "notify_approvals", key });
+  const card = () =>
+    window.states
+      .get(id)!
+      .requests.find((request): request is Extract<typeof request, { kind: "draft" }> => request.id === item.id)!;
+  await window.until(() => card()?.push !== undefined);
+  return { id: item.id, card };
+}
+
 function open(window: Window, id: string, requestId: string): boolean {
   return window.states.get(id)!.requests.some((request) => request.id === requestId);
 }
@@ -671,6 +729,121 @@ describe("conversations", () => {
     window.send({ type: "conversation_open", conversationId: id });
     expect((await window.next("conversation_opened")).state.requests).toEqual([]);
     expect(gh.calls()).toEqual([]);
+  });
+
+  test("saying what to do instead rejects the command and is heard at once, not as a stop", async () => {
+    const { start, log, received } = await setup();
+    const window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    const id = await window.start(task.taskId, "CARRYON", "waiting");
+
+    const from = window.messages.length;
+    const request = firstRequest(window, id).id;
+    window.send({ type: "conversation_prompt", conversationId: id, prompt: "Move it to the trash", rejects: request });
+    await window.until(() => window.lines(id).includes("reply: Answer to: Move it to the trash"));
+    await window.reaches(id, from, "idle");
+
+    expect(window.lines(id)).toEqual(["message: CARRYON", "message: Move it to the trash", "reply: Answer to: Move it to the trash"]);
+    expect(received(id).at(-1)).toBe("Move it to the trash");
+    expect(log("outcome")).toMatchObject([{ outcome: { outcome: "selected", optionId: "reject_once" } }]);
+    expect(log("cancel")).toHaveLength(1);
+  });
+
+  test("what was to be done instead still arrives when the turn fails or has already ended", async () => {
+    const { start, log } = await setup();
+    const window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    const id = await window.start(task.taskId, "ASKFAIL", "waiting");
+
+    const request = firstRequest(window, id).id;
+    window.send({ type: "conversation_prompt", conversationId: id, prompt: "Try another way", rejects: request });
+    await window.until(() => window.lines(id).includes("reply: Answer to: Try another way"));
+    await window.until(() => window.states.get(id)!.status === "idle");
+
+    // Sent from a card whose turn is over: an ordinary message, which rejects and cancels nothing.
+    const cancels = log("cancel").length;
+    window.send({ type: "conversation_prompt", conversationId: id, prompt: "And this", rejects: request });
+    await window.until(() => window.lines(id).includes("reply: Answer to: And this"));
+    expect(log("cancel")).toHaveLength(cancels);
+    expect(log("outcome")).toHaveLength(1);
+  });
+
+  test("a changed draft is kept, and exactly the approved text is posted, never an empty one", async () => {
+    const { stateDir, root, start } = await setup();
+    const gh = fakeGh(root);
+    const window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    const id = await window.start(task.taskId, "hello");
+    const draft = await draftComment(window, stateDir, id, "Drafted by the agent");
+    const stored = () => loadApprovals(stateDir, taskApprovalKey(task.taskId))[0]!;
+    const card = () => window.states.get(id)!.requests[0] as { text: string; editable?: boolean };
+    expect(card().editable).toBe(true);
+    const answered = { type: "conversation_answer", conversationId: id, requestId: draft } as const;
+
+    window.send({ ...answered, text: "Half changed" });
+    await window.until(() => card().text === "Half changed");
+    expect(stored()).toMatchObject({ status: "pending", edited: true, payload: { body: "Half changed" } });
+
+    expect(await window.refused({ ...answered, optionId: "accept", text: " \n " })).toBe("An empty text cannot be posted.");
+    expect(stored().status).toBe("pending");
+    expect(gh.calls()).toEqual([]);
+
+    window.send({ ...answered, optionId: "accept", text: "@final, as I wrote it " });
+    await window.until(() => window.lines(id).includes("note: Posted inline comment on app.ts:7"));
+    expect(fs.readFileSync(path.join(root, "gh.log"), "utf8")).toContain("-f body=@final, as I wrote it  -f commit_id=");
+    expect(stored()).toMatchObject({ status: "approved", edited: true, payload: { body: "@final, as I wrote it " } });
+  });
+
+  test("a push card shows what git says is sent, and sends exactly the drafted commit", async () => {
+    const { stateDir, root, start } = await setup();
+    const repo = pushRepo(root);
+    const window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    const id = await window.start(task.taskId, "hello");
+    const drafted = repo.head();
+    const first = await draftPush(window, stateDir, id, repo.work, "feature", drafted);
+
+    expect(first.card().title).toBe("Push these 2 commits?");
+    expect(first.card().push).toMatchObject({
+      changes: { commits: ["Second change", "First change"], commitCount: 2, files: 2, added: 2, removed: 1 },
+    });
+    expect(first.card().push!.changes!.diff).toContain("+more");
+    expect(first.card().push!.blocked).toBeUndefined();
+
+    // Committed after the draft: it stays here.
+    repo.commit("late.txt", "late", "Committed afterwards");
+    window.send({ type: "conversation_answer", conversationId: id, requestId: first.id, optionId: "accept" });
+    await window.until(() => window.lines(id).some((line) => line.startsWith("note: Pushed ")));
+    expect(repo.remote("feature")).toBe(drafted);
+
+    // A branch the remote does not have gains what the remote has nowhere.
+    const second = await draftPush(window, stateDir, id, repo.work, "topic", repo.head());
+    expect(second.card().push).toMatchObject({
+      changes: { commits: ["Committed afterwards"], commitCount: 1, files: 1, added: 1, removed: 0 },
+    });
+  });
+
+  test("a push is not made over a remote branch that moved, even back to an older commit", async () => {
+    const { stateDir, root, start } = await setup();
+    const repo = pushRepo(root);
+    const window = await start();
+    const { task } = await window.page(NOTION, "Launch plan", "body");
+    const id = await window.start(task.taskId, "hello");
+    const draft = await draftPush(window, stateDir, id, repo.work, "feature", repo.head());
+
+    // Someone removed a commit from the branch: a plain push would put it back.
+    repo.rewind("feature");
+    const rewound = repo.remote("feature");
+    window.send({ type: "conversation_leave", conversationId: id });
+    window.send({ type: "conversation_open", conversationId: id });
+    const moved = "origin/feature moved since this was drafted, so Clip won't push over it.";
+    await window.until(() => draft.card()?.push?.blocked === moved);
+
+    // Approved all the same, as by a client that did not look.
+    window.send({ type: "conversation_answer", conversationId: id, requestId: draft.id, optionId: "accept" });
+    await window.until(() => window.lines(id).some((line) => line.startsWith("note: Not pushed ")));
+    expect(window.lines(id).at(-1)).toEndWith(moved);
+    expect(repo.remote("feature")).toBe(rewound);
   });
 
   test("removing access to a page withdraws its drafts from the menu", async () => {

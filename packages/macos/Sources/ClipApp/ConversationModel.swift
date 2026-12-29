@@ -128,8 +128,38 @@ struct QuestionField: Decodable, Sendable {
     let initial: JSONValue?
 }
 
+/// What git says a push sends, why it won't be made, or what could not be checked.
+struct PushPreview: Decodable, Equatable, Sendable {
+    struct Changes: Decodable, Equatable, Sendable {
+        let commits: [String]
+        let commitCount: Int
+        let files: Int
+        let added: Int
+        let removed: Int
+        let diff: String
+        let diffCut: Bool?
+
+        private enum Key: String, CodingKey { case commits, commitCount, files, added, removed, diff, diffCut }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: Key.self)
+            commits = (try? c.decode([String].self, forKey: .commits)) ?? []
+            commitCount = (try? c.decode(Int.self, forKey: .commitCount)) ?? commits.count
+            files = (try? c.decode(Int.self, forKey: .files)) ?? 0
+            added = (try? c.decode(Int.self, forKey: .added)) ?? 0
+            removed = (try? c.decode(Int.self, forKey: .removed)) ?? 0
+            diff = (try? c.decode(String.self, forKey: .diff)) ?? ""
+            diffCut = try? c.decode(Bool.self, forKey: .diffCut)
+        }
+    }
+
+    let changes: Changes?
+    let blocked: String?
+    let problem: String?
+}
+
 /// An open approval (`title`, `command`, `reason`, `options`), question (`message`, `fields`), proposed
-/// decision (`text`, `rationale`) or draft to send (`title`, `text`, `note`, `action`).
+/// decision (`text`, `rationale`) or draft to send (`title`, `text`, `note`, `action`, `editable`, `push`).
 struct ConversationRequest: Decodable, Sendable {
     let id: String
     let kind: String
@@ -143,6 +173,8 @@ struct ConversationRequest: Decodable, Sendable {
     let rationale: String?
     let note: String?
     let action: String?
+    let editable: Bool?
+    let push: PushPreview?
 
     var isApproval: Bool { kind == "approval" }
 }
@@ -198,4 +230,8 @@ enum ConversationAnswer: Sendable {
     case option(String)
     case values([String: JSONValue])
     case decline
+    /// Accepts a draft with exactly this text.
+    case post(String)
+    /// The user changed a draft's text and has not decided.
+    case edit(String)
 }

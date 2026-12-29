@@ -22,7 +22,15 @@ import {
   type TurnProgress,
 } from "@clip/shared";
 import type { AcpClient, AcpEvent, AcpOpenOptions, AcpSession } from "./acp.ts";
-import { decideApproval, draftCard } from "./approvals.ts";
+import {
+  approvalTaskId,
+  decideApproval,
+  draftCard,
+  editApproval,
+  EMPTY_TEXT,
+  loadApprovals,
+  recordRemoteBranch,
+} from "./approvals.ts";
 import { loadAcpAgent } from "./config.ts";
 import { repoRootFor, sessionFolder } from "./folder.ts";
 import { taskIdToUuid } from "./identity.ts";
@@ -34,6 +42,7 @@ import {
   terminalRecords,
 } from "./open-terminal.ts";
 import { pageRead, savedRead } from "./page-read.ts";
+import { PushPreviews } from "./push.ts";
 import type { TaskRuntime } from "./runtime.ts";
 import type { ClientSink } from "./sessions.ts";
 import { REVOKED_PAGE, type ClipStore, type ConversationRow } from "./store.ts";
@@ -80,6 +89,8 @@ interface Conversation {
   /** Being opened in the terminal. */
   handingOver?: boolean;
   held?: string;
+  /** The turn was ended to deliver what the user said instead of allowing a call, so it is no stop. */
+  redirected?: boolean;
   model?: string;
   /** What was last sent of the page. */
   read?: PageRead;
@@ -166,6 +177,7 @@ export class Conversations {
   private readonly refusals = new Map<string, Map<string, string>>();
   /** Drafts the user has decided whose outcome is not saved yet. */
   private readonly deciding = new Set<string>();
+  private readonly pushes: PushPreviews;
   /** Desktop clients, which are told about every conversation's state. */
   private readonly clients = new Set<ClientSink>();
   private readonly lists = new Map<ClientSink, ListWatches>();
@@ -182,6 +194,13 @@ export class Conversations {
   constructor(private readonly opts: ConversationsOptions) {
     this.store = opts.runtime.store;
     this.store.reconcileInterruptedConversations();
+    this.pushes = new PushPreviews(
+      opts.shellEnv,
+      (draft, tip) => recordRemoteBranch(opts.stateDir, draft.key, draft.id, tip),
+      (draft) => {
+        if (!this.lifetime.signal.aborted && draft.taskId) this.publishTask(draft.taskId);
+      },
+    );
     // A terminal outlives the daemon that opened it.
     this.inTerminal = new Set(terminalRecords(opts.stateDir));
     this.watchTerminals();
@@ -235,6 +254,16 @@ export class Conversations {
     }
   }
 
+  /** Drafts were added or decided under this approval key. */
+  draftsChanged(key: string): void {
+    // Read now, so that where a push's remote branch stands is noted when it is drafted.
+    for (const draft of loadApprovals(this.opts.stateDir, key)) {
+      if (draft.status === "pending" && draft.kind === "git-push") this.pushes.get(draft);
+    }
+    const taskId = approvalTaskId(key);
+    if (taskId) this.publishTask(taskId);
+  }
+
   /** An agent of this task was shown more, through `clip recall`. */
   addSources(taskId: string, sources: string[]): void {
     const task = this.store.getTask(taskId);
@@ -267,7 +296,7 @@ export class Conversations {
       case "conversation_start":
         return this.start(sink, msg);
       case "conversation_prompt":
-        return this.prompt(msg.conversationId, msg.prompt);
+        return this.prompt(msg.conversationId, msg.prompt, msg.rejects);
       case "conversation_open":
         return this.show(sink, msg.conversationId);
       case "conversation_leave": {
@@ -334,7 +363,7 @@ export class Conversations {
     this.attach(conversation, sink);
   }
 
-  private async prompt(id: string, prompt: string): Promise<void> {
+  private async prompt(id: string, prompt: string, rejects?: string): Promise<void> {
     const conversation = this.find(id);
     if (!conversation.turn) {
       try {
@@ -356,7 +385,17 @@ export class Conversations {
       }
     }
     conversation.held = conversation.held === undefined ? prompt : `${conversation.held}\n\n${prompt}`;
+    // Held first, so that the message is safe however the turn now ends.
+    if (rejects !== undefined) this.redirect(conversation, rejects);
     this.publish(conversation);
+  }
+
+  /** An approval answered or withdrawn meanwhile leaves the message to wait for the turn. */
+  private redirect(conversation: Conversation, requestId: string): void {
+    const { session, requests } = conversation;
+    if (!session || !requests.some((open) => open.id === requestId && open.kind === "approval")) return;
+    conversation.redirected = true;
+    void session.redirect(requestId);
   }
 
   private async show(sink: ClientSink, id: string): Promise<void> {
@@ -375,9 +414,14 @@ export class Conversations {
     // Gone: the client left again, or access was removed while the history was loading.
     if (!conversation.opening.delete(sink) || this.live.get(id) !== conversation) return;
     this.attach(conversation, sink);
+    // The remote may have moved since a waiting push was last read.
+    for (const draft of this.openDrafts(conversation.row.taskId)) {
+      if (draft.kind === "git-push") void this.pushes.read(draft);
+    }
   }
 
   private answer(msg: Extract<ConversationMessage, { type: "conversation_answer" }>): Promise<void> | void {
+    if (msg.optionId === undefined && !msg.values && !msg.decline) return this.keepText(msg);
     const conversation = this.live.get(msg.conversationId);
     const request = conversation?.requests.find((open) => open.id === msg.requestId);
     if (!request) return this.decide(msg);
@@ -397,6 +441,18 @@ export class Conversations {
     }
   }
 
+  /**
+   * The user changed a draft's text and has not decided. Never an error: the client would take it
+   * for the refusal of a message, and it still has the text.
+   */
+  private async keepText(msg: Extract<ConversationMessage, { type: "conversation_answer" }>): Promise<void> {
+    const row = this.live.get(msg.conversationId)?.row ?? this.store.getConversation(msg.conversationId);
+    const draft = row && this.openDrafts(row.taskId).find((open) => open.id === msg.requestId);
+    if (!draft) return;
+    await editApproval(this.opts.stateDir, draft.key, draft.id, msg.text!);
+    if (!this.lifetime.signal.aborted) this.publishTask(row.taskId);
+  }
+
   /** The user's verdict on a proposal or draft. It is the task's, so no agent process is needed. */
   private decide(msg: Extract<ConversationMessage, { type: "conversation_answer" }>): Promise<void> | void {
     const { conversationId, requestId, optionId, decline } = msg;
@@ -410,7 +466,11 @@ export class Conversations {
       throw new Error(NOT_OPEN);
     }
     if (!decline && optionId !== "accept") throw new Error("Choose one of the options.");
-    if (draft) return this.decideDraft(conversationId, row.taskId, draft, decline ? "reject" : "approve");
+    if (draft) {
+      const text = draftCard(draft).editable && !decline ? msg.text : undefined;
+      if (text !== undefined && !text.trim()) throw new Error(EMPTY_TEXT);
+      return this.decideDraft(conversationId, row.taskId, draft, decline ? "reject" : "approve", text);
+    }
     runtime.decideDecision(row.taskId, requestId, decline ? "reject" : "accept");
     this.publishTask(row.taskId);
   }
@@ -429,6 +489,7 @@ export class Conversations {
     taskId: string,
     draft: PendingApproval,
     verdict: "approve" | "reject",
+    text?: string,
   ): Promise<void> {
     const { stateDir, runtime, shellEnv: env } = this.opts;
     const { action, text: body, note } = draftCard(draft);
@@ -442,19 +503,22 @@ export class Conversations {
     try {
       if (verdict === "approve") say(`${push ? "Pushing" : "Posting"}${what}…`);
       this.publishTask(taskId);
-      const decided = await decideApproval(stateDir, draft.key, draft.id, verdict, { env });
+      const decided = await decideApproval(stateDir, draft.key, draft.id, verdict, { env, body: text });
       // Sending may take long enough for the daemon to have stopped.
       if (this.lifetime.signal.aborted) return;
-      const { status, result, error } = decided.find((item) => item.id === draft.id)!;
+      const { status, result, error, edited, payload } = decided.find((item) => item.id === draft.id)!;
       if (status === "approved") say(push ? `Pushed${what}` : result!);
       if (status === "failed") {
         const reason = unsentReason(error!);
-        say(`Not ${push ? "pushed" : "posted"}${what}: ${reason}`);
+        // The card is gone, and with it the only place the user's own words were shown.
+        const lost = edited ? `\n\nYour text:\n${payload.body}` : "";
+        say(`Not ${push ? "pushed" : "posted"}${what}: ${reason}${lost}`);
         runtime.announceUnsent(taskId, draft, reason);
       }
       runtime.announceApprovals(draft.key);
     } finally {
       this.deciding.delete(draft.id);
+      this.pushes.forget(draft.id);
       if (!this.lifetime.signal.aborted) this.publishTask(taskId);
     }
   }
@@ -554,6 +618,7 @@ export class Conversations {
   private startTurn(conversation: Conversation, prompt: string, snapshot?: SourceSnapshot): void {
     const turn = new AbortController();
     conversation.turn = turn;
+    conversation.redirected = false;
     const { row } = conversation;
     row.turns += 1;
     row.error = undefined;
@@ -641,7 +706,7 @@ export class Conversations {
     if (!handed) conversation.unsent = true;
     if (!added) this.push(conversation, conversation.transcript.addMessage(prompt));
     this.push(conversation, conversation.transcript.endTurn());
-    if (status === "stopped") note = "Stopped";
+    if (status === "stopped" && (signal.aborted || !conversation.redirected)) note = "Stopped";
     // The held message starts a turn at once, which would clear the error unseen.
     if (status === "failed" && held !== undefined) note = failure;
     if (note) this.push(conversation, conversation.transcript.setNote(`clip-turn-${row.turns}`, note));
@@ -981,7 +1046,9 @@ export class Conversations {
     const { runtime } = this.opts;
     const added = [
       // One at a time, oldest first: nothing waits for them, so they must not bury the conversation.
-      ...this.openDrafts(taskId).slice(0, 1).map(draftCard),
+      ...this.openDrafts(taskId)
+        .slice(0, 1)
+        .map((draft) => draftCard(draft, draft.kind === "git-push" ? this.pushes.get(draft) : undefined)),
       ...runtime
         .proposedDecisions(taskId)
         .map(({ id, text, rationale }): ConversationRequest => ({ id, kind: "decision", text, rationale })),

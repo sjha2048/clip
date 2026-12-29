@@ -88,7 +88,40 @@ export type ConversationRequest =
    * draft's. `text` is everything that will be posted, `note` says where. Does not change the status.
    * Only the oldest undecided one is listed.
    */
-  | { id: string; kind: "draft"; title: string; text: string; note?: string; action: "Post" | "Push" };
+  | {
+      id: string;
+      kind: "draft";
+      title: string;
+      text: string;
+      note?: string;
+      action: "Post" | "Push";
+      /** The user may change `text` before it is posted. */
+      editable?: true;
+      /** What git says a push sends. Absent for posts, and for a push while git is read. */
+      push?: PushPreview;
+    };
+
+export interface PushPreview {
+  /** Absent when git could not tell. */
+  changes?: PushChanges;
+  /** Why this is not to be pushed. */
+  blocked?: string;
+  /** What could not be checked; approving checks again. */
+  problem?: string;
+}
+
+export interface PushChanges {
+  /** Subjects of the newest commits the branch would gain, at most ten. */
+  commits: string[];
+  /** All of them, listed or not. */
+  commitCount: number;
+  files: number;
+  added: number;
+  removed: number;
+  /** A unified diff, bounded. `diffCut` says that later lines are missing. */
+  diff: string;
+  diffCut?: true;
+}
 
 export interface QuestionField {
   name: string;

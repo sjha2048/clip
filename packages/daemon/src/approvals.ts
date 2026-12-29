@@ -5,11 +5,15 @@ import {
   type OutboundActionKind,
   type OutboundActionPayload,
   type PendingApproval,
+  type PushPreview,
 } from "@clip/shared";
 import { postPrComment, postPrThreadReply, resolvePrThread } from "./github.ts";
 import { artifactDirId } from "./identity.ts";
 import { approvalsPath, artifactDir, ensureDir, writeFileAtomic } from "./paths.ts";
+import { checkPush } from "./push.ts";
 import { pushWorktreeBranch } from "./worktrees.ts";
+
+export const EMPTY_TEXT = "An empty text cannot be posted.";
 
 const approvalQueues = new Map<string, Promise<void>>();
 
@@ -40,13 +44,16 @@ export function approvalTaskId(key: string): string | undefined {
   return key.startsWith("task:") ? key.slice("task:".length) : undefined;
 }
 
+/** The drafts whose text is the user's to change before it is posted. */
+function isEditable(kind: OutboundActionKind): boolean {
+  return kind === "pr-reply" || kind === "pr-comment";
+}
+
 /** The card on which the user approves a draft. It shows all that will be sent. */
-export function draftCard({
-  id,
-  kind,
-  summary,
-  payload: p,
-}: PendingApproval): Extract<ConversationRequest, { kind: "draft" }> {
+export function draftCard(
+  { id, kind, summary, payload: p }: PendingApproval,
+  push?: PushPreview,
+): Extract<ConversationRequest, { kind: "draft" }> {
   // Drafts of earlier versions may lack parts; approving one of those fails and says so.
   const pr = p.repo && p.prNumber ? `${p.repo}#${p.prNumber}` : undefined;
   const where = (place?: string) => [pr, place].filter(Boolean).join(", ") || undefined;
@@ -55,10 +62,12 @@ export function draftCard({
       return {
         id,
         kind: "draft",
-        title: "Push this commit?",
+        title:
+          (push?.changes?.commitCount ?? 0) > 1 ? `Push these ${push!.changes!.commitCount} commits?` : "Push this commit?",
         text: `${p.commitSha?.slice(0, 7) ?? "Unknown commit"} to ${p.branch ?? "an unknown branch"}`,
         note: p.owner && p.repo ? `${p.owner}/${p.repo}` : undefined,
         action: "Push",
+        push,
       };
     case "pr-reply":
       return {
@@ -68,6 +77,7 @@ export function draftCard({
         text: p.body ?? "",
         note: where(p.commentId ? `comment ${p.commentId}` : undefined),
         action: "Post",
+        editable: true,
       };
     case "pr-comment":
       return {
@@ -77,6 +87,7 @@ export function draftCard({
         text: p.body ?? "",
         note: where(p.path && p.line ? `${p.path}:${p.line}` : p.path),
         action: "Post",
+        editable: true,
       };
     default:
       return { id, kind: "draft", title: summary, text: p.body ?? "", action: "Post" };
@@ -182,6 +193,7 @@ async function defaultApprovalExecutor(
         p.owner && p.repo
           ? { host: p.host || "github.com", owner: p.owner, repo: p.repo }
           : undefined;
+      await checkPush(p, env);
       return pushWorktreeBranch(p.worktreePath, p.branch, {
         env,
         commitSha: p.commitSha,
@@ -213,12 +225,49 @@ export function failInterrupted(stateDir: string, key: string): PendingApproval[
   return interrupted;
 }
 
+/** Puts the user's text in place of the drafted one. Blank text, and kinds that have none to edit, stay. */
+function setBody(item: PendingApproval, body: string): boolean {
+  if (!isEditable(item.kind) || !body.trim() || body === item.payload.body) return false;
+  item.payload.body = body;
+  item.edited = true;
+  return true;
+}
+
+/** Changes a draft that still waits, under the lock that deciding it takes. */
+function changePending(
+  stateDir: string,
+  key: string,
+  id: string,
+  change: (item: PendingApproval) => boolean,
+): Promise<void> {
+  return withApprovalLock(`${stateDir}\0${key}`, async () => {
+    const list = loadApprovals(stateDir, key);
+    const item = list.find((a) => a.id === id && a.status === "pending");
+    if (item && change(item)) saveApprovals(stateDir, key, list);
+  });
+}
+
+/** Keeps the text the user changed, so that whoever approves the draft posts that. */
+export function editApproval(stateDir: string, key: string, id: string, body: string): Promise<void> {
+  return changePending(stateDir, key, id, (item) => setBody(item, body));
+}
+
+/** Notes where the remote branch of a drafted push was first seen. */
+export function recordRemoteBranch(stateDir: string, key: string, id: string, sha: string | null): Promise<void> {
+  return changePending(stateDir, key, id, (item) => {
+    if (item.payload.remoteSha !== undefined) return false;
+    item.payload.remoteSha = sha;
+    return true;
+  });
+}
+
 export async function decideApproval(
   stateDir: string,
   key: string,
   id: string,
   decision: "approve" | "reject",
-  opts: { env?: Record<string, string>; executor?: ApprovalExecutor } = {},
+  /** `body`: the text as the user saw and approved it. */
+  opts: { env?: Record<string, string>; executor?: ApprovalExecutor; body?: string } = {},
 ): Promise<PendingApproval[]> {
   return withApprovalLock(`${stateDir}\0${key}`, async () => {
     const list = loadApprovals(stateDir, key);
@@ -238,6 +287,10 @@ export async function decideApproval(
       return list;
     }
 
+    if (opts.body !== undefined && isEditable(item.kind)) {
+      if (!opts.body.trim()) throw new Error(EMPTY_TEXT);
+      setBody(item, opts.body);
+    }
     // Saved first, so that a daemon that stops now does not offer the draft again.
     item.status = "sending";
     saveApprovals(stateDir, key, list);

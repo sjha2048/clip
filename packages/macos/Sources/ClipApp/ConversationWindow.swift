@@ -115,6 +115,8 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
     /// A send was refused because a terminal has it; no list has said so yet.
     private var heldByTerminal = false
     private var requestCards: [String: (card: CardView, numbered: Bool)] = [:]
+    /// What was typed on those cards, kept while the window is hidden.
+    private var cardTexts = CardTexts()
     private var announcementPlanner = AnnouncementPlanner()
 
     private let draftStore: DraftStore
@@ -369,6 +371,7 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
 
     /// Stops following the conversation shown. The work goes on.
     private func detach() {
+        saveEdits()
         if let id = conversationId {
             conversationId = nil
             announcementPlanner.leave(id)
@@ -529,6 +532,9 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         let width = min(userWidth.map { max($0, panel.minSize.width) } ?? defaultWidth, visible.width - 24)
         let expanded = view.showsTranscript || view.showsMenu
         let usual = WindowPolicy.usual(screen: visible.height)
+        let chosen = userHeight.map { max($0, panel.minSize.height) }
+        let sized = WindowPolicy.sized(screen: visible.height, expanded: expanded, full: fullHeight, chosen: chosen)
+        view.draftLimit = floor((sized ?? usual) * ConversationContentView.draftShare)
         // The conversation, also behind its menu and while one picked there opens.
         let conversation = !shrunk && (loaded || (menuOpen && conversationId != nil))
         if conversation, !menuOpen {
@@ -540,8 +546,7 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
             }
         }
         let height = WindowPolicy.height(
-            screen: visible.height, expanded: expanded, full: fullHeight,
-            chosen: userHeight.map { max($0, panel.minSize.height) },
+            screen: visible.height, expanded: expanded, full: fullHeight, chosen: chosen,
             conversation: conversation, roomy: roomy || menuOpen,
             content: conversation ? grown : view.naturalHeight(width: width, maxHeight: usual))
         let ceiling = expanded && fullHeight ? visible.maxY - 12 : top
@@ -556,6 +561,7 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
     }
 
     func windowDidResize(_ notification: Notification) {
+        if panel.inLiveResize { view.draftLimit = floor(panel.frame.height * ConversationContentView.draftShare) }
         view.needsLayout = true
     }
 
@@ -1304,6 +1310,41 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         send(.conversationAnswer(conversationId: id, requestId: requestId, answer: answer), for: id)
     }
 
+    /// Rejects the command and sends what to do instead, as a message of the conversation.
+    private func sendInstead(_ text: String, of requestId: String) {
+        guard let id = conversationId, let taskId = state?.taskId,
+              let entry = requestCards[requestId], !entry.card.isAnswered
+        else { return }
+        entry.card.isAnswered = true
+        cardTexts.remove(requestId)
+        // Tracked like any message: it goes back to the prompt if the daemon does not take it.
+        unconfirmed.append(Sent(conversationId: id, taskId: taskId, text: text, start: nil, duringTurn: isRunning))
+        notice = nil
+        view.transcript.follow()
+        send(.conversationPrompt(conversationId: id, prompt: text, rejects: requestId), for: id)
+        focusInput()
+        render()
+    }
+
+    /// Posts the text the card shows, or pushes what it describes.
+    private func accept(_ requestId: String) {
+        guard let card = requestCards[requestId]?.card as? DraftCard else { return }
+        answer(requestId, card.isEditable ? .post(card.text) : .option("accept"))
+    }
+
+    /// So that a changed draft is the same wherever it is approved, also after the window is gone.
+    private func saveEdits() {
+        guard let id = conversationId else { return }
+        for edit in cardTexts.takeEdits(conversationId: id) {
+            daemon.send(.conversationAnswer(conversationId: id, requestId: edit.requestId, answer: .edit(edit.text)))
+        }
+    }
+
+    private var isTypingOnCard: Bool {
+        guard let focused = panel.firstResponder as? NSView else { return false }
+        return view.cards.contains { focused.isDescendant(of: $0) }
+    }
+
     /// ⌘1…⌘9: the targets of an ambiguous page, else the options of the first approval, else a suggestion.
     private func pick(_ index: Int) {
         // Never answer something the menu hides.
@@ -1759,6 +1800,9 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
             view.setCards([])
             return
         }
+        // What was typed for a command that has since been answered or withdrawn goes to the prompt.
+        let orphans = cardTexts.close(conversationId: state.conversationId, open: Set(state.requests.map(\.id)))
+        let typing = isTypingOnCard
         var cards: [CardView] = []
         var kept: [String: (card: CardView, numbered: Bool)] = [:]
         var numberNext = true
@@ -1784,26 +1828,35 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
             } else {
                 continue
             }
+            (entry.card as? DraftCard)?.show(request, text: cardTexts[request.id] ?? request.text ?? "")
             kept[request.id] = entry
             cards.append(entry.card)
         }
         requestCards = kept
         view.setCards(cards)
         announce(announcementPlanner.update(state, visible: !offscreen && panel.isVisible && !menuOpen))
+        if !orphans.isEmpty {
+            setText(([textView.string] + orphans).filter { !$0.isBlank }.joined(separator: "\n\n"))
+        }
+        // The field that had the keyboard is gone with its card.
+        if typing, !isTypingOnCard { focusInput() }
         // Only when nothing is being typed: a question must not take the keyboard from a reply.
-        if !offscreen, textView.string.isEmpty, let input = newQuestion?.firstInput {
+        if !offscreen, textView.string.isEmpty, !isTypingOnCard, let input = newQuestion?.firstInput {
             view.layoutSubtreeIfNeeded()
             panel.makeFirstResponder(input)
         }
     }
 
-    private func approvalCard(_ request: ConversationRequest, numbered: Bool) -> OptionsCard {
-        let command = request.command.flatMap { $0.isEmpty ? nil : $0 }
+    private func approvalCard(_ request: ConversationRequest, numbered: Bool) -> ApprovalCard {
         let options = request.options ?? []
-        return OptionsCard(
-            heading: command == nil ? "Allow this?" : "Run this command?", detail: command ?? request.title,
-            note: request.reason, options: options.map(\.name), numbered: numbered, stacked: false
-        ) { [weak self] index in self?.answer(request.id, .option(options[index].id)) }
+        return ApprovalCard(
+            request, numbered: numbered, typed: cardTexts[request.id] ?? "",
+            onPick: { [weak self] index in self?.answer(request.id, .option(options[index].id)) },
+            onType: { [weak self] text in
+                guard let self, let id = self.conversationId else { return }
+                self.cardTexts.type(text, on: request.id, conversationId: id, isDraft: false)
+            },
+            onInstead: { [weak self] text in self?.sendInstead(text, of: request.id) })
     }
 
     /// Never numbered: ⌘1…⌘9 answer what the agent waits for, and a proposal holds nothing up.
@@ -1816,11 +1869,18 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
     }
 
     /// Never numbered: what leaves the Mac is approved with a click on the card that shows it.
-    private func draftCard(_ request: ConversationRequest) -> OptionsCard {
-        OptionsCard(
-            heading: request.title ?? "Send this?", detail: request.text, note: request.note,
-            options: [request.action ?? "Send", "Discard"], numbered: false, stacked: false, prose: true
-        ) { [weak self] index in self?.answer(request.id, index == 0 ? .option("accept") : .decline) }
+    private func draftCard(_ request: ConversationRequest) -> DraftCard {
+        let card = DraftCard(
+            request, text: cardTexts[request.id] ?? request.text ?? "",
+            onAccept: { [weak self] in self?.accept(request.id) },
+            onDiscard: { [weak self] in self?.answer(request.id, .decline) })
+        card.onResize = { [weak self] in self?.resize() }
+        card.onEdit = { [weak self] text in
+            guard let self, let id = self.conversationId else { return }
+            self.cardTexts.type(text, on: request.id, conversationId: id, isDraft: true)
+        }
+        card.onEndEditing = { [weak self] in self?.saveEdits() }
+        return card
     }
 
     private func renderNotice() {

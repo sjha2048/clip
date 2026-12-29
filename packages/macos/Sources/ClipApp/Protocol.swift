@@ -189,7 +189,8 @@ enum ClientMessage: Sendable {
     case modelState(refresh: Bool?)
     case setModelChoice(harness: String?, model: String?)
     case conversationStart(conversationId: String, taskId: String, prompt: String, snapshot: JSONValue?)
-    case conversationPrompt(conversationId: String, prompt: String)
+    /// `rejects`: the approval the message answers instead of allowing or rejecting it outright.
+    case conversationPrompt(conversationId: String, prompt: String, rejects: String? = nil)
     case conversationOpen(conversationId: String)
     case conversationLeave(conversationId: String)
     case conversationAnswer(conversationId: String, requestId: String, answer: ConversationAnswer)
@@ -204,6 +205,7 @@ extension ClientMessage: Encodable {
     private enum Key: String, CodingKey {
         case type, invocationId, url, title, taskId, snapshot, prompt, requestId, notificationId
         case harness, refresh, model, conversationId, optionId, values, decline, path, list, suggestionId, signals
+        case rejects, text
     }
 
     func encode(to encoder: Encoder) throws {
@@ -247,10 +249,11 @@ extension ClientMessage: Encodable {
             try c.encode(taskId, forKey: .taskId)
             try c.encode(prompt, forKey: .prompt)
             try c.encodeIfPresent(snapshot, forKey: .snapshot)
-        case let .conversationPrompt(conversationId, prompt):
+        case let .conversationPrompt(conversationId, prompt, rejects):
             try c.encode("conversation_prompt", forKey: .type)
             try c.encode(conversationId, forKey: .conversationId)
             try c.encode(prompt, forKey: .prompt)
+            try c.encodeIfPresent(rejects, forKey: .rejects)
         case let .conversationOpen(conversationId):
             try c.encode("conversation_open", forKey: .type)
             try c.encode(conversationId, forKey: .conversationId)
@@ -265,6 +268,10 @@ extension ClientMessage: Encodable {
             case .option(let optionId): try c.encode(optionId, forKey: .optionId)
             case .values(let values): try c.encode(values, forKey: .values)
             case .decline: try c.encode(true, forKey: .decline)
+            case .post(let text):
+                try c.encode("accept", forKey: .optionId)
+                try c.encode(text, forKey: .text)
+            case .edit(let text): try c.encode(text, forKey: .text)
             }
         case let .conversationStop(conversationId):
             try c.encode("conversation_stop", forKey: .type)

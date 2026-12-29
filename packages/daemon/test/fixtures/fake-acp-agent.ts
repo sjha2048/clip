@@ -4,7 +4,7 @@
  * a prompt. It asks as omp does, about `sudo <id>` unless said otherwise: APPROVE, RUN <commands,
  * one a line> (each shown as a tool call, asked about and ended like omp's bash), SETTINGS (asked as
  * omp's approval settings ask), LATE (asks once the turn is cancelled), TWO (two requests at once),
- * WITHDRAW, STREAM (until cancelled), DIE (exits
+ * WITHDRAW, CARRYON (works on after being rejected, until cancelled), STREAM (until cancelled), DIE (exits
  * when cancelled), STUBBORN (ignores cancel and SIGTERM), TARDY (answers only once told to exit,
  * then takes a while to), STAY (asks, and stays even without a client), CRASH, HUGE (a message
  * past the client's limit), FAIL, ASKFAIL (asks, then fails), LINGER (answers, then takes a while
@@ -220,6 +220,13 @@ agent()
       case "ASKFAIL":
         await ask("rm");
         throw RequestError.internalError({ details: "model unavailable" });
+      case "CARRYON":
+        if ((await ask("rm")) !== "allow_once") {
+          await cancelled;
+          return { stopReason: "cancelled" };
+        }
+        await say("ran");
+        break;
       case "APPROVE": {
         const choice = await ask("rm");
         if (choice === "cancelled") return { stopReason: "cancelled" };
