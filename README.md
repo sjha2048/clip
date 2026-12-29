@@ -287,13 +287,13 @@ Fixture tests cover identity, change detection and restart. Reading the live sit
 
 | Source | Fixture tests | Live site |
 |---|---|---|
-| Notion | Yes | Not verified |
-| Jira | Yes | Not verified |
-| Slack | Yes | Not verified |
-| Confluence | Yes | Not verified |
-| GitHub | Yes | Not verified |
-| Figma | Yes | Not verified |
-| Other pages | Yes | Not verified |
+| Notion | Yes | Verified 2026-12-29 (public *.notion.site pages; off-screen blocks can be missing) |
+| Jira | Yes | Verified 2026-12-29 (public *.atlassian.net issue; comment bodies hidden when signed out) |
+| Slack | Yes | Not verified 2026-12-29 (needs an account) |
+| Confluence | Yes | Verified 2026-12-29 (public *.atlassian.net pages; comments load in the sidebar) |
+| GitHub | Yes | Verified 2026-12-29 (pull request, issue, Actions run, repository) |
+| Figma | Yes | Not verified 2026-12-29 (needs an account) |
+| Other pages | Yes | Verified 2026-12-29 (ordinary article) |
 
 ## Roadmap
 

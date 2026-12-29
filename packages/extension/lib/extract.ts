@@ -76,6 +76,19 @@ export function collectPage(selectionOnly = false): RawPage {
   const read = (el: Element | null | undefined, max = 9_000) =>
     el ? ((el as HTMLElement).innerText ?? el.textContent ?? "").slice(0, max) : "";
   const pick = (root: ParentNode, selector: string) => read(root.querySelector(selector)).trim() || undefined;
+  const pickAny = (root: ParentNode, selectors: string[]) => {
+    for (const selector of selectors) {
+      const value = pick(root, selector);
+      if (value) return value;
+    }
+    return undefined;
+  };
+  /** Reads rendered text, falling back to hidden DOM text such as collapsed check rows. */
+  const content = (el: Element | null | undefined, max = 9_000) => {
+    if (!el) return "";
+    const shown = (el as HTMLElement).innerText;
+    return ((shown && shown.trim() ? shown : el.textContent) ?? "").slice(0, max);
+  };
   const has = (selector: string) => document.querySelector(selector) !== null;
   const selection = window.getSelection();
   const secretFocused = document.activeElement?.matches("input[type='password'], input[type='hidden']");
@@ -151,13 +164,18 @@ export function collectPage(selectionOnly = false): RawPage {
 
   const main = () =>
     document.querySelector("main, [role='main'], article, #files, #discussion_bucket") ?? document.body;
-  const comments = (root: ParentNode, selector: string, author: string, body: string): RawMessage[] =>
+  const comments = (
+    root: ParentNode,
+    selector: string,
+    author: string | string[],
+    body: string,
+  ): RawMessage[] =>
     all(root, selector).map((el) => {
       const thread = el.closest("[data-resolved]");
       return {
         id: el.getAttribute("data-comment-id") || el.getAttribute("data-testid")?.match(/\d.*/)?.[0] || el.id ||
           el.closest("[id^='discussion_r']")?.id || el.querySelector("[id^='discussion_r']")?.id,
-        author: pick(el, author),
+        author: pickAny(el, typeof author === "string" ? [author] : author),
         text: read(el.querySelector(body)),
         resolved: thread ? thread.getAttribute("data-resolved") === "true" : undefined,
         thread:
@@ -191,7 +209,12 @@ export function collectPage(selectionOnly = false): RawPage {
 
   if (site === "notion") {
     const peek = document.querySelector(".notion-peek-renderer");
-    root = (peek ?? document).querySelector(".notion-page-content") ?? peek ?? main();
+    const peekRoot = peek?.querySelector(".notion-page-content") ?? peek;
+    root =
+      (peekRoot?.querySelector("[data-block-id], [data-content-editable-leaf]") ? peekRoot : null) ??
+      document.querySelector(".notion-page-content") ??
+      peek ??
+      main();
     const selectedBlock = startEl?.closest("[data-block-id]");
     raw.outline = all(root, "[data-block-id]", 1_000).map((block) => {
       const leaves = all(block, "[data-content-editable-leaf]").filter(
@@ -240,10 +263,13 @@ export function collectPage(selectionOnly = false): RawPage {
         key: crumb.getAttribute("data-issue-key") || read(crumb),
         href:
           crumb.getAttribute("href") ?? crumb.querySelector("a[href]")?.getAttribute("href") ?? undefined,
-        summary: pick(view, "[data-testid='issue.views.issue-base.foundation.summary.heading'], #summary-val"),
+        summary: pick(
+          view,
+          "[data-testid='issue.views.issue-base.foundation.summary.heading'], [data-testid='work.item.summary.heading'], #summary-val",
+        ),
         status: pick(
           view,
-          "[data-testid*='status.status-field-wrapper'] button, [data-testid*='status-button'], #status-val",
+          "[data-testid*='status.status-field-wrapper'] button, [data-testid*='status-button'], [data-testid*='status-lozenge'], #status-val, #opsbar-transitions_more",
         ),
         description: read(description?.querySelector(".ak-renderer-document") ?? description) || undefined,
       };
@@ -254,7 +280,12 @@ export function collectPage(selectionOnly = false): RawPage {
         .filter((el) => !el.parentElement?.closest(comment))
         .map((el) => ({
           id: el.getAttribute("data-testid")?.match(/\d.*/)?.[0] || el.id,
-          author: pick(el, "[data-testid$='--author'], [data-testid*='profile-name'], .action-details a.user-hover"),
+          author: pickAny(el, [
+            "[data-testid$='--author']",
+            "[data-testid*='profile-name']",
+            ".action-details .user-hover",
+            "[data-testid$='-header'] h3",
+          ]),
           text: read(el.querySelector(".ak-renderer-document, .action-body")),
         }));
       raw.outline = outline(view, "h1, h2, h3, h4, h5, h6, p, strong, label, ul, ol", comment);
@@ -292,7 +323,8 @@ export function collectPage(selectionOnly = false): RawPage {
       document.querySelector("[data-testid='renderer-container']") ??
       document.querySelector("#main-content, .wiki-content") ??
       main();
-    const comment = "[data-testid='footer-comment'], [data-testid='inline-comment'], #comments-section .comment";
+    const comment =
+      "[data-testid='footer-comment'], [data-testid='inline-comment'], #comments-section .comment, [data-comment-id][role='article']";
     extraLinkRoots = all(document, comment);
     raw.outline = outline(root, "h1, h2, h3, h4, h5, h6, p, li, pre, blockquote, td, th", comment).filter(
       (block) => block.text,
@@ -300,29 +332,52 @@ export function collectPage(selectionOnly = false): RawPage {
     raw.comments = comments(
       document,
       comment,
-      ".author, .comment-header h4 a, [data-testid*='author'], [data-testid*='profile-name']",
+      [
+        "[data-testid='comment-author'] a",
+        ".author",
+        ".comment-header h4 a",
+        "[data-testid*='author']",
+        "[data-testid*='profile-name']",
+      ],
       ".comment-content, .ak-renderer-document",
     );
-    raw.revision =
+    let version =
       document.querySelector("meta[name='ajs-page-version'], meta[name='page-version']")?.getAttribute("content") ??
       undefined;
+    const pageId = path.match(/\/pages\/(\d+)(?:\/|$)/)?.[1];
+    if (!version && pageId) {
+      const versionPattern = new RegExp(
+        `\\\\?"id\\\\?"\\s*:\\s*\\\\?"${pageId}\\\\?"[^{}]*?\\\\?"version\\\\?"\\s*:\\s*\\{\\s*\\\\?"number\\\\?"\\s*:\\s*(\\d+)`,
+      );
+      for (const script of all(document, "script", 1_000)) {
+        const text = script.textContent ?? "";
+        if (!text.includes(pageId)) continue;
+        const match = text.match(versionPattern);
+        if (match) {
+          version = match[1];
+          break;
+        }
+      }
+    }
+    raw.revision = version;
   } else if (site === "github") {
     root = main();
     raw.comments = comments(
       root,
-      ".review-comment, [data-testid='review-comment']",
-      ".author, [data-testid='author-link']",
+      ".review-comment, [data-testid='review-comment'], div[id^='discussion_r']",
+      [".author", "[data-testid='author-link']", "[data-testid='avatar-name']"],
       ".comment-body, [data-testid='markdown-body'], .markdown-body",
     );
     raw.commitLinks = all(root, "a[href*='/commit']", 500)
-      .filter(
-        (a) =>
-          a.closest(".js-commit, [data-testid='commit-row-item'], .TimelineItem--condensed") &&
-          !a.closest(".comment-body, .markdown-body"),
-      )
+      .filter((a) => {
+        if (a.closest(".comment-body, .markdown-body")) return false;
+        if (a.closest(".js-commit, [data-testid='commit-row-item'], .TimelineItem--condensed")) return true;
+        return !!a.closest(".TimelineItem") && /\/commits\/[0-9a-f]{7,40}(?:[?#]|$)/.test(a.getAttribute("href") ?? "");
+      })
       .map((a) => [a.getAttribute("href")!, read(a, 300)]);
     const check = (el: Element, name: string) => ({
-      name: read(el.querySelector(name), 300),
+      // Closed groups hide their rows, so the text is read as written, not as shown.
+      name: content(el.querySelector(name), 300).trim(),
       icon:
         el
           .querySelector(
@@ -330,26 +385,40 @@ export function collectPage(selectionOnly = false): RawPage {
           )
           ?.getAttribute("class") ?? "",
     });
-    raw.checks = all(root, ".merge-status-item, .checks-list-item, [data-testid='check-run-row']").map((el) =>
-      check(el, "[data-testid='check-run-name'], .checks-list-item-name, strong"),
-    );
+    raw.checks = all(root, ".merge-status-item, .checks-list-item, [data-testid='check-run-row']")
+      .filter((el) => !el.querySelector(".checks-list-item"))
+      .map((el) => check(el, "[data-testid='check-run-name'], .checks-list-item-name, strong"));
     if (/\/actions\/runs\/\d+/.test(path)) {
       // A run draws its jobs in a graph, and names failed ones in annotations when a matrix hides them.
       const jobs = all(root, "streaming-graph-job").map((el) => check(el, "[data-target='streaming-graph-job.name']"));
-      const named = new Set(jobs.map((job) => job.name.trim()));
+      const named = new Set(jobs.map((job) => job.name));
       for (const el of all(root, "annotation-message")) {
         if (!el.querySelector("svg.octicon-x-circle-fill")) continue;
         const failed = check(el, "strong");
-        if (named.has(failed.name.trim())) continue;
-        named.add(failed.name.trim());
+        if (named.has(failed.name)) continue;
+        named.add(failed.name);
         jobs.push(failed);
       }
       raw.checks.push(...jobs);
     }
-    raw.headShas = all(document, "[data-head-sha], [src*='head_sha='], [data-url*='head_sha=']", 20).map(
+    const headShas = all(document, "[data-head-sha], [src*='head_sha='], [data-url*='head_sha=']", 20).map(
       (el) =>
         el.getAttribute("data-head-sha") ?? el.getAttribute("src") ?? el.getAttribute("data-url") ?? "",
     );
+    for (const script of all(document, "script[type='application/json']", 50)) {
+      const sha = (script.textContent ?? "").match(/"headSha"\s*:\s*"([0-9a-f]{40})"/)?.[1];
+      if (sha) headShas.push(sha);
+    }
+    if (path.includes("/actions/runs/")) {
+      for (const a of all(root, "a[href*='/commit/']", 20)) {
+        const sha = a.getAttribute("href")?.match(/\/commit\/([0-9a-f]{40})(?![0-9a-f])/)?.[1];
+        if (sha) {
+          headShas.push(sha);
+          break;
+        }
+      }
+    }
+    raw.headShas = headShas;
   } else if (site === "figma") {
     // Only the panels are readable; the canvas is not.
     root = document.querySelector(
@@ -418,16 +487,22 @@ export function parsePage(raw: RawPage): PageCapture {
     truncated = true;
     return items.slice(0, MAX_ITEMS);
   };
-  const messages = (list: RawMessage[] | undefined) =>
-    capped(
+  const messages = (list: RawMessage[] | undefined) => {
+    const seen = new Set<string>();
+    return capped(
       (list ?? []).flatMap((m) => {
         const text = clean(m.text);
+        if (!text) return [];
+        const id = m.id?.match(/(\d+)(?!.*\d)/)?.[1];
+        if (id) {
+          if (seen.has(id)) return [];
+          seen.add(id);
+        }
         const state = m.resolved === undefined ? undefined : { resolved: m.resolved, thread: m.thread };
-        return text
-          ? [{ id: m.id?.match(/(\d+)(?!.*\d)/)?.[1], author: line(m.author) || undefined, text, ...state }]
-          : [];
+        return [{ id, author: line(m.author) || undefined, text, ...state }];
       }),
     );
+  };
   /** Groups blocks under their headings and finds the one holding the selection. */
   const sections = (outline: RawBlock[], idOf: (id: string | undefined) => string | undefined) => {
     const out: Array<{ id?: string; heading: string; body: string[] }> = [];
@@ -582,7 +657,7 @@ export function parsePage(raw: RawPage): PageCapture {
           return name && status ? [{ name, status }] : [];
         }),
       );
-      if (/\/pull\/\d+/.test(page.pathname)) {
+      if (/\/pull\/\d+/.test(page.pathname) || /\/actions\/runs\/\d+/.test(page.pathname)) {
         revision = raw.headShas
           ?.map((value) => value.match(/(?:^|head_sha=)([0-9a-f]{40})(?![0-9a-f])/)?.[1])
           .find(Boolean);
