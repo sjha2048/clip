@@ -1,0 +1,34 @@
+README.md
+  h_5a0a1d6be5b4d2 59,89-92,94-96,102,104,108-111,115-119,264,266,271
+docs/adr/0005-one-window-over-acp.md
+  h_5a0a1d6be5b4d2 36-37,39-44,130
+packages/daemon/src/push.ts
+  h_5a0a1d6be5b4d2 96-115,129,141-142
+packages/daemon/test/conversations.test.ts
+  h_5a0a1d6be5b4d2 824-833
+packages/macos/Sources/ClipApp/AppDelegate.swift
+  h_5a0a1d6be5b4d2 37
+packages/macos/Sources/ClipApp/ApprovalCards.swift
+  h_5a0a1d6be5b4d2 123-124,338-339,354
+packages/macos/Sources/ClipApp/CardTexts.swift
+  h_5a0a1d6be5b4d2 6-7,28
+packages/macos/Sources/ClipApp/ConversationViews.swift
+  h_5a0a1d6be5b4d2 1095,1099-1100
+packages/macos/Sources/ClipApp/Settings.swift
+  h_5a0a1d6be5b4d2 86,507
+packages/macos/Sources/ClipApp/SetupScreen.swift
+  h_5a0a1d6be5b4d2 37,73-82,266-267,269-270
+packages/macos/Sources/ClipApp/ShortcutCheck.swift
+  h_5a0a1d6be5b4d2 34-35,53,71-76,116
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "b1fcf6bea38a0d1d2aab77f496a7f81f4142a1d5",
+  "prompts": {},
+  "humans": {
+    "h_5a0a1d6be5b4d2": {
+      "author": "sjha2048 <sjha200000@gmail.com>"
+    }
+  }
+}
