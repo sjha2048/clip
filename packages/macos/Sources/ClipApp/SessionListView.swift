@@ -7,8 +7,15 @@ struct SessionRow {
     /// The passage a session is about, or the page it belongs to.
     let chip: String?
     let status: String
+    /// The state the dot's color shows, spoken too because color alone says nothing to VoiceOver.
+    let state: String
     let statusColor: NSColor
     let dot: NSColor
+
+    var accessibilityLabel: String {
+        [title, chip, status, status.contains(state) ? nil : state]
+            .compactMap { $0 }.joined(separator: ", ")
+    }
 }
 
 struct SessionSection {
@@ -68,18 +75,20 @@ enum SessionRowText {
     ) -> SessionRow {
         let age = age(Date(timeIntervalSince1970: summary.lastActiveAt / 1000), now: now)
         let status: String
+        let state: String
         var color = Theme.dim
         let dot: NSColor
         switch summary.status {
         case .waiting:
-            (status, color, dot) = ("needs your answer", Theme.yellow, Theme.amber)
+            (status, state, color, dot) = ("needs your answer", "needs your answer", Theme.yellow, Theme.amber)
         case .starting, .working:
-            (status, dot) = (running(since: summary.startedAt, now: now), Theme.purple)
+            (status, state, dot) = (running(since: summary.startedAt, now: now), "running", Theme.purple)
         case .stopped:
-            (status, dot) = ("\(age) · stopped", Theme.dim)
+            (status, state, dot) = ("\(age) · stopped", "stopped", Theme.dim)
         case .failed:
-            (status, dot) = ("\(age) · failed", Theme.red)
+            (status, state, dot) = ("\(age) · failed", "failed", Theme.red)
         case .idle:
+            state = "finished"
             dot = Theme.green
             if turns, let count = summary.turns {
                 status = "\(age) · \(count) \(count == 1 ? "turn" : "turns")"
@@ -89,7 +98,8 @@ enum SessionRowText {
         }
         return SessionRow(
             id: summary.conversationId, title: summary.title, chip: chip,
-            status: isOpen ? "open now" : status, statusColor: isOpen ? Theme.dim : color, dot: dot)
+            status: isOpen ? "open now" : status, state: state,
+            statusColor: isOpen ? Theme.dim : color, dot: dot)
     }
 }
 
@@ -111,7 +121,7 @@ private final class SessionRowView: NSView {
         toolTip = row?.title
         setAccessibilityElement(true)
         setAccessibilityRole(.button)
-        setAccessibilityLabel(row.map { [$0.title, $0.chip, $0.status].compactMap { $0 }.joined(separator: ", ") } ?? link)
+        setAccessibilityLabel(row?.accessibilityLabel ?? link)
         setAccessibilitySelected(selected)
         needsDisplay = true
     }
@@ -208,6 +218,12 @@ final class SessionKeyView: NSView {
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
 
+    override func accessibilityChildren() -> [Any]? {
+        super.accessibilityChildren().map(visualAccessibilityOrder)
+    }
+
+    @objc var accessibilityChildrenInNavigationOrder: [Any]? { accessibilityChildren() }
+
     override func keyDown(with event: NSEvent) {
         switch event.keyCode {
         case 126: onMove(-1)
@@ -235,6 +251,9 @@ final class SessionListView: NSScrollView {
 
     init() {
         super.init(frame: .zero)
+        keyView.setAccessibilityElement(true)
+        keyView.setAccessibilityRole(.group)
+        keyView.setAccessibilityLabel("Sessions")
         documentView = keyView
         drawsBackground = false
         hasVerticalScroller = true

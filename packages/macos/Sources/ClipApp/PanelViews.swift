@@ -78,7 +78,10 @@ final class ClipPanel: NSPanel {
 
 final class PromptTextView: NSTextView {
     var placeholder = "Ask anything…" {
-        didSet { needsDisplay = true }
+        didSet {
+            needsDisplay = true
+            setAccessibilityPlaceholderValue(placeholder)
+        }
     }
 
     override func draw(_ dirtyRect: NSRect) {

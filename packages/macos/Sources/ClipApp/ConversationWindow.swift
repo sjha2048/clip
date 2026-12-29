@@ -120,6 +120,7 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
     /// A send was refused because a terminal has it; no list has said so yet.
     private var heldByTerminal = false
     private var requestCards: [String: (card: CardView, numbered: Bool)] = [:]
+    private var announcementPlanner = AnnouncementPlanner()
 
     private var drafts: [String: Draft] = [:]
     private var labels: [String: String] = [:]
@@ -324,6 +325,7 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
     private func detach() {
         if let id = conversationId {
             conversationId = nil
+            announcementPlanner.leave(id)
             daemon.send(.conversationLeave(conversationId: id))
         }
         state = nil
@@ -580,10 +582,14 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
             invocation.queued = false
             pageTitle = nil
             candidates = options
+            let heading = result.ambiguityReason ?? "Which one do you mean?"
             candidateCard = OptionsCard(
-                heading: result.ambiguityReason ?? "Which one do you mean?", detail: nil, note: nil,
+                heading: heading, detail: nil, note: nil,
                 options: options.map(\.label), numbered: true, stacked: true
             ) { [weak self] index in self?.choose(index) }
+            announce(announcementPlanner.choice(
+                id: invocation.id, heading: heading, options: options.map(\.label),
+                visible: !offscreen && panel.isVisible))
             render()
             return
         }
@@ -1064,6 +1070,7 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
     }
 
     private func forget() {
+        if let id = conversationId { announcementPlanner.leave(id) }
         conversationId = nil
         state = nil
         summary = nil
@@ -1538,6 +1545,7 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         }
         requestCards = kept
         view.setCards(cards)
+        announce(announcementPlanner.update(state, visible: !offscreen && panel.isVisible && !menuOpen))
         // Only when nothing is being typed: a question must not take the keyboard from a reply.
         if !offscreen, textView.string.isEmpty, let input = newQuestion?.firstInput {
             view.layoutSubtreeIfNeeded()
@@ -1589,6 +1597,20 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
             }
         }
         view.setNotice(shown?.text, isError: shown?.isError ?? false)
+    }
+
+    /// Tells VoiceOver about requests and the end of a turn, never while hidden or rendering states.
+    private func announce(_ announcements: [AnnouncementPlanner.Announcement]) {
+        guard !offscreen, panel.isVisible else { return }
+        for announcement in announcements {
+            let priority: NSAccessibilityPriorityLevel = announcement.priority == .high ? .high : .medium
+            NSAccessibility.post(
+                element: panel, notification: .announcementRequested,
+                userInfo: [
+                    .announcement: announcement.text,
+                    .priority: priority.rawValue,
+                ])
+        }
     }
 
     private static func agentLine(_ state: ConversationState) -> String {

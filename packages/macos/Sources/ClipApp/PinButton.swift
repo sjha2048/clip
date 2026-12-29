@@ -35,7 +35,8 @@ final class PinButton: NSButton {
 
     private func describe() {
         toolTip = isPinned ? "Unpin (⌘P)" : "Pin (⌘P): stay open when you click elsewhere"
-        setAccessibilityLabel(isPinned ? "Unpin" : "Pin")
+        // VoiceOver reads the cell, not the control.
+        cell?.setAccessibilityLabel(isPinned ? "Unpin" : "Pin")
     }
 
     override func draw(_ dirtyRect: NSRect) {

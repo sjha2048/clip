@@ -14,6 +14,34 @@ private func label(_ font: NSFont, _ color: NSColor, lines: Int = 1) -> NSTextFi
 }
 
 @MainActor
+extension NSView {
+    /// Exposed accessibility children in the order they appear: top to bottom, left to right on one line.
+    func visualAccessibilityOrder(_ children: [Any]) -> [Any] {
+        let items = children.enumerated().map { index, child -> (index: Int, child: Any, frame: NSRect) in
+            let view: NSView? = if let view = child as? NSView {
+                view
+            } else if let cell = child as? NSCell {
+                cell.controlView
+            } else {
+                nil
+            }
+            let frame = view?.frame
+                ?? NSRect(x: CGFloat.greatestFiniteMagnitude, y: CGFloat.greatestFiniteMagnitude, width: 0, height: 0)
+            return (index, child, frame)
+        }
+        return items.sorted { left, right in
+            let a = left.frame
+            let b = right.frame
+            if abs(a.midY - b.midY) > 1 {
+                return isFlipped ? a.midY < b.midY : a.midY > b.midY
+            }
+            if abs(a.minX - b.minX) > 1 { return a.minX < b.minX }
+            return left.index < right.index
+        }.map { $0.child }
+    }
+}
+
+@MainActor
 private func height(of field: NSTextField, width: CGFloat) -> CGFloat {
     ceil(field.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: width, height: .greatestFiniteMagnitude)).height ?? 0)
 }
@@ -33,7 +61,7 @@ final class TrafficLight: NSButton {
         target = self
         action = #selector(fire)
         toolTip = label
-        setAccessibilityLabel(label)
+        cell?.setAccessibilityLabel(label)
     }
 
     required init?(coder: NSCoder) { fatalError("not used") }
@@ -66,7 +94,6 @@ final class OptionButton: NSButton {
         action = #selector(fire)
         keyText = key
         labelText = title
-        setAccessibilityLabel(title)
         restyle()
     }
 
@@ -82,8 +109,14 @@ final class OptionButton: NSButton {
         text.append(NSAttributedString(
             string: labelText, attributes: [.font: Theme.code, .foregroundColor: Theme.text, .paragraphStyle: style]))
         attributedTitle = text
+        cell?.setAccessibilityLabel(keyText.map { "\(labelText), \(Self.spokenKey($0))" } ?? labelText)
+        cell?.setAccessibilityTitle("")
         let size = text.size()
         setFrameSize(NSSize(width: ceil(size.width) + Theme.scaled(12), height: Theme.scaled(24)))
+    }
+
+    private static func spokenKey(_ key: String) -> String {
+        key.replacingOccurrences(of: "⌘", with: "Command ").replacingOccurrences(of: "⏎", with: "Return")
     }
 
     @objc private func fire() { handler() }
@@ -297,6 +330,7 @@ final class QuestionCard: CardView, NSTextFieldDelegate {
     private func row(for field: QuestionField) -> Row {
         let title = label(Theme.small, Theme.dim, lines: 0)
         title.stringValue = field.required ? "\(field.label) *" : field.label
+        if field.required { title.cell?.setAccessibilityValue("\(field.label), required") }
         let row = Row(field: field, title: title)
         addSubview(title)
         if let text = field.hint, !text.isEmpty {
@@ -309,7 +343,9 @@ final class QuestionCard: CardView, NSTextFieldDelegate {
         case "boolean":
             var on = false
             if case .bool(let value) = field.initial { on = value }
-            row.choices = [choice(NSButton(checkboxWithTitle: "Yes", target: nil, action: nil), on: on)]
+            row.choices = [choice(
+                NSButton(checkboxWithTitle: "Yes", target: nil, action: nil), on: on,
+                label: field.required ? "\(field.label), required" : field.label, help: field.hint)]
         case "choice", "choices":
             var chosen: Set<String> = []
             switch field.initial {
@@ -319,6 +355,10 @@ final class QuestionCard: CardView, NSTextFieldDelegate {
             }
             // Radio buttons exclude their siblings with the same action, so each field has its own box.
             let box = FlippedView()
+            box.setAccessibilityElement(true)
+            box.setAccessibilityRole(field.type == "choice" ? .radioGroup : .group)
+            box.setAccessibilityLabel(field.required ? "\(field.label), required" : field.label)
+            if let hint = field.hint, !hint.isEmpty { box.setAccessibilityHelp(hint) }
             row.choices = (field.options ?? []).map { option in
                 let button = field.type == "choice"
                     ? NSButton(radioButtonWithTitle: option.label, target: self, action: #selector(picked))
@@ -342,14 +382,20 @@ final class QuestionCard: CardView, NSTextFieldDelegate {
                 input.stringValue = value == value.rounded() && abs(value) < 1e15 ? String(Int(value)) : String(value)
             default: break
             }
-            input.setAccessibilityLabel(field.label)
+            input.cell?.setAccessibilityLabel(field.required ? "\(field.label), required" : field.label)
+            if let hint = field.hint, !hint.isEmpty { input.setAccessibilityHelp(hint) }
             row.input = input
             addSubview(input)
         }
         return row
     }
 
-    private func choice(_ button: NSButton, on: Bool, in box: NSView? = nil) -> NSButton {
+    private func choice(
+        _ button: NSButton, on: Bool, in box: NSView? = nil, label: String? = nil, help: String? = nil
+    ) -> NSButton {
+        button.cell?.setAccessibilityLabel(label ?? button.title)
+        button.cell?.setAccessibilityTitle("")
+        if let help, !help.isEmpty { button.cell?.setAccessibilityHelp(help) }
         button.attributedTitle = NSAttributedString(
             string: button.title, attributes: [.font: Theme.code, .foregroundColor: Theme.text])
         button.state = on ? .on : .off
@@ -652,12 +698,14 @@ final class ConversationContentView: NSView {
         titleLabel.lineBreakMode = .byTruncatingTail
         hints.alignment = .right
         chevron.stringValue = "❯"
+        chevron.cell?.setAccessibilityElement(false)
         newSessionButton = OptionButton(key: "⌘N", title: "New session") { [weak self] in self?.onNewSession() }
         sessionsButton = NSButton(title: "", target: self, action: #selector(sessionsPressed))
         sessionsButton.isBordered = false
         sessionsButton.refusesFirstResponder = true
         sessionsButton.isHidden = true
-        sessionsButton.setAccessibilityLabel("Sessions")
+        sessionsButton.cell?.setAccessibilityLabel("Sessions")
+        sessionsButton.cell?.setAccessibilityTitle("")
         pinButton = PinButton { [weak self] in self?.onPin() }
 
         promptView.font = Theme.body
@@ -674,6 +722,7 @@ final class ConversationContentView: NSView {
         promptView.autoresizingMask = .width
         promptView.textContainer?.widthTracksTextView = true
         promptView.setAccessibilityLabel("Prompt")
+        promptView.setAccessibilityPlaceholderValue(promptView.placeholder)
         promptScroll.documentView = promptView
         promptScroll.drawsBackground = false
         promptScroll.hasVerticalScroller = true
@@ -701,6 +750,12 @@ final class ConversationContentView: NSView {
 
     override var isFlipped: Bool { true }
     override var mouseDownCanMoveWindow: Bool { true }
+
+    override func accessibilityChildren() -> [Any]? {
+        super.accessibilityChildren().map(visualAccessibilityOrder)
+    }
+
+    @objc var accessibilityChildrenInNavigationOrder: [Any]? { accessibilityChildren() }
 
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
