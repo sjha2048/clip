@@ -821,6 +821,16 @@ describe("conversations", () => {
     expect(second.card().push).toMatchObject({
       changes: { commits: ["Committed afterwards"], commitCount: 1, files: 1, added: 1, removed: 0 },
     });
+
+    // Only the start of a very large diff is read. Drafts show one at a time, so the last one goes first.
+    window.send({ type: "conversation_answer", conversationId: id, requestId: second.id, decline: true });
+    repo.commit("big.txt", "a line\n".repeat(200_000), "Big file");
+    const third = await draftPush(window, stateDir, id, repo.work, "big", repo.head());
+    const { diff, diffCut, added } = third.card().push!.changes!;
+    expect(diffCut).toBe(true);
+    // With the line of the commit before it, which was not sent, and the file's last, empty one.
+    expect(added).toBe(200_002);
+    expect(diff.length).toBeLessThanOrEqual(48 * 1024);
   });
 
   test("a push is not made over a remote branch that moved, even back to an older commit", async () => {

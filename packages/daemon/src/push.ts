@@ -93,6 +93,26 @@ async function newBranchBase({ worktree, commit, remote }: Push, env: Env): Prom
   return distances.reduce((near, next) => (next.count < near.count ? next : near)).base;
 }
 
+/** The start of a diff, which may be far larger than what is shown: git is ended once there is enough. */
+async function diffStart(worktree: string, args: string[], env: Env): Promise<{ text: string; cut: boolean }> {
+  const proc = Bun.spawn(["git", "-C", worktree, "-c", "core.quotePath=false", "diff", ...args], {
+    env,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const decoder = new TextDecoder();
+  let text = "";
+  for await (const chunk of proc.stdout) {
+    text += decoder.decode(chunk, { stream: true });
+    if (text.length <= MAX_DIFF_CHARS) continue;
+    proc.kill();
+    return { text: text.slice(0, MAX_DIFF_CHARS), cut: true };
+  }
+  const [error, code] = await Promise.all([new Response(proc.stderr).text(), proc.exited]);
+  if (code !== 0) throw new Error(error.trim() || "git diff failed");
+  return { text: text.trimEnd(), cut: false };
+}
+
 /** `tip` is where the branch is, if the commit would move it forward from there. */
 async function changes(push: Push, tip: string | undefined, env: Env): Promise<PushChanges> {
   const { worktree, commit, remote } = push;
@@ -106,7 +126,7 @@ async function changes(push: Push, tip: string | undefined, env: Env): Promise<P
   const diffArgs = ["--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", base, commit];
   const [numstat, diff] = await Promise.all([
     git(worktree, ["diff", "--numstat", ...diffArgs], env),
-    git(worktree, ["-c", "core.quotePath=false", "diff", ...diffArgs], env),
+    diffStart(worktree, diffArgs, env),
   ]);
   let files = 0;
   let added = 0;
@@ -118,8 +138,8 @@ async function changes(push: Push, tip: string | undefined, env: Env): Promise<P
     added += Number(plus) || 0;
     removed += Number(minus) || 0;
   }
-  const lines = diff.slice(0, MAX_DIFF_CHARS).split("\n");
-  const cut = diff.length > MAX_DIFF_CHARS || lines.length > MAX_DIFF_LINES;
+  const lines = diff.text.split("\n");
+  const cut = diff.cut || lines.length > MAX_DIFF_LINES;
   return {
     commits: subjects ? subjects.split("\n") : [],
     commitCount: Number(count),

@@ -3,7 +3,8 @@
 struct CardTexts {
     private struct Entry {
         let requestId: String
-        let conversationId: String
+        /// Where it was typed last: a page's draft shows in each of its sessions.
+        var conversationId: String
         var text: String
         /// A draft's changed text; else what to do instead of running a command.
         let isDraft: Bool
@@ -24,6 +25,7 @@ struct CardTexts {
         if !isDraft, text.allSatisfy(\.isWhitespace) {
             if let index { entries.remove(at: index) }
         } else if let index {
+            entries[index].conversationId = conversationId
             entries[index].text = text
             entries[index].unsaved = true
         } else {

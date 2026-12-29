@@ -1092,11 +1092,12 @@ final class ConversationContentView: NSView {
 
         var cardsNatural = arrangeCards(width: width, draftLimit: draftLimit)
         var room = bottom - top - linesSpace
-        if cards.contains(where: { $0 is DraftCard }) {
+        if let draft = cards.lazy.compactMap({ $0 as? DraftCard }).first {
             if showsTranscript { room -= min(Self.keptTranscript, transcript.fittingHeight(width: width)) }
             // The text gives up what the window lacks, so that the answers stay in view.
             if cardsNatural > room {
-                cardsNatural = arrangeCards(width: width, draftLimit: draftLimit - (cardsNatural - room))
+                cardsNatural = arrangeCards(
+                    width: width, draftLimit: min(draftLimit, draft.boxHeight) - (cardsNatural - room))
             }
         }
         let cardsHeight = max(0, min(cardsNatural, room))

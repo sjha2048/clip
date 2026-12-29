@@ -56,7 +56,7 @@ Run it again to update. See [Mac app](#mac-app) for what it does, the `.dmg` dow
 
 - **Press, ask, hide, come back.** Press **⌥Space** on any page and ask. Hide the window while the agent works; macOS notifies you when it finishes or needs an answer. Come back later and the session is still on that page.
 - **Nothing to manage.** Sessions belong to the page, not to a terminal tab. Start a new one when you need it, or pick up an earlier one days later. There is no project to open first.
-- **Opens where the work is.** Pages open in a folder of their own, or in the right checkout: a GitHub pull request gets its own worktree, and issues, Actions runs and repositories use the matching checkout under `repoRoots`. Pin a repository in the Chrome side panel when you want one.
+- **Opens where the work is.** Pages open in a folder of their own, or in the right checkout: a GitHub pull request gets its own worktree, and issues, Actions runs and repositories use the matching checkout under `repoRoots`. For a Jira ticket, a Notion doc or any other page, choose the repository in the window (**⌘O**), or pin one in the Chrome side panel.
 - **Uses the page you are on.** Clip reads the active tab's address and title. With the Chrome extension set up and the site allowed, it also takes your selection and visible page text, so you do not copy them by hand.
 - **Remembers across visits.** Every page keeps a plain, editable `memory.md` (decisions, dismissed review findings, open questions), and when Clip can read the page, what changed since your last visit. Mac sessions get the same saved memory and confirmed decisions; a new decision is saved once you confirm it in the window.
 - **Uses your own agent.** Clip runs the agent installed on your Mac, with the logins you already have. It has no account, API key, or model of its own.
@@ -86,25 +86,37 @@ This downloads the latest release, checks it against the published checksum, put
 
 You can also download `Clip-<version>-arm64.dmg` from [GitHub Releases](https://github.com/sjha2048/clip/releases) and drag **Clip** into Applications. macOS blocks that copy the first time because Clip is not notarized; allow it under System Settings → Privacy & Security.
 
-1. Clip lives in the menu bar. On any page, press **⌥Space** (configurable in Settings). macOS asks once per browser for permission to read the active tab's address and title.
-   - **New page:** type a prompt and press Return. The window grows into the conversation.
+1. The first launch checks that `omp` works, that the shortcut reaches Clip, and whether Clip can read page text. **Set Up Clip…** in the menu bar shows it again.
+2. Clip lives in the menu bar. On any page, press **⌥Space** (configurable in Settings). macOS asks once per browser for permission to read the active tab's address and title.
+   - **New page:** type a prompt and press Return. The window grows into the conversation. A line at the top says what the agent gets of the page, and which folder it works in.
+   - **Suggested first questions** appear only when the page gives a reason, such as failed checks, open review comments or acceptance criteria. Choosing one fills in the prompt; you still press Return.
    - **Page with earlier sessions:** they are listed under the prompt, with what changed on the page since your last visit. Type to continue the selected one, or press **⌘N** for a new one.
-   - **Hide it anytime:** press **⌥Space** or **Esc**, or click outside. The work goes on, and a notification brings you back when a session finishes or needs an answer.
-2. Optional: to include selections and page content, install the Chrome extension, set up Chrome in Clip's Settings, turn on **Share pages with the Clip app** in the extension's side panel, and click **Allow on this site** for each site you want.
+   - **Hide it anytime:** press **⌥Space** or **Esc**, or click outside. The work goes on, and a notification brings you back when a session finishes or needs an answer. Within half an hour, or while it is still running, Clip reopens on that session.
+   - **Keep it in view:** pin the window with **⌘P**, and it stays open while you work in other apps.
+3. Optional: to include selections and page content, install the Chrome extension, set up Chrome in Clip's Settings, turn on **Share pages with the Clip app** in the extension's side panel, and click **Allow on this site** for each site you want.
 
 | Key / Control | Action |
 |---|---|
 | `⌥Space` | Show or hide Clip from anywhere (configurable in Settings) |
 | `Return` / `Shift+Return` | Send, or open the selected session / new line |
-| `↑` / `↓` | Choose a session in the list |
+| `↑` / `↓` | Choose a session in the list. In an empty prompt, `↑` brings back your last message |
 | `⌘1` / `⌘2` | Allow once or reject a risky command |
+| `⌘1`…`⌘3` | On the start screen, use a suggested question |
 | `⌘.` | Stop the current turn |
 | `⌘N` | New session on this page |
 | `⌘K` | Sessions on this page, and running ones on other pages |
+| `⌘P` | Pin the window, so that it stays open when you click elsewhere |
+| `⌘I` | What Clip read from the page |
+| `⌘O` | Choose the repository for a new session |
+| `⌘+` / `⌘−` / `⌘0` | Larger, smaller or normal text |
 | `⌘T` | Open the session in your terminal app |
 | `Esc` / `⌘W` / click outside | Hide; the work goes on |
 
-A message you send while the agent is working is held until its turn ends.
+A message you send while the agent is working is held until its turn ends. Until then you can take it back. Unsent text stays, also after you quit Clip.
+
+**When a command needs your answer,** you can allow it once, reject it, or type what to do instead. A reply or comment can be edited before it is posted. A push shows its commits and diff first, and is refused if the branch has moved since.
+
+**In Settings** you can also turn on opening Clip with a double tap of Shift, off by default because it takes about half a second, a sound when a session finishes, and light, dark or system appearance. Clip works with VoiceOver.
 
 A pull request opens in its own worktree, and an issue, Actions run or repository in the matching checkout under `repoRoots`. Every other page (Jira, Docs, Slack, web) gets a folder of its own in `~/.clip/workspaces/`.
 
@@ -249,13 +261,14 @@ Set the side panel's harness and the repo roots in **Clip Settings** (menu bar -
 
 Clip's data is in `~/.clip`: `clip.db` holds tasks, the search index and which sessions belong to which page, and `artifacts/*/memory.md` holds decisions you can edit. Delete `~/.clip` to remove it all. The conversations themselves are kept by the agent (`omp`, `pi`, `opencode`) in its own session files.
 
-- **The shortcut does nothing:** another app may already use it. macOS can report success to both apps, so Clip's Settings may not show a conflict. Click the Clip menu bar icon, choose **Settings…**, and pick a different shortcut.
+- **The shortcut does nothing:** another app may already use it, often ChatGPT or Raycast, and macOS does not tell Clip. Click the Clip menu bar icon, choose **Set Up Clip…** and press the shortcut to see if it arrives. If not, pick a different one.
 - **"Allow Clip to control Chrome":** enable it under Privacy & Security → Automation.
-- **"Agent command not found: omp":** install it, or set its path under `agents` in `~/.clip/config.json`. The side panel needs its harness on your `PATH`.
+- **"Clip can't find omp":** install it, or set its path under `agents` in `~/.clip/config.json`. Your message stays in the prompt. The side panel needs its harness on your `PATH`.
 - **Address and title only:** set up Chrome in Clip's Settings, turn on **Share pages with the Clip app** in the extension's side panel, and click **Allow on this site** for the site.
 - **"Clip restarted while this was running":** check what the agent finished before asking again; nothing is repeated automatically.
 - **An old session cannot be opened:** `omp` cannot load a session whose folder or worktree is gone. Start a new one with **⌘N**.
 - **Clip asks which work to continue:** the page has earlier tasks and Clip cannot tell which Chrome profile they belong to. It asks once, then remembers.
+- **Reporting a problem:** choose **Copy Diagnostics…** in the menu bar. It shows what it copies: versions and settings, never page content, messages or log text.
 - **Daemon log:** `~/.clip/daemon.log`
 
 ## Development

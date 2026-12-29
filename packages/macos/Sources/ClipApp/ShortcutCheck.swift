@@ -31,8 +31,8 @@ final class ShortcutCheck: NSObject {
         toggle = NSButton(
             checkboxWithTitle: "Also open with a double tap of Shift", target: self, action: #selector(toggled))
         toggle.font = .systemFont(ofSize: 12)
-        doubleNote.stringValue = "Use the same Shift both times. It does nothing right after typing, or while a "
-            + "JetBrains IDE is in front."
+        doubleNote.stringValue = "Use the same Shift both times. It does nothing right after typing or clicking, "
+            + "or while a JetBrains IDE is in front."
         for line in [keysLine, hint] { Views.add(line, to: view, width: width) }
         view.addArrangedSubview(toggle)
         for line in [doubleLine, doubleNote] { Views.add(line, to: view, width: width) }
@@ -50,6 +50,7 @@ final class ShortcutCheck: NSObject {
     /// Takes the next presses for the check. Only while its window has the keyboard.
     func arm() {
         hotKey.intercept = { [weak self] way in self?.arrived(way) ?? false }
+        overdue = nil
         refresh()
         waiting?.cancel()
         let keys = hotKey.shortcut.display
@@ -65,6 +66,12 @@ final class ShortcutCheck: NSObject {
     func disarm() {
         hotKey.intercept = nil
         waiting?.cancel()
+    }
+
+    /// While new keys are recorded nothing opens Clip, and nothing is said to be missing.
+    func pause() {
+        waiting?.cancel()
+        hotKey.intercept = { _ in true }
     }
 
     func refresh() {
@@ -106,6 +113,7 @@ final class ShortcutCheck: NSObject {
         case .shortcut:
             guard keysArrived != hotKey.shortcut.display else { return false }
             keysArrived = hotKey.shortcut.display
+            waiting?.cancel()
             overdue = nil
         case .doubleShift:
             guard !doubleArrived else { return false }

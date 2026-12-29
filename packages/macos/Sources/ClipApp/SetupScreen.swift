@@ -34,7 +34,7 @@ final class SetupController: NSObject, NSWindowDelegate {
     private let agentLine = Views.wrapping(12, color: .labelColor, lines: 2)
     private let agentNext = Views.wrapping(12, color: .secondaryLabelColor, lines: 3)
     private let agentDetail = Views.wrapping(11, color: .secondaryLabelColor, lines: 3)
-    private let textLine = Views.wrapping(12, color: .labelColor, lines: 4)
+    private let textLine = Views.wrapping(12, color: .labelColor, lines: 6)
     private var installButton: ActionButton!
     private var againButton: ActionButton!
     private var connectButton: ActionButton!
@@ -68,6 +68,16 @@ final class SetupController: NSObject, NSWindowDelegate {
         asking = false
         agent = .checked(check)
         render()
+    }
+
+    /// A check that was under way got lost with the connection; a new one is made once it is back.
+    func connectionChanged(_ connected: Bool) {
+        guard connected else { return failed(attempt) }
+        if case .unreachable = agent, window?.isVisible == true {
+            agent = .checking
+            check()
+            render()
+        }
     }
 
     // MARK: - Window
@@ -253,11 +263,11 @@ final class SetupController: NSObject, NSWindowDelegate {
         } else if isDev {
             textLine.stringValue = always + "The Chrome extension connects to the release Clip only."
         } else if extensionSetUp {
-            textLine.stringValue = always + "For its text, what is missing is the Clip extension in Chrome. "
-                + "If you have it, open Chrome."
+            textLine.stringValue = always + "To read its text, install the Clip extension in Chrome and turn on "
+                + "“Share pages with the Clip app” in its side panel. If you had the extension already, reload it."
         } else {
-            textLine.stringValue = always + "For its text, two things are missing: the connection (Set Up) and the "
-                + "Clip extension in Chrome."
+            textLine.stringValue = always + "To read its text, click Set Up, install the Clip extension in Chrome, "
+                + "and turn on “Share pages with the Clip app” in its side panel."
         }
         if let companionFailure { textLine.stringValue += " \(companionFailure)" }
         connectButton.isHidden = connected || extensionSetUp || isDev

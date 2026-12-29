@@ -34,6 +34,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.menuBar?.setConnected(connected)
                 self?.window.connectionChanged(connected)
                 self?.monitor.connectionChanged(connected)
+                self?.setup?.connectionChanged(connected)
                 if connected {
                     self?.refreshMenu()
                     self?.daemon?.send(.modelState(refresh: true))

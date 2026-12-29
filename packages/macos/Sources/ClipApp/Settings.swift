@@ -83,6 +83,7 @@ final class SettingsController: NSObject, NSWindowDelegate {
     }
 
     func windowDidResignKey(_ notification: Notification) {
+        stopRecording()
         shortcutCheck.disarm()
     }
 
@@ -503,6 +504,7 @@ final class SettingsController: NSObject, NSWindowDelegate {
         stopRecording()
         // Release the current combination so it can be recorded again.
         hotKey.unregister()
+        shortcutCheck.pause()
         recordButton.title = "Press the new keys (esc cancels)"
         recorder = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             // NSEvent is not Sendable: hand over only the values needed.

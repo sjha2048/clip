@@ -120,6 +120,8 @@ final class DraftCard: CardView, NSTextViewDelegate {
 
     /// The most the text may take before it scrolls on its own.
     var textLimit: CGFloat = 240
+    /// What the text takes now, as `textLimit` counts it.
+    var boxHeight: CGFloat { box == .zero ? 0 : box.height + 1 }
     /// The card's height changed.
     var onResize: () -> Void = {}
     var onEdit: (String) -> Void = { _ in }
@@ -333,6 +335,8 @@ final class DraftCard: CardView, NSTextViewDelegate {
             let side = Theme.scaled(8)
             let edge = Theme.scaled(6)
             let limit = max(textLimit - edge * 2, Theme.scaled(36))
+            // Measuring at another width moves text that is scrolled to its end.
+            let scrolled = scroll.contentView.bounds.origin.y
             let cut = textHeight(width: inner - side * 2) > limit
             // Text that does not fit must not look complete: its scroller stays visible.
             scroll.scrollerStyle = cut ? .legacy : .overlay
@@ -347,6 +351,7 @@ final class DraftCard: CardView, NSTextViewDelegate {
             scroll.frame = NSRect(x: Self.padding + side, y: y + edge, width: frameWidth, height: visible)
             textView.setFrameSize(NSSize(width: textWidth, height: max(full, visible)))
             scroll.tile()
+            scroll.contentView.scroll(to: NSPoint(x: 0, y: max(0, min(scrolled, full - visible))))
             scroll.reflectScrolledClipView(scroll.contentView)
             box = NSRect(x: Self.padding + 0.5, y: y + 0.5, width: inner - 1, height: visible + edge * 2 - 1)
             y += visible + edge * 2
