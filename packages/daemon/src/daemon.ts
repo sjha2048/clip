@@ -14,6 +14,7 @@ import { listLocalRepos } from "./repo-match.ts";
 import { TaskRuntime } from "./runtime.ts";
 import { SessionManager, type ClientSink } from "./sessions.ts";
 import { listWorkstreams } from "./workstreams.ts";
+import pkg from "../package.json" with { type: "json" };
 
 interface SocketState {
   buffer: string;
@@ -383,7 +384,7 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<StartD
           .catch(fail(sink, msg.key));
         break;
       case "ping":
-        sink({ type: "pong" });
+        sink({ type: "pong", version: pkg.version });
         break;
     }
   };

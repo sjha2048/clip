@@ -11,6 +11,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var notifier: Notifier?
     private var hotKey: HotKeyController?
     private var settings: SettingsController?
+    private var diagnostics: DiagnosticsController?
     private var benchmark: WarmBenchmark?
 
     init(benchmarkIterations: Int?) {
@@ -66,6 +67,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menuBar.onOpenPanel = { [weak self] in self?.window.present() }
         menuBar.onOpenTask = { [weak self] task in self?.open(task, notificationId: nil) }
         menuBar.onSettings = { [weak settings] in settings?.show() }
+        let diagnostics = DiagnosticsController()
+        self.diagnostics = diagnostics
+        menuBar.onDiagnostics = { [weak self, weak diagnostics] in
+            guard let self, let hotKey = self.hotKey else { return }
+            diagnostics?.show(
+                shortcut: hotKey.shortcut.display, shortcutStatus: hotKey.status,
+                sessions: self.menuBar?.sessionCounts ?? (open: 0, waiting: 0))
+        }
         menuBar.onWillOpen = { [weak self] in self?.refreshMenu() }
         menuBar.hotKeyDescription = { [weak hotKey] in
             guard let hotKey else { return ("", nil) }

@@ -65,6 +65,10 @@ struct RenderStates {
             let settings = SettingsController(hotKey: hotKey)
             settings.updateModelState(Self.modelStateFixture())
             write(settings.snapshotView(), background: .windowBackgroundColor, margin: 0, "settings-\(appearance.0)")
+            let diagnostics = DiagnosticsController()
+            write(
+                diagnostics.snapshotView(Self.diagnosticsFixture()),
+                background: .windowBackgroundColor, margin: 0, "diagnostics-\(appearance.0)")
         }
         for (name, fill) in Self.windowScenes() + Self.listScenes() {
             let daemon = Recorder()
@@ -227,6 +231,30 @@ struct RenderStates {
     A saved model that is no longer offered falls back to the first one without saying so. I left it alone: \
     changing it touches `applyModelState` and the daemon's `set_model_choice`.
     """
+
+    private static func diagnosticsFixture() -> String {
+        let log = [
+            "09:14 Chrome host lost the daemon connection",
+            "09:14 Chrome host could not reach the daemon (ECONNREFUSED)",
+            "09:14 Chrome host message was too large",
+            "09:14 Daemon ACP event listener failed (2 times)",
+        ]
+        return DiagnosticsReport(
+            clipVersion: "0.0.7", clipBuild: "2", macOS: "14.5 (23F79)", chip: "Apple M3 Pro",
+            daemon: "answering (version 0.0.7)",
+            omp: "~/.bun/bin/omp (version 19.8.16)",
+            shortcut: "⌥Space", shortcutStatus: "registered",
+            browserPermissions: [
+                .init(name: "Google Chrome", status: "allowed"),
+                .init(name: "Safari", status: "not running"),
+                .init(name: "Brave", status: "not asked"),
+            ],
+            extensionConnection: "registered (Chrome)",
+            notifications: "allowed",
+            openSessions: 2, waitingSessions: 1,
+            logLines: log, otherLogLines: 4
+        ).text
+    }
 
     private static func date(_ month: Int, _ day: Int, _ hour: Int) -> Date {
         Calendar.current.date(from: DateComponents(year: 2026, month: month, day: day, hour: hour))!

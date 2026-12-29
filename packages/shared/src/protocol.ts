@@ -601,6 +601,8 @@ export type ServerMessage =
     }
   | {
       type: "pong";
+      /** Daemon package version; older daemons omit it. */
+      version?: string;
     };
 
 /**

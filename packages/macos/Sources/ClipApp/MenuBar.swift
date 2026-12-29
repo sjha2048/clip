@@ -25,6 +25,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     var onOpenPanel: () -> Void = {}
     var onOpenTask: (TaskReference) -> Void = { _ in }
     var onSettings: () -> Void = {}
+    var onDiagnostics: () -> Void = {}
     var onWillOpen: () -> Void = {}
     var hotKeyDescription: () -> (shortcut: String, problem: String?) = { ("", nil) }
 
@@ -56,6 +57,11 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
     func setConnected(_ connected: Bool) {
         self.connected = connected
+    }
+
+    /// Running and waiting conversations, for the diagnostics report.
+    var sessionCounts: (open: Int, waiting: Int) {
+        (conversations.count { $0.status.isRunning }, conversations.count { $0.status == .waiting })
     }
 
     /// Re-renders the badge after a hotkey or status change.
@@ -99,6 +105,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             menu.addItem(warning)
         }
         menu.addItem(ClosureMenuItem("Settings…") { [weak self] in self?.onSettings() })
+        menu.addItem(ClosureMenuItem("Copy Diagnostics…") { [weak self] in self?.onDiagnostics() })
         if !connected {
             menu.addItem(disabled(Helpers.missingDaemonMessage ?? "Clip isn't responding"))
         }
