@@ -69,6 +69,17 @@ struct RenderStates {
             write(
                 diagnostics.snapshotView(Self.diagnosticsFixture()),
                 background: .windowBackgroundColor, margin: 0, "diagnostics-\(appearance.0)")
+            write(
+                settings.snapshotView(finishSound: true), background: .windowBackgroundColor, margin: 0,
+                "settings-finish-sound-on-\(appearance.0)")
+            let finished = MenuBarBadge(waiting: 0, finishedUnseen: 1, shortcutUnavailable: false)
+            write(
+                Self.menuBarPreview(finished), background: .windowBackgroundColor, margin: 8,
+                "menubar-finished-\(appearance.0)")
+            let waitingAndFinished = MenuBarBadge(waiting: 2, finishedUnseen: 1, shortcutUnavailable: false)
+            write(
+                Self.menuBarPreview(waitingAndFinished), background: .windowBackgroundColor, margin: 8,
+                "menubar-finished-waiting-\(appearance.0)")
         }
         for (name, fill) in Self.windowScenes() + Self.listScenes() {
             let daemon = Recorder()
@@ -536,6 +547,27 @@ struct RenderStates {
                 ])
             }),
         ]
+    }
+
+    private static func menuBarPreview(_ badge: MenuBarBadge) -> NSView {
+        let icon = NSImageView(image: MenuBarController.statusImage(for: badge) ?? NSImage())
+        icon.contentTintColor = .labelColor
+        icon.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            icon.widthAnchor.constraint(equalToConstant: 18),
+            icon.heightAnchor.constraint(equalToConstant: 18),
+        ])
+        let title = Views.label(13, color: .labelColor)
+        title.stringValue = badge.title(isDev: false)
+        let row = NSStackView(views: [icon, title])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 4
+        row.edgeInsets = NSEdgeInsets(top: 5, left: 8, bottom: 5, right: 8)
+        row.setAccessibilityLabel(badge.accessibilityLabel)
+        row.layoutSubtreeIfNeeded()
+        row.frame = NSRect(origin: .zero, size: row.fittingSize)
+        return row
     }
 
     private func write(_ view: NSView, background: NSColor, margin: CGFloat, _ name: String) {

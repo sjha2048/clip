@@ -34,6 +34,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private var status: MenuStatus?
     /// Waiting first, then running, then the latest.
     private var conversations: [ConversationSummary] = []
+    private var finishedUnseen = 0
     private var connected = false
 
     override init() {
@@ -63,21 +64,25 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     var sessionCounts: (open: Int, waiting: Int) {
         (conversations.count { $0.status.isRunning }, conversations.count { $0.status == .waiting })
     }
+    /// Finished conversations that were not opened yet: one dot regardless of count.
+    func setFinishedUnseen(_ count: Int) {
+        guard finishedUnseen != count else { return }
+        finishedUnseen = count
+        updateBadge()
+    }
 
     /// Re-renders the badge after a hotkey or status change.
     func updateBadge() {
         let waiting = (status?.needsInput.count ?? 0) + conversations.count { $0.status == .waiting }
-        let conflicted = hotKeyDescription().problem != nil
-        let label = waiting > 0 ? "Clip, \(waiting) waiting for you" : conflicted ? "Clip, shortcut unavailable" : "Clip"
-        let image: NSImage? = conflicted
-            ? NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: label)
-            : Self.makeMonogramTemplateIcon(accessibilityDescription: label)
+        let badge = MenuBarBadge(
+            waiting: waiting,
+            finishedUnseen: finishedUnseen,
+            shortcutUnavailable: hotKeyDescription().problem != nil)
+        let image = Self.statusImage(for: badge)
         image?.isTemplate = true
         item.button?.image = image
-        var title = ClipVariant.isDev ? " DEV" : ""
-        if waiting > 0 { title += " \(waiting)" }
-        item.button?.title = title
-        item.button?.setAccessibilityLabel(label)
+        item.button?.title = badge.title(isDev: ClipVariant.isDev)
+        item.button?.setAccessibilityLabel(badge.accessibilityLabel)
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -137,8 +142,31 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         }
     }
 
+    /// The status item's icon, with a small top-right dot while a finished session was not opened.
+    static func statusImage(for badge: MenuBarBadge) -> NSImage? {
+        let label = badge.accessibilityLabel
+        if badge.shortcutUnavailable {
+            guard let symbol = NSImage(
+                systemSymbolName: "exclamationmark.triangle", accessibilityDescription: label)
+            else { return nil }
+            guard badge.showsFinishedDot else { return symbol }
+            let image = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { _ in
+                symbol.draw(in: NSRect(x: 1, y: 1, width: 16, height: 16))
+                Self.drawFinishedDot()
+                return true
+            }
+            image.isTemplate = true
+            image.accessibilityDescription = label
+            return image
+        }
+        return makeMonogramTemplateIcon(
+            accessibilityDescription: label, finishedUnseen: badge.showsFinishedDot)
+    }
+
     /// Crisp 18x18pt template icon of the M4 Docked C| monogram for macOS light/dark menu bars.
-    private static func makeMonogramTemplateIcon(accessibilityDescription: String) -> NSImage {
+    private static func makeMonogramTemplateIcon(
+        accessibilityDescription: String, finishedUnseen: Bool = false
+    ) -> NSImage {
         let size = NSSize(width: 18, height: 18)
         let image = NSImage(size: size, flipped: false) { _ in
             NSColor.black.setFill()
@@ -157,11 +185,25 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
             // Docked right bar: x in [12.5..15.5], y in [3..15]
             NSBezierPath(rect: NSRect(x: 12.5, y: 3.0, width: 3.0, height: 12.0)).fill()
+            if finishedUnseen { Self.drawFinishedDot() }
             return true
         }
         image.isTemplate = true
         image.accessibilityDescription = accessibilityDescription
         return image
+    }
+
+    /// A small dot at the top-right corner, with a clear gap so it reads separately from the glyph.
+    private static func drawFinishedDot() {
+        let dot = NSRect(x: 15.0, y: 15.0, width: 3.0, height: 3.0)
+        if let context = NSGraphicsContext.current?.cgContext {
+            context.saveGState()
+            context.setBlendMode(.clear)
+            context.fillEllipse(in: dot.insetBy(dx: -0.75, dy: -0.75))
+            context.restoreGState()
+        }
+        NSColor.black.setFill()
+        NSBezierPath(ovalIn: dot).fill()
     }
 
     private func disabled(_ title: String) -> NSMenuItem {

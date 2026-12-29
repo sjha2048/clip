@@ -42,6 +42,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let window = ConversationController(daemon: daemon)
         window.onStop = { [weak self] id in self?.monitor.userStopped(id) }
+        window.onViewed = { [weak self] id in self?.monitor.viewed(id) }
         window.onBackgroundFailure = { [weak self] message, taskId in
             self?.notifier?.deliverFailure(message: message, taskId: taskId)
         }
@@ -49,11 +50,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         monitor.daemon = daemon
         monitor.isViewing = { [weak window] id in window?.isViewing(conversationId: id) ?? false }
-        monitor.onNotify = { [weak self] id, taskId, title, body in
-            self?.notifier?.deliverConversation(conversationId: id, taskId: taskId, title: title, body: body)
+        monitor.onNotify = { [weak self] id, taskId, title, body, kind in
+            self?.notifier?.deliverConversation(
+                conversationId: id, taskId: taskId, title: title, body: body, kind: kind)
         }
         monitor.onWithdraw = { [weak self] ids in self?.notifier?.withdrawConversations(ids) }
         monitor.onChange = { [weak self] conversations in self?.menuBar?.update(conversations) }
+        monitor.onFinishedChange = { [weak self] count in self?.menuBar?.setFinishedUnseen(count) }
 
         let hotKey = HotKeyController { [weak self] in self?.window.toggle() }
         hotKey.register(hotKey.shortcut)
@@ -81,6 +84,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if case .conflict(let reason) = hotKey.status { return (hotKey.shortcut.display, reason) }
             return (hotKey.shortcut.display, nil)
         }
+        menuBar.setFinishedUnseen(monitor.finishedUnseenCount)
         menuBar.updateBadge()
         settings.onShortcutChanged = { [weak menuBar] in menuBar?.updateBadge() }
         self.menuBar = menuBar

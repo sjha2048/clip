@@ -44,6 +44,8 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
     var onBackgroundFailure: (_ message: String, _ taskId: String) -> Void = { _, _ in }
     /// The user stopped a turn, which then needs no notification.
     var onStop: (_ conversationId: String) -> Void = { _ in }
+    /// A conversation is on screen, so its finished sign can clear.
+    var onViewed: (_ conversationId: String) -> Void = { _ in }
 
     private var current = Invocation(app: nil)
     private var previousApp: NSRunningApplication?
@@ -1151,6 +1153,9 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
     private func render() {
         view.showsMenu = menuOpen
         view.showsTranscript = loaded && !shrunk && !menuOpen
+        if panel.isVisible, view.showsTranscript, let id = conversationId {
+            onViewed(id)
+        }
         view.showsList = !menuOpen && !loaded && candidates.isEmpty && !pageSessions.isEmpty
         view.sessionsTitle = menuOpen ? "Sessions ▴" : (loaded ? "Sessions ▾" : nil)
         view.title = title

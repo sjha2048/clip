@@ -21,6 +21,7 @@ final class SettingsController: NSObject, NSWindowDelegate {
     private let harnessPopup = NSPopUpButton()
     private let modelPopup = NSPopUpButton()
     private let modelReasonLabel = Views.wrapping(11.5, color: .secondaryLabelColor, lines: 4)
+    private var finishSoundCheckbox: NSButton?
     private let repoRootsField = NSTextField()
     private let rootsSavedLabel = Views.label(12, weight: .medium, color: .secondaryLabelColor)
     private let harnessSavedLabel = Views.label(12, weight: .medium, color: .secondaryLabelColor)
@@ -101,6 +102,13 @@ final class SettingsController: NSObject, NSWindowDelegate {
         heading("Shortcut")
         section.addArrangedSubview(Views.row([shortcutLabel, recordButton, resetButton]))
         Views.add(shortcutStatus, to: section, width: width)
+        heading("Notifications")
+        let finishSound = NSButton(
+            checkboxWithTitle: NotificationRules.finishSoundTitle, target: self,
+            action: #selector(finishSoundChanged(_:)))
+        finishSound.state = UserDefaults.standard.bool(forKey: NotificationRules.finishSoundKey) ? .on : .off
+        finishSoundCheckbox = finishSound
+        section.addArrangedSubview(finishSound)
         heading("Chrome extension")
         if ClipVariant.isDev {
             note("The Chrome extension connects to the release Clip only. This build can't set it up or remove it.")
@@ -177,6 +185,8 @@ final class SettingsController: NSObject, NSWindowDelegate {
 
     private func refresh() {
         loadRepoRoots()
+        finishSoundCheckbox?.state =
+            UserDefaults.standard.bool(forKey: NotificationRules.finishSoundKey) ? .on : .off
         rootsSavedLabel.stringValue = ""
         if let state = modelState {
             applyModelState(state)
@@ -278,6 +288,10 @@ final class SettingsController: NSObject, NSWindowDelegate {
         harnessSavedLabel.stringValue = ""
     }
 
+    @objc private func finishSoundChanged(_ sender: NSButton) {
+        UserDefaults.standard.set(sender.state == .on, forKey: NotificationRules.finishSoundKey)
+    }
+
     private func display(shortcut: Shortcut, status: HotKeyController.Status, extensionSetUp: Bool) {
         shortcutLabel.stringValue = shortcut.display
         resetButton.isHidden = shortcut == .standard
@@ -300,11 +314,12 @@ final class SettingsController: NSObject, NSWindowDelegate {
     }
 
     /// The window's content with fixed values, for `--render-states`. Never shows the window.
-    func snapshotView() -> NSView {
+    func snapshotView(finishSound: Bool = false) -> NSView {
         let window = window ?? makeWindow()
         self.window = window
         if let state = modelState { applyModelState(state) }
         repoRootsField.stringValue = Self.defaultRepoRoots.joined(separator: ", ")
+        finishSoundCheckbox?.state = finishSound ? .on : .off
         harnessSavedLabel.stringValue = ""
         display(shortcut: .standard, status: .registered, extensionSetUp: false)
         return window.contentView!
