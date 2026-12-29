@@ -242,6 +242,21 @@ describe("the step under way", () => {
     expect(transcript.step).toBe("Replying");
   });
 
+  test("is not a call that Clip refused", () => {
+    const refusals = new Map<string, string>();
+    const transcript = new Transcript(refusals);
+    transcript.apply(start("push", "execute", { command: "git push" }));
+    expect(transcript.step).toBe("Running git push");
+    refusals.set("push", "Not run: pushes need your approval as a draft");
+    transcript.apply({ sessionUpdate: "tool_call_update", toolCallId: "push" });
+    expect(transcript.step).toBeUndefined();
+  });
+
+  test("stays on one line whatever is searched for", () => {
+    expect(turn(start("s", "search", { pattern: "foo\nbar" })).step).toBe("Searching for foo bar");
+    expect(turn(start("s", "search", { pattern: " " }, "Search the code")).step).toBe("Search the code");
+  });
+
   test("is cut to fit beside the time", () => {
     const transcript = turn(start("t", "execute", { command: `bun test ${"x".repeat(100)}` }));
     expect(transcript.step).toHaveLength(40);

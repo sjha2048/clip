@@ -114,14 +114,14 @@ export function stepLabel({ tool, path: file, command }: TurnCall, rawInput: unk
       step = name && `Moving ${name}`;
       break;
     case "search":
-      step = typeof input.pattern === "string" ? `Searching for ${input.pattern}` : undefined;
+      if (typeof input.pattern === "string" && input.pattern.trim()) step = `Searching for ${input.pattern}`;
       break;
     case "execute":
       if (command) step = `Running ${shortCommand(command, STEP_CHARS)}`;
       else if (typeof input.code === "string") step = "Running code";
       break;
   }
-  return clip(step ?? tool.title, STEP_CHARS);
+  return clip((step ?? tool.title).replace(/\s+/g, " ").trim(), STEP_CHARS);
 }
 
 /** Whether every command of the line only looks, and nothing is written anywhere. */

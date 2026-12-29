@@ -358,7 +358,8 @@ export class Transcript {
     const file = update.locations?.[0]?.path ?? input?.path;
     if (typeof file === "string") call.path = file;
     const entry = known ?? { index: this.#items.length, call };
-    const running = call.status === "pending" || call.status === "running";
+    // The agent may never say that a refused call has ended.
+    const running = call.refused === undefined && (call.status === "pending" || call.status === "running");
     if (running) this.#running.add(entry);
     else this.#running.delete(entry);
     if (!known) {
