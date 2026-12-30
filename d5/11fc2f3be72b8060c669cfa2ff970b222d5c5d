@@ -1,0 +1,72 @@
+CONTRIBUTING.md
+  h_5a0a1d6be5b4d2 9
+README.md
+  h_5a0a1d6be5b4d2 14,21
+docs/guide.md
+  h_5a0a1d6be5b4d2 27,43,49,62,72-79,223-228
+docs/index.html
+  h_5a0a1d6be5b4d2 49
+docs/install.sh
+  h_5a0a1d6be5b4d2 67
+package.json
+  h_5a0a1d6be5b4d2 10
+packages/macos/Resources/Clip.entitlements
+  h_5a0a1d6be5b4d2 7-8
+packages/macos/Resources/Info.plist
+  h_5a0a1d6be5b4d2 26,35-36
+packages/macos/Sources/ClipApp/AppDelegate.swift
+  h_5a0a1d6be5b4d2 45-52,70-73
+packages/macos/Sources/ClipApp/AppleSpeech.swift
+  h_5a0a1d6be5b4d2 1-379
+packages/macos/Sources/ClipApp/ConversationViews.swift
+  h_5a0a1d6be5b4d2 586-588,595-597,605,608,622,625-648,669,676-681,683-688,691,822-843,854-856,884-885,887-916,920-950,958-960,978,991-992,1015,1018-1023,1124-1131,1143-1144,1180-1181,1183,1201-1207
+packages/macos/Sources/ClipApp/ConversationWindow.swift
+  h_5a0a1d6be5b4d2 6,53-67,169,171,176,181,282,287-296,315-381,419,453,494,518-520,885-886,912-913,926,974,985,1002,1095-1097,1318,1397,1411,1569,1690,1694,1699-1701,1707-1708,1803,1987-1996,2037,2040-2042,2056,2062,2066-2072,2078-2089,2136-2137,2143,2154,2157,2159,2165
+packages/macos/Sources/ClipApp/HotKey.swift
+  h_5a0a1d6be5b4d2 65-106,123,126-128,130-132,134-136,138-141,144-145,147,149,152-184,203-204,208-209
+packages/macos/Sources/ClipApp/MicrophoneCapture.swift
+  h_5a0a1d6be5b4d2 1-128
+packages/macos/Sources/ClipApp/PanelViews.swift
+  h_5a0a1d6be5b4d2 39-41,43-52,60-65
+packages/macos/Sources/ClipApp/RenderStates.swift
+  h_5a0a1d6be5b4d2 59-60,72,94,1074-1121
+packages/macos/Sources/ClipApp/ShortcutCheck.swift
+  h_5a0a1d6be5b4d2 16,35,38
+packages/macos/Sources/ClipApp/SpeechTranscription.swift
+  h_5a0a1d6be5b4d2 1-60
+packages/macos/Sources/ClipApp/VoiceCoordinator.swift
+  h_5a0a1d6be5b4d2 1-602
+packages/macos/Tests/AppleSpeechTests.swift
+  h_5a0a1d6be5b4d2 1-349
+packages/macos/Tests/Check.swift
+  h_5a0a1d6be5b4d2 1-48
+packages/macos/Tests/DictationEditTests.swift
+  h_5a0a1d6be5b4d2 1-93
+packages/macos/Tests/FakeSpeech.swift
+  h_5a0a1d6be5b4d2 1-174
+packages/macos/Tests/HotKeyTests.swift
+  h_5a0a1d6be5b4d2 1-120
+packages/macos/Tests/ManualClock.swift
+  h_5a0a1d6be5b4d2 1-85
+packages/macos/Tests/VoiceCoordinatorTests.swift
+  h_5a0a1d6be5b4d2 1-605
+packages/macos/Tests/VoiceWindowTests.swift
+  h_5a0a1d6be5b4d2 1-552
+packages/macos/Tests/main.swift
+  h_5a0a1d6be5b4d2 1-16
+packages/macos/build.sh
+  h_5a0a1d6be5b4d2 37-38
+packages/macos/test.sh
+  h_5a0a1d6be5b4d2 1-20
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "d511fc2f3be72b8060c669cfa2ff970b222d5c5d",
+  "prompts": {},
+  "humans": {
+    "h_5a0a1d6be5b4d2": {
+      "author": "sjha2048 <sjha200000@gmail.com>"
+    }
+  }
+}
