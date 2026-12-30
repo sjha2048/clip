@@ -34,8 +34,8 @@ if $dev; then
 fi
 cp Resources/AppIcon.icns "$staging/Contents/Resources/AppIcon.icns"
 
-/usr/bin/swiftc -O -swift-version 6 -target arm64-apple-macosx14.0 \
-  -framework AppKit -framework Carbon -framework UserNotifications \
+/usr/bin/swiftc -O -swift-version 6 -target arm64-apple-macosx26.0 \
+  -framework AppKit -framework AVFAudio -framework Carbon -framework Speech -framework UserNotifications \
   -o "$staging/Contents/MacOS/Clip" \
   Sources/ClipApp/*.swift
 

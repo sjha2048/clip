@@ -13,6 +13,7 @@ final class ShortcutCheck: NSObject {
 
     private let hotKey: HotKeyController
     private let keysLine = Views.wrapping(12, color: .labelColor, lines: 2)
+    private let holdNote = Views.wrapping(11.5, color: .secondaryLabelColor, lines: 2)
     private let hint = Views.wrapping(11.5, color: .secondaryLabelColor, lines: 4)
     private let doubleLine = Views.wrapping(12, color: .labelColor, lines: 2)
     private let doubleNote = Views.wrapping(11.5, color: .secondaryLabelColor, lines: 3)
@@ -31,9 +32,10 @@ final class ShortcutCheck: NSObject {
         toggle = NSButton(
             checkboxWithTitle: "Also open with a double tap of Shift", target: self, action: #selector(toggled))
         toggle.font = .systemFont(ofSize: 12)
+        holdNote.stringValue = "Tap to show or hide Clip. Hold to talk."
         doubleNote.stringValue = "Use the same Shift both times. It does nothing right after typing or clicking, "
             + "or while a JetBrains IDE is in front."
-        for line in [keysLine, hint] { Views.add(line, to: view, width: width) }
+        for line in [keysLine, holdNote, hint] { Views.add(line, to: view, width: width) }
         view.addArrangedSubview(toggle)
         for line in [doubleLine, doubleNote] { Views.add(line, to: view, width: width) }
         view.setCustomSpacing(10, after: hint)

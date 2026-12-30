@@ -7,6 +7,7 @@
   "scripts": {
     "typecheck": "bun run --filter '*' typecheck",
     "test": "bun test packages/daemon packages/extension/test",
+    "test:mac": "bash packages/macos/test.sh",
     "build:ext": "bun run --filter @clip/extension build",
     "zip:ext": "bun run --filter @clip/extension zip",
     "zip:ext:cws": "bun run --filter @clip/extension zip:cws",

@@ -56,6 +56,8 @@ struct RenderStates {
         "09-approval-long", "10-question", "15-list-pull-request", "18-menu", "20-show-all-open",
         "21-read-only", "26-decision", "29-draft-long", "31-pinned", "33-waiting-elsewhere-list",
         "33-read-partial-open", "35-folder-picker", "31-suggestions-new-page", "32-suggestions-under-sessions",
+        "40-voice-hint", "41-voice-getting-ready", "42-voice-listening-empty", "43-voice-listening-mid-draft",
+        "44-voice-listening-selection", "45-voice-finishing", "46-voice-download", "47-voice-denied",
     ]
 
     func run() {
@@ -67,7 +69,7 @@ struct RenderStates {
             exit(1)
         }
         let scenes = Self.windowScenes() + Self.listScenes() + Self.returnScenes() + Self.pageScenes()
-            + Self.suggestionScenes()
+            + Self.suggestionScenes() + Self.voiceScenes()
         func render(_ selected: [(String, (WindowScene) -> Void)], suffix: String) {
             for (name, fill) in selected {
                 let daemon = Recorder()
@@ -89,7 +91,7 @@ struct RenderStates {
         Theme.setAppearance(.system, persist: false)
         for appearance in [("light", NSAppearance.Name.aqua), ("dark", NSAppearance.Name.darkAqua)] {
             NSApp.appearance = NSAppearance(named: appearance.1)
-            let hotKey = HotKeyController {}
+            let hotKey = HotKeyController(onTap: {}, onPress: {}, onRelease: {})
             let settings = SettingsController(hotKey: hotKey)
             settings.updateModelState(Self.modelStateFixture())
             for (tab, name) in ["general", "browser", "side-panel"].enumerated() {
@@ -1066,6 +1068,54 @@ struct RenderStates {
                 })
                 scene.controller.view.sessions.onShowAll()
             }),
+        ]
+    }
+
+    /// The window as it looks at each step of a hold. `draft` is what was typed before and `marked` the part of
+    /// it that is selected; the `heard` words replace that part, or with nothing selected go after `before`.
+    private static func voiceScenes() -> [(String, (WindowScene) -> Void)] {
+        func scene(
+            _ phase: VoicePhase, draft: String = "", heard: String? = nil, after before: String? = nil,
+            replacing marked: String? = nil, message: VoiceMessage? = nil
+        ) -> (WindowScene) -> Void {
+            { window in
+                window.bind()
+                var fixture = ConversationController.VoiceFixture(phase: phase, message: message)
+                if !draft.isEmpty { window.type(draft) }
+                let text = draft as NSString
+                let range = marked.map { text.range(of: $0) } ?? NSRange(
+                    location: before.map { NSMaxRange(text.range(of: $0)) } ?? text.length, length: 0)
+                window.controller.view.promptView.setSelectedRange(range)
+                if let heard {
+                    let edit = DictationEdit.place(heard, anchor: range, in: draft, now: draft, selection: range)
+                    let lead = edit.text.hasPrefix(" ") ? 1 : 0
+                    fixture.preview = (
+                        text.replacingCharacters(in: edit.range, with: edit.text),
+                        NSRange(location: edit.range.location + lead, length: (heard as NSString).length))
+                }
+                window.controller.fixtureVoice = fixture
+                window.controller.voiceChanged()
+            }
+        }
+        let draft = "Fix the Tab bug in the picker and keep Shift-Tab going back."
+        return [
+            ("40-voice-hint", scene(.idle)),
+            ("41-voice-getting-ready", scene(.preparing(nil))),
+            ("42-voice-listening-empty", scene(.listening(""))),
+            ("43-voice-listening-mid-draft", scene(
+                .listening("without saving the harness"), draft: draft, heard: "without saving the harness",
+                after: "in the picker")),
+            ("44-voice-listening-selection", scene(
+                .listening("leave Escape as it is"), draft: draft, heard: "leave Escape as it is",
+                replacing: "keep Shift-Tab going back")),
+            ("45-voice-finishing", scene(
+                .finishing("Then run the picker tests and tell me what failed"),
+                heard: "Then run the picker tests and tell me what failed")),
+            ("46-voice-download", scene(.preparing(.downloadingModel(0.4)))),
+            ("47-voice-denied", scene(
+                .idle, message: VoiceMessage(
+                    text: VoiceWording.problem(.microphoneDenied), isError: true,
+                    link: VoiceWording.link(.microphoneDenied)))),
         ]
     }
 

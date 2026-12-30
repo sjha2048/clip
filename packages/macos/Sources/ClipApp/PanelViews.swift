@@ -36,12 +36,31 @@ final class ClipPanel: NSPanel {
 
     override func cancelOperation(_ sender: Any?) { onEscape() }
 
+    /// Keys that went down while this window had the keyboard.
+    private var keysDown: Set<UInt16> = []
+
     override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown {
+            if !event.isARepeat {
+                keysDown.insert(event.keyCode)
+            } else if !keysDown.contains(event.keyCode) {
+                // The shortcut's key, still held after ⌥ went up, repeats here without ever going down.
+                return
+            }
+        } else if event.type == .keyUp {
+            keysDown.remove(event.keyCode)
+        }
         if event.type == .keyDown, event.keyCode == 53, (firstResponder as? NSTextView)?.hasMarkedText() != true {
             onEscape()
             return
         }
         super.sendEvent(event)
+    }
+
+    /// A key let go elsewhere is never reported here.
+    override func resignKey() {
+        keysDown = []
+        super.resignKey()
     }
 
     /// An accessory app has no Edit menu, so route window and editing keys here.

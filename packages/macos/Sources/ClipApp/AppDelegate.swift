@@ -42,7 +42,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             })
         self.daemon = daemon
 
-        let window = ConversationController(daemon: daemon)
+        let voice = VoiceCoordinator(
+            provider: AppleSpeechProvider(), isShortcutHeld: { [weak self] in self?.hotKey?.isHeld == true })
+        let window = ConversationController(daemon: daemon, voice: voice)
+        window.shortcutName = { [weak self] in
+            guard let hotKey = self?.hotKey else { return "" }
+            if case .failed = hotKey.status { return "" }
+            return hotKey.shortcut.display
+        }
         window.onStop = { [weak self] id in self?.monitor.userStopped(id) }
         window.onViewed = { [weak self] id in self?.monitor.viewed(id) }
         window.onBackgroundFailure = { [weak self] message, taskId in
@@ -60,7 +67,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         monitor.onChange = { [weak self] conversations in self?.menuBar?.update(conversations) }
         monitor.onFinishedChange = { [weak self] count in self?.menuBar?.setFinishedUnseen(count) }
 
-        let hotKey = HotKeyController { [weak self] in self?.window.toggle() }
+        let hotKey = HotKeyController(
+            onTap: { [weak self] in self?.window.toggle() },
+            onPress: { [weak voice] in voice?.pressed() },
+            onRelease: { [weak voice] in voice?.released() })
         hotKey.register(hotKey.shortcut)
         hotKey.setDoubleShift(hotKey.doubleShift)
         self.hotKey = hotKey

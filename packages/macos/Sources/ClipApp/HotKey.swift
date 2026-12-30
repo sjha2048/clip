@@ -62,6 +62,48 @@ enum Summon {
     case shortcut, doubleShift
 }
 
+/// One press of the shortcut from key down to key up. Carbon reports "released" only when the letter
+/// goes up, and sometimes not at all, so what the keyboard reads counts too.
+struct ShortcutPress {
+    struct Keyboard {
+        /// All of the shortcut's modifiers.
+        var modifiersDown: Bool
+        var keyDown: Bool
+    }
+
+    private(set) var isDown = false
+    private var isUsedUp = false
+    /// The letter has read as down at least once. Until then "up" may only mean that macOS won't say.
+    private var keyWasRead = false
+
+    /// Key down. False for a repeat of a press that is still down.
+    mutating func press() -> Bool {
+        guard !isDown else { return false }
+        isDown = true
+        isUsedUp = false
+        keyWasRead = false
+        return true
+    }
+
+    /// The press answered something else: its release is not reported.
+    mutating func useUp() {
+        isUsedUp = true
+    }
+
+    /// Key up, however that was learned. True when it is to be reported, which happens once a press.
+    mutating func release() -> Bool {
+        guard isDown else { return false }
+        isDown = false
+        return !isUsedUp
+    }
+
+    mutating func isHeld(_ keyboard: Keyboard) -> Bool {
+        guard isDown else { return false }
+        if keyboard.keyDown { keyWasRead = true }
+        return keyboard.modifiersDown && (keyboard.keyDown || !keyWasRead)
+    }
+}
+
 /// The ways to open the window: the shortcut, and a double Shift if the user turned that on.
 @MainActor
 final class HotKeyController {
@@ -78,24 +120,68 @@ final class HotKeyController {
     private(set) var doubleShift = UserDefaults.standard.bool(forKey: HotKeyController.doubleShiftKey)
     /// Offered every press first, for a "press it now" check: true uses it up.
     var intercept: ((Summon) -> Bool)?
-    private lazy var doubleTap = DoubleShiftMonitor { [weak self] in self?.summoned(.doubleShift) }
+    private lazy var doubleTap = DoubleShiftMonitor { [weak self] in self?.doubleShifted() }
     private var hotKey: EventHotKeyRef?
     private var handler: EventHandlerRef?
+    private var press = ShortcutPress()
+    private var polling: Task<Void, Never>?
+    private let onTap: () -> Void
     private let onPress: () -> Void
+    private let onRelease: () -> Void
+    /// What the keyboard reads now. Tests replace it.
+    lazy var keyboard: () -> ShortcutPress.Keyboard = { [unowned self] in self.physicalKeyboard() }
 
-    init(onPress: @escaping () -> Void) {
+    /// `onTap` is the double Shift; `onPress` and `onRelease` are the shortcut going down and up.
+    init(onTap: @escaping () -> Void, onPress: @escaping () -> Void, onRelease: @escaping () -> Void) {
+        self.onTap = onTap
         self.onPress = onPress
-        var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        self.onRelease = onRelease
+        let specs = [kEventHotKeyPressed, kEventHotKeyReleased].map {
+            EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32($0))
+        }
         InstallEventHandler(
             GetApplicationEventTarget(),
-            { _, _, userData in
-                guard let userData else { return OSStatus(eventNotHandledErr) }
+            { _, event, userData in
+                guard let event, let userData else { return OSStatus(eventNotHandledErr) }
                 let controller = Unmanaged<HotKeyController>.fromOpaque(userData).takeUnretainedValue()
+                let isDown = GetEventKind(event) == UInt32(kEventHotKeyPressed)
                 // Carbon delivers application-target events on the main thread.
-                MainActor.assumeIsolated { controller.summoned(.shortcut) }
+                MainActor.assumeIsolated { if isDown { controller.keyDown() } else { controller.keyUp() } }
                 return noErr
             },
-            1, &spec, Unmanaged.passUnretained(self).toOpaque(), &handler)
+            specs.count, specs, Unmanaged.passUnretained(self).toOpaque(), &handler)
+    }
+
+    /// Whether the shortcut is physically held, whether or not its release has arrived.
+    var isHeld: Bool { press.isHeld(keyboard()) }
+
+    func keyDown() {
+        guard press.press() else { return }
+        if intercept?(.shortcut) == true { press.useUp() } else { onPress() }
+        // A release that got lost, or a modifier let go first, sends no event.
+        polling = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(30))
+                guard let self, !Task.isCancelled else { return }
+                if !self.isHeld { return self.keyUp() }
+            }
+        }
+    }
+
+    func keyUp() {
+        polling?.cancel()
+        if press.release() { onRelease() }
+    }
+
+    private func physicalKeyboard() -> ShortcutPress.Keyboard {
+        var needed: CGEventFlags = []
+        if shortcut.modifiers & UInt32(controlKey) != 0 { needed.insert(.maskControl) }
+        if shortcut.modifiers & UInt32(optionKey) != 0 { needed.insert(.maskAlternate) }
+        if shortcut.modifiers & UInt32(shiftKey) != 0 { needed.insert(.maskShift) }
+        if shortcut.modifiers & UInt32(cmdKey) != 0 { needed.insert(.maskCommand) }
+        return ShortcutPress.Keyboard(
+            modifiersDown: CGEventSource.flagsState(.combinedSessionState).contains(needed),
+            keyDown: CGEventSource.keyState(.combinedSessionState, key: CGKeyCode(shortcut.keyCode)))
     }
 
     func register(_ newShortcut: Shortcut) {
@@ -114,11 +200,13 @@ final class HotKeyController {
         if on { doubleTap.start() } else { doubleTap.stop() }
     }
 
-    private func summoned(_ way: Summon) {
-        if intercept?(way) != true { onPress() }
+    private func doubleShifted() {
+        if intercept?(.doubleShift) != true { onTap() }
     }
 
     func unregister() {
+        // The old keys' release would never arrive.
+        keyUp()
         if let hotKey { UnregisterEventHotKey(hotKey) }
         hotKey = nil
     }

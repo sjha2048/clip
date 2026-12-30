@@ -11,14 +11,14 @@
   <a href="https://github.com/sjha2048/clip/releases"><img src="https://img.shields.io/github/v/release/sjha2048/clip?style=flat&colorA=222222&colorB=CB3837" alt="Release" /></a>
   <a href="https://github.com/sjha2048/clip/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/sjha2048/clip/ci.yml?branch=main&style=flat&colorA=222222" alt="CI" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/sjha2048/clip?style=flat&colorA=222222&colorB=58A6FF" alt="License" /></a>
-  <img src="https://img.shields.io/badge/macOS-14%2B-555555?style=flat&colorA=222222&logo=apple&logoColor=white" alt="macOS 14+" />
+  <img src="https://img.shields.io/badge/macOS-26%2B-555555?style=flat&colorA=222222&logo=apple&logoColor=white" alt="macOS 26+" />
 </p>
 
 Press **⌥Space** on a pull request, Jira ticket, Notion doc, Slack thread or any page, and ask. Hide the window while the agent works. The session stays with the page.
 
 ## Install
 
-Apple Silicon, macOS 14 or later, with [`omp`](https://omp.sh) installed and logged in:
+Apple Silicon, macOS 26 or later, with [`omp`](https://omp.sh) installed and logged in:
 
 ```sh
 curl -fsSL https://useclip.straystream.com/install.sh | bash

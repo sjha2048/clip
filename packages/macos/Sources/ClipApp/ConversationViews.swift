@@ -583,17 +583,18 @@ final class FlippedView: NSView {
     override var isFlipped: Bool { true }
 }
 
-/// The line about what changed on the page: a link when there is somewhere to go, else plain text.
-final class ChangeLine: NSTextField {
+/// A line that is a link when there is somewhere to go, else plain text. As it is, the line about what
+/// changed on the page.
+class LinkLine: NSTextField {
     private var url: URL?
 
     func show(_ line: String?, url: URL?) {
         self.url = line == nil ? nil : url
         stringValue = line.map { self.url == nil ? $0 : "\($0)  ↗" } ?? ""
         toolTip = line
-        // The line itself, not its cell, so that VoiceOver can press it.
-        cell?.setAccessibilityElement(false)
-        setAccessibilityElement(true)
+        // A link is the line itself, not its cell, so that VoiceOver can press it.
+        cell?.setAccessibilityElement(self.url == nil)
+        setAccessibilityElement(self.url != nil)
         setAccessibilityRole(self.url == nil ? .staticText : .link)
         setAccessibilityLabel(line)
         restyle()
@@ -601,9 +602,10 @@ final class ChangeLine: NSTextField {
     }
 
     var color: NSColor { url == nil ? Theme.dim : Theme.link }
+    var lineFont: NSFont { Theme.code }
 
     func restyle() {
-        font = Theme.code
+        font = lineFont
         textColor = color
     }
 
@@ -617,11 +619,33 @@ final class ChangeLine: NSTextField {
     }
 
     override func resetCursorRects() {
-        if url != nil { addCursorRect(bounds, cursor: .pointingHand) }
+        if url != nil { addCursorRect(bounds, cursor: .pointingHand) } else { super.resetCursorRects() }
     }
 
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-    override var mouseDownCanMoveWindow: Bool { url == nil }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        url != nil || super.acceptsFirstMouse(for: event)
+    }
+
+    override var mouseDownCanMoveWindow: Bool { url == nil && super.mouseDownCanMoveWindow }
+}
+
+/// What went wrong, or could not be done. It wraps, and keeps its own colour when it is a link.
+private final class NoticeLine: LinkLine {
+    var isError = false
+    override var color: NSColor { isError ? Theme.red : Theme.dim }
+    override var lineFont: NSFont { Theme.small }
+
+    override func show(_ line: String?, url: URL?) {
+        // A wrapping label can be selected, which would take the click from a link.
+        isSelectable = url == nil
+        super.show(line, url: url)
+    }
+}
+
+/// The prompt with the live words in it. Only looked at: clicks, the keyboard and VoiceOver go to the prompt.
+private final class PreviewScrollView: NSScrollView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func accessibilityChildren() -> [Any]? { [] }
 }
 
 /// The window's content.
@@ -642,17 +666,29 @@ final class ConversationContentView: NSView {
     let sessions = SessionListView()
     let suggestions = SuggestionsView()
     let promptView = PromptTextView(frame: NSRect(x: 0, y: 0, width: 620, height: 18))
-    private let change = ChangeLine(labelWithString: "")
+    private let change = LinkLine(labelWithString: "")
     private let reason = label(Theme.small, Theme.dim, lines: 3)
     private var newSessionButton: OptionButton!
     private var sessionsButton: NSButton!
     private var pinButton: PinButton!
     private let waiting = label(Theme.code, Theme.yellow)
     private let promptScroll = NSScrollView()
+    /// The draft with the words still being heard, drawn over the prompt, which keeps only what was typed.
+    private let previewScroll = PreviewScrollView()
+    private let previewView = NSTextView(frame: NSRect(x: 0, y: 0, width: 620, height: 18))
+    private var preview: (text: String, words: NSRange)?
+    /// Where the preview was scrolled to, until the prompt takes it over.
+    private var previewOrigin: NSPoint?
     private let chevron = label(Theme.body, Theme.dim)
+    /// Takes the chevron's place while voice is active.
+    private let microphone = NSImageView()
+    private var microphoneSymbol: String?
+    /// The footer's hints, and one that goes before them when there is room.
+    private var hintText = ""
+    private var hintLead = ""
     private let titleLabel = label(Theme.font(13, .semibold), Theme.text)
     private let held = label(Theme.small, Theme.dim, lines: 3)
-    private let notice = label(Theme.small, Theme.dim, lines: 4)
+    private let notice = NoticeLine(wrappingLabelWithString: "")
     private let status = label(Theme.small, Theme.dim)
     private let hints = label(Theme.small, Theme.dim)
     private let cardScroll = NSScrollView()
@@ -660,7 +696,6 @@ final class ConversationContentView: NSView {
     private var lights: [TrafficLight] = []
     private(set) var cards: [CardView] = []
     private var dividers: [CGFloat] = []
-    private var noticeIsError = false
     /// `draftShare` of the height the window has, or will grow to at most.
     var draftLimit: CGFloat = 240
 
@@ -782,18 +817,30 @@ final class ConversationContentView: NSView {
         promptView.allowsUndo = true
         promptView.isAutomaticQuoteSubstitutionEnabled = false
         promptView.isAutomaticDashSubstitutionEnabled = false
-        promptView.textContainerInset = .zero
-        promptView.textContainer?.lineFragmentPadding = 0
-        promptView.isVerticallyResizable = true
-        promptView.autoresizingMask = .width
-        promptView.textContainer?.widthTracksTextView = true
         promptView.setAccessibilityLabel("Prompt")
         promptView.setAccessibilityPlaceholderValue(promptView.placeholder)
-        promptScroll.documentView = promptView
-        promptScroll.drawsBackground = false
-        promptScroll.hasVerticalScroller = true
-        promptScroll.autohidesScrollers = true
-        promptScroll.scrollerStyle = .overlay
+        previewView.isEditable = false
+        previewView.isSelectable = false
+        // The prompt is measured with TextKit 1, so the preview is laid out by it too.
+        _ = previewView.layoutManager
+        previewView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude)
+        previewScroll.isHidden = true
+        previewScroll.setAccessibilityHidden(true)
+        microphone.isHidden = true
+        // Both lay text out alike, so that words do not move when they land.
+        for (scroll, text) in [(promptScroll, promptView), (previewScroll, previewView)] {
+            text.drawsBackground = false
+            text.textContainerInset = .zero
+            text.textContainer?.lineFragmentPadding = 0
+            text.isVerticallyResizable = true
+            text.autoresizingMask = .width
+            text.textContainer?.widthTracksTextView = true
+            scroll.documentView = text
+            scroll.drawsBackground = false
+            scroll.hasVerticalScroller = true
+            scroll.autohidesScrollers = true
+            scroll.scrollerStyle = .overlay
+        }
 
         cardScroll.documentView = cardList
         cardScroll.drawsBackground = false
@@ -804,8 +851,9 @@ final class ConversationContentView: NSView {
         transcript.isHidden = true
         transcript.onScroll = { [weak self] in self?.needsDisplay = true }
         let views: [NSView] = [
-            transcript, pageBar, cardScroll, waiting, change, held, notice, chevron, promptScroll, reason,
-            newSessionButton, sessions, suggestions, status, hints, titleLabel, sessionsButton, pinButton,
+            transcript, pageBar, cardScroll, waiting, change, held, notice, chevron, microphone, promptScroll,
+            previewScroll, reason, newSessionButton, sessions, suggestions, status, hints, titleLabel,
+            sessionsButton, pinButton,
         ]
         (views + lights).forEach(addSubview)
     }
@@ -833,12 +881,71 @@ final class ConversationContentView: NSView {
         onAppearanceChange()
     }
 
-    func setStatus(_ left: String, hints right: String) {
+    /// `lead` goes before the hints only where the whole footer still fits.
+    func setStatus(_ left: String, hints right: String, lead: String? = nil) {
         status.stringValue = left
-        // Only the hints' width moves anything; the time of a running turn changes every second.
-        guard hints.stringValue != right else { return }
-        hints.stringValue = right
+        // Only the hints' width moves anything, unless a lead has to fit beside the status; the time
+        // of a running turn changes every second.
+        let lead = lead ?? ""
+        guard hintText != right || hintLead != lead || !lead.isEmpty else { return }
+        hintText = right
+        hintLead = lead
         needsLayout = true
+    }
+
+    /// The microphone, and the draft with the words heard so far; `preview` nil shows the prompt itself.
+    func showVoice(_ phase: VoicePhase, preview new: (text: String, words: NSRange)?) {
+        let symbol: String? = switch phase {
+        case .idle: nil
+        case .preparing: "mic"
+        case .listening: "mic.fill"
+        case .finishing: "ellipsis"
+        }
+        if symbol != microphoneSymbol {
+            microphoneSymbol = symbol
+            if case .preparing = phase { previewOrigin = nil }
+            styleMicrophone()
+            // A download's percentage is at the end, and must survive a narrow window.
+            status.lineBreakMode = symbol == nil ? .byTruncatingTail : .byTruncatingMiddle
+            needsLayout = true
+        }
+        guard new?.text != preview?.text || new?.words != preview?.words else { return }
+        preview = new
+        stylePreview()
+        // Not hidden, which would take the keyboard away from the prompt.
+        promptScroll.alphaValue = new == nil ? 1 : 0
+        needsLayout = true
+    }
+
+    /// Starts the prompt where the preview stood, so that the words do not jump as they land.
+    func scrollPromptAsPreview() {
+        guard let origin = previewOrigin else { return }
+        previewOrigin = nil
+        promptScroll.contentView.scroll(to: origin)
+        promptScroll.reflectScrolledClipView(promptScroll.contentView)
+    }
+
+    private func styleMicrophone() {
+        guard let microphoneSymbol else { return }
+        let (description, color) = switch microphoneSymbol {
+        case "mic.fill": ("Listening", Theme.green)
+        case "ellipsis": ("Adding your words", Theme.dim)
+        default: ("Getting ready to listen", Theme.dim)
+        }
+        microphone.image = NSImage(systemSymbolName: microphoneSymbol, accessibilityDescription: description)?
+            .withSymbolConfiguration(.init(pointSize: Theme.body.pointSize, weight: .regular))
+        microphone.contentTintColor = color
+        microphone.setAccessibilityLabel(description)
+    }
+
+    private func stylePreview() {
+        guard let preview, let storage = previewView.textStorage else { return }
+        let text = NSMutableAttributedString(
+            string: preview.text, attributes: [.font: Theme.body, .foregroundColor: Theme.text])
+        // Underlined as well as dim, so that live words stand out without colour.
+        text.addAttributes(
+            [.foregroundColor: Theme.dim, .underlineStyle: NSUnderlineStyle.single.rawValue], range: preview.words)
+        storage.setAttributedString(text)
     }
 
     /// The message waiting for the turn to end.
@@ -848,11 +955,9 @@ final class ConversationContentView: NSView {
         needsLayout = true
     }
 
-    func setNotice(_ text: String?, isError: Bool) {
-        notice.stringValue = text ?? ""
-        noticeIsError = isError
-        notice.textColor = isError ? Theme.red : Theme.dim
-        notice.toolTip = text
+    func setNotice(_ text: String?, isError: Bool, link: URL? = nil) {
+        notice.isError = isError
+        notice.show(text, url: link)
         needsLayout = true
     }
 
@@ -870,8 +975,7 @@ final class ConversationContentView: NSView {
         titleLabel.textColor = Theme.text
         held.font = Theme.small
         held.textColor = Theme.dim
-        notice.font = Theme.small
-        notice.textColor = noticeIsError ? Theme.red : Theme.dim
+        notice.restyle()
         status.font = Theme.small
         status.textColor = Theme.dim
         hints.font = Theme.small
@@ -884,6 +988,8 @@ final class ConversationContentView: NSView {
         promptView.font = Theme.body
         promptView.textColor = Theme.text
         promptView.insertionPointColor = Theme.text
+        stylePreview()
+        styleMicrophone()
         pageBar.restyle()
         sessions.restyle()
         suggestions.restyle()
@@ -906,11 +1012,15 @@ final class ConversationContentView: NSView {
         ceil(promptView.layoutManager!.defaultLineHeight(for: Theme.body))
     }
 
+    /// Of the preview while it covers the prompt, else of the prompt.
     private func textHeight(width: CGFloat) -> CGFloat {
         let textWidth = width - Self.margin * 3
-        if promptView.frame.width != textWidth { promptView.setFrameSize(NSSize(width: textWidth, height: promptView.frame.height)) }
-        let manager = promptView.layoutManager!
-        let container = promptView.textContainer!
+        let shown: NSTextView = preview == nil ? promptView : previewView
+        for text in [promptView, shown] where text.frame.width != textWidth {
+            text.setFrameSize(NSSize(width: textWidth, height: text.frame.height))
+        }
+        let manager = shown.layoutManager!
+        let container = shown.textContainer!
         manager.ensureLayout(for: container)
         return min(max(ceil(manager.usedRect(for: container).height), lineHeight), lineHeight * Self.maxPromptLines)
     }
@@ -1011,6 +1121,14 @@ final class ConversationContentView: NSView {
         let footerY = bounds.height - Self.footerHeight
         let footerLine = Theme.scaled(16)
         let footerTextY = footerY + Theme.scaled(14)
+        var shownHints = hintText
+        if !hintLead.isEmpty {
+            let full = hintLead + hintText
+            let needed = ceil((full as NSString).size(withAttributes: [.font: Theme.small]).width)
+                + ceil(status.attributedStringValue.size().width) + Theme.scaled(6) + Theme.scaled(8) + 4
+            if needed <= inner { shownHints = full }
+        }
+        if hints.stringValue != shownHints { hints.stringValue = shownHints }
         let hintsWidth = min(ceil(hints.attributedStringValue.size().width) + Theme.scaled(6), inner)
         hints.frame = NSRect(
             x: width - Self.margin - hintsWidth + Theme.scaled(2), y: footerTextY, width: hintsWidth,
@@ -1022,7 +1140,8 @@ final class ConversationContentView: NSView {
         sessions.isHidden = !(showsMenu || showsList)
         suggestions.isHidden = showsMenu || !showsSuggestions
         for view: NSView in [
-            pageBar, waiting, change, held, notice, chevron, promptScroll, reason, newSessionButton, cardScroll,
+            pageBar, waiting, change, held, notice, chevron, microphone, promptScroll, previewScroll, reason,
+            newSessionButton, cardScroll,
         ] {
             view.isHidden = showsMenu
         }
@@ -1058,8 +1177,10 @@ final class ConversationContentView: NSView {
         suggestions.isHidden = showsMenu || !showsSuggestions || suggestionsHeight == 0
 
         let readOnly = readOnlyReason != nil
-        chevron.isHidden = readOnly
+        chevron.isHidden = readOnly || microphoneSymbol != nil
+        microphone.isHidden = readOnly || microphoneSymbol == nil
         promptScroll.isHidden = readOnly
+        previewScroll.isHidden = readOnly || preview == nil
         reason.isHidden = !readOnly
         newSessionButton.isHidden = !readOnly
         if readOnly {
@@ -1077,6 +1198,13 @@ final class ConversationContentView: NSView {
                 height: lineHeight + Theme.scaled(2))
             promptScroll.frame = NSRect(
                 x: Theme.scaled(40), y: textY, width: width - Theme.scaled(60), height: textHeight)
+            microphone.frame = chevron.frame
+            previewScroll.frame = promptScroll.frame
+            if let preview, preview.words.length > 0 {
+                previewView.sizeToFit()
+                previewView.scrollRangeToVisible(NSRange(location: NSMaxRange(preview.words) - 1, length: 1))
+                previewOrigin = previewScroll.contentView.bounds.origin
+            }
         }
 
         var bottom = promptY

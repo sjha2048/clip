@@ -23,7 +23,7 @@
 	<key>CFBundleVersion</key>
 	<string>2</string>
 	<key>LSMinimumSystemVersion</key>
-	<string>14.0</string>
+	<string>26.0</string>
 	<key>LSUIElement</key>
 	<true/>
 	<key>NSHighResolutionCapable</key>
@@ -32,5 +32,7 @@
 	<string>NSApplication</string>
 	<key>NSAppleEventsUsageDescription</key>
 	<string>Clip reads the URL and title of the active browser tab when you open the panel.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Clip listens only while you hold the shortcut. What you say is turned into text on this Mac, and the sound is not kept.</string>
 </dict>
 </plist>

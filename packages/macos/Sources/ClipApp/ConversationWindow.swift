@@ -3,7 +3,7 @@
 import AppKit
 
 @MainActor
-final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelegate {
+final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelegate, VoiceHost {
     private static let baseWidth: CGFloat = 680
     private static let draftFile = ClipPaths.stateDir.appendingPathComponent("drafts.json")
     /// Key codes of 1…9, which are the same keys on every layout.
@@ -50,6 +50,21 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
     var fixtureSource: (appName: String, capture: Capture?)?
     /// The clock the list's ages are told by.
     var now: () -> Date = Date.init
+    /// Hold-to-talk; nil where nothing can be heard (the benchmark).
+    private let voice: VoiceCoordinator?
+    /// The shortcut as the footer names it; empty while it can't be held.
+    var shortcutName: () -> String = { "⌥Space" }
+
+    /// Stands in for the coordinator in `--render-states`, where nothing runs to reach these states.
+    struct VoiceFixture {
+        var phase: VoicePhase = .idle
+        var preview: (text: String, words: NSRange)?
+        var message: VoiceMessage?
+    }
+    var fixtureVoice: VoiceFixture?
+    /// The words of a hold are going into the prompt.
+    private var isPlacingWords = false
+    private var wasAskingForAccess = false
     var onBackgroundFailure: (_ message: String, _ taskId: String) -> Void = { _, _ in }
     /// The window was hidden while a session was running.
     var onHideWhileRunning: () -> Void = {}
@@ -151,16 +166,19 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
 
     private var textView: PromptTextView { view.promptView }
 
-    init(daemon: DaemonSending, draftStore: DraftStore? = nil) {
+    init(daemon: DaemonSending, draftStore: DraftStore? = nil, voice: VoiceCoordinator? = nil) {
         self.daemon = daemon
+        self.voice = voice
         self.draftStore = draftStore ?? DraftStore(fileURL: Self.draftFile)
         self.drafts = self.draftStore.load()
         page = PageModel(daemon: daemon)
         super.init()
+        voice?.host = self
         panel.contentView = view
         panel.delegate = self
         panel.onEscape = { [weak self] in
             guard let self else { return }
+            if self.voice?.escape() == true { return }
             if self.page.isPicking {
                 self.closePicker()
             } else if self.menuOpen {
@@ -261,8 +279,19 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
             forName: NSApplication.willTerminateNotification, object: nil, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
+                self?.cancelVoice()
                 self?.stashDraft()
                 self?.draftStore.flush()
+            }
+        }
+        // Nobody is there to hear the microphone close later.
+        for name in [
+            NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification,
+            NSWorkspace.sessionDidResignActiveNotification,
+        ] {
+            NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) {
+                [weak self] _ in
+                MainActor.assumeIsolated { self?.cancelVoice() }
             }
         }
     }
@@ -281,6 +310,73 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         renderedScale = scale
         view.restyle()
         render()
+    }
+
+    // MARK: - Voice
+
+    var isWindowVisible: Bool { isShown }
+
+    var dictationTarget: String { current.id }
+
+    var promptText: String { textView.string }
+
+    var promptSelection: NSRange { textView.selectedRange() }
+
+    func prepareForDictation() -> String? {
+        if page.isPicking { closePicker() }
+        if menuOpen { closeMenu() }
+        if !offscreen, !panel.isKeyWindow { panel.makeKeyAndOrderFront(nil) }
+        focusInput()
+        if let readOnly { return "\(readOnly) ⌘N starts a new session." }
+        if current.queued { return "Your message is still waiting to be sent." }
+        return nil
+    }
+
+    func replaceInPrompt(_ range: NSRange, with text: String) {
+        // The prompt shows itself again before the words land in it.
+        renderVoice()
+        // The session may have turned read-only during the hold; what was said is kept all the same.
+        isPlacingWords = true
+        defer { isPlacingWords = false }
+        textView.breakUndoCoalescing()
+        textView.insertText(text, replacementRange: range)
+        textView.breakUndoCoalescing()
+        textView.setSelectedRange(NSRange(location: range.location + (text as NSString).length, length: 0))
+        view.layoutSubtreeIfNeeded()
+        view.scrollPromptAsPreview()
+        textView.scrollRangeToVisible(textView.selectedRange())
+    }
+
+    func voiceChanged() {
+        let asking = voice?.isAskingForAccess == true
+        // The system's permission panel had the keyboard.
+        if wasAskingForAccess, !asking, !offscreen, panel.isVisible {
+            panel.makeKeyAndOrderFront(nil)
+            focusInput()
+        }
+        wasAskingForAccess = asking
+        renderVoice()
+        renderNotice()
+        renderStatus()
+        resize()
+    }
+
+    func announce(voice text: String) {
+        post(text, priority: .high)
+    }
+
+    private var voicePhase: VoicePhase { fixtureVoice?.phase ?? voice?.phase ?? .idle }
+
+    /// The microphone and the live words in the prompt's place.
+    private func renderVoice() {
+        view.showVoice(voicePhase, preview: fixtureVoice?.preview ?? voice?.preview)
+    }
+
+    /// The prompt is about to belong to something else, or to nobody: nothing heard is added to it.
+    private func cancelVoice() {
+        wasAskingForAccess = false
+        voice?.cancel()
+        voice?.dismissMessage()
     }
 
     // MARK: - Summon / Dismiss
@@ -320,6 +416,7 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
     }
 
     private func begin(_ invocation: Invocation) {
+        cancelVoice()
         if isShown { remember() }
         stashDraft()
         detach()
@@ -353,6 +450,7 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
 
     /// Opens one conversation, from a notification or the menu bar.
     func open(conversationId id: String, taskId: String) {
+        cancelVoice()
         rememberPreviousApp()
         if isShown, loaded, conversationId == id {
             if menuOpen || shrunk {
@@ -393,6 +491,7 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
 
     func hide(restoreFocus: Bool) {
         guard isShown else { return }
+        cancelVoice()
         // A pinned window can be hidden while the keyboard is already elsewhere; it stays there.
         let restores = restoreFocus && (!pinned || panel.isKeyWindow)
         if isRunning || !unconfirmed.isEmpty || (pageSessions + elsewhere).contains(where: \.status.isRunning) {
@@ -416,8 +515,9 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
 
     /// Clicking anywhere outside Clip hides the window, unless it is pinned. The work goes on.
     func windowDidResignKey(_ notification: Notification) {
-        // The folder panel takes the keyboard while it is open.
-        guard !offscreen, !pinned, panel.isVisible, !page.isBrowsing else { return }
+        // The folder panel takes the keyboard while it is open, as does the system's microphone question.
+        guard !offscreen, !pinned, panel.isVisible, !page.isBrowsing, voice?.isAskingForAccess != true
+        else { return }
         hide(restoreFocus: false)
     }
 
@@ -782,6 +882,8 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         guard mayReturn, current.requestedTaskId == nil, conversationId == nil, !menuOpen,
               let task = current.task, let open = leftOpen[Self.pageKey(task)]
         else { return nil }
+        // Words being spoken on this page must not land in a conversation of another one.
+        guard open.onPage || voice?.isActive != true else { return nil }
         let row = (pageSessions + elsewhere).first { $0.conversationId == open.conversationId }
         let returns = WindowPolicy.returns(
             running: row?.status.isRunning == true, listed: row != nil, onPage: open.onPage,
@@ -807,7 +909,8 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
 
     /// Return was pressed before the page and its sessions were known.
     private func flushQueued() {
-        guard current.queued, conversationId == nil, current.task != nil, !listPending else { return }
+        guard current.queued, voice?.isActive != true, conversationId == nil, current.task != nil, !listPending
+        else { return }
         current.queued = false
         // With sessions on the page the text waits: the user has not seen where it would go.
         if selection == nil || pageSessions.isEmpty { submit() }
@@ -820,6 +923,7 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         view.layoutSubtreeIfNeeded()
         guard view.showsSuggestions, suggestions.indices.contains(index),
               index < view.suggestions.visibleCount else { return }
+        cancelVoice()
         // A new question about the page, not a reply to whichever session happens to be selected.
         (selection, userChose) = (nil, true)
         openSelected = false
@@ -867,6 +971,7 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
                 return
             }
             // What was typed belongs to the conversation, or the start screen, being left.
+            cancelVoice()
             current.queued = false
             stashDraft()
             setText("")
@@ -877,6 +982,7 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
             selection = id
             userChose = true
             if conversationId == id { return }
+            cancelVoice()
             detach()
         }
         notice = nil
@@ -893,6 +999,7 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         guard conversationId == nil || loaded else { return }
         let rows = menuRows
         guard loaded || !rows.isEmpty else { return }
+        cancelVoice()
         page.closePicker()
         menuOpen = true
         // Away from a conversation, a session waiting elsewhere is the likeliest wish.
@@ -985,6 +1092,9 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
 
     /// Return in the prompt.
     private func submit() {
+        // Nothing is sent, or queued, while words are still on their way.
+        guard voice?.isActive != true else { return }
+        voice?.dismissMessage()
         guard !current.queued, !menuOpen, !page.isPicking else { return }
         let text = textView.string.trimmed
         if current.bindingError != nil, conversationId == nil {
@@ -1205,6 +1315,7 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
     }
 
     private func forget() {
+        cancelVoice()
         if let id = conversationId { announcementPlanner.leave(id) }
         conversationId = nil
         state = nil
@@ -1283,6 +1394,7 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
     /// The folder of a new session; an existing one keeps its own.
     private func openPicker() {
         guard !loaded, !menuOpen, conversationId == nil, candidates.isEmpty, !current.queued else { return }
+        cancelVoice()
         notice = nil
         page.openPicker()
         if page.isPicking { panel.makeFirstResponder(view.sessions.keyView) }
@@ -1296,6 +1408,7 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
 
     /// The next message starts a session; the others stay in the list.
     private func newSession() {
+        cancelVoice()
         current.queued = false
         menuOpen = false
         page.closePicker()
@@ -1453,7 +1566,7 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
                 view.transcript.scroll(to: place)
             }
             if arriving { focusInput() }
-            if current.queued {
+            if current.queued, voice?.isActive != true {
                 current.queued = false
                 submit()
             }
@@ -1574,19 +1687,25 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
         textView.needsDisplay = true
         view.needsLayout = true
         saveDrafts()
+        if voice?.isActive == true { renderVoice() }
     }
 
     func textView(_ textView: NSTextView, shouldChangeTextIn range: NSRange, replacementString: String?) -> Bool {
-        !current.queued && readOnly == nil
+        isPlacingWords || (!current.queued && readOnly == nil)
     }
 
     func textDidChange(_ notification: Notification) {
         saveDrafts()
+        if !isPlacingWords { voice?.dismissMessage() }
+        // Typed or pasted during a hold: the live words move with it.
+        if voice?.isActive == true { renderVoice() }
         // Suggestions show only while nothing is typed.
         if notice != nil || view.showsList || (conversationId == nil && !suggestions.isEmpty) {
             notice = nil
             render()
         } else {
+            // The hint to talk shows only over an empty prompt.
+            if voice != nil { renderStatus() }
             resize()
         }
     }
@@ -1681,6 +1800,7 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
             url: links.first { $0.path.contains("/compare/") } ?? links.first)
         view.readOnlyReason = readOnly
         if readOnly != nil, panel.firstResponder === textView { focusInput() }
+        renderVoice()
         renderNotice()
         renderStatus()
         resize()
@@ -1864,11 +1984,16 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
                 focusInput()
             }
         }
-        // Only when nothing is being typed: a question must not take the keyboard from a reply.
-        if !offscreen, textView.string.isEmpty, !isTypingOnCard, let input = newQuestion?.firstInput {
-            view.layoutSubtreeIfNeeded()
-            panel.makeFirstResponder(input)
-        }
+        // Not offscreen: a rendered state shows no field as focused.
+        if !offscreen, let newQuestion { focusIfIdle(newQuestion) }
+    }
+
+    /// Only when nothing is being typed or said: a question must not take the keyboard from a reply.
+    func focusIfIdle(_ question: QuestionCard) {
+        guard textView.string.isEmpty, voice?.isActive != true, !isTypingOnCard, let input = question.firstInput
+        else { return }
+        view.layoutSubtreeIfNeeded()
+        panel.makeFirstResponder(input)
     }
 
     private func approvalCard(_ request: ConversationRequest, numbered: Bool) -> ApprovalCard {
@@ -1909,8 +2034,12 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
 
     private func renderNotice() {
         var shown = notice
+        var link: URL?
         if view.showsMenu {
             // Only what was asked in the menu; the conversation's own lines are behind it.
+        } else if let message = fixtureVoice?.message ?? voice?.message {
+            shown = (message.text, message.isError)
+            link = message.link
         } else if let error = current.bindingError {
             shown = (error, true)
         } else if shown == nil, loaded, let state, state.status == .failed {
@@ -1924,21 +2053,21 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
                 shown = ("Private window. Clip didn't read the page.", false)
             }
         }
-        view.setNotice(shown?.text, isError: shown?.isError ?? false)
+        view.setNotice(shown?.text, isError: shown?.isError ?? false, link: link)
     }
 
     /// Tells VoiceOver about requests and the end of a turn, never while hidden or rendering states.
     private func announce(_ announcements: [AnnouncementPlanner.Announcement]) {
-        guard !offscreen, panel.isVisible else { return }
         for announcement in announcements {
-            let priority: NSAccessibilityPriorityLevel = announcement.priority == .high ? .high : .medium
-            NSAccessibility.post(
-                element: panel, notification: .announcementRequested,
-                userInfo: [
-                    .announcement: announcement.text,
-                    .priority: priority.rawValue,
-                ])
+            post(announcement.text, priority: announcement.priority == .high ? .high : .medium)
         }
+    }
+
+    private func post(_ text: String, priority: NSAccessibilityPriorityLevel) {
+        guard !offscreen, panel.isVisible else { return }
+        NSAccessibility.post(
+            element: panel, notification: .announcementRequested,
+            userInfo: [.announcement: text, .priority: priority.rawValue])
     }
 
     private static func agentLine(_ state: ConversationState) -> String {
@@ -1946,6 +2075,18 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
     }
 
     private func renderStatus() {
+        let phase = voicePhase
+        if phase != .idle {
+            view.setStatus(VoiceWording.status(phase), hints: VoiceWording.hints(phase))
+            textView.placeholder = placeholder
+            return
+        }
+        // Offered only where a hold would work and the words would go into an empty prompt.
+        var talk: String?
+        if voice != nil || fixtureVoice != nil, textView.string.isBlank, readOnly == nil, !current.queued {
+            let name = shortcutName()
+            if !name.isEmpty { talk = "Hold \(name) Talk · " }
+        }
         var line = (loaded ? state.map(Self.agentLine) : nil) ?? agentLine
         if page.isPicking {
             view.setStatus("New sessions only · ↑↓ Choose · ⏎ Use", hints: "Esc Back")
@@ -1992,12 +2133,14 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
             } else {
                 "⏎ Send"
             }
-            view.setStatus(word ?? verb.map { "\($0) · ↑↓ Choose" } ?? "↑↓ Choose", hints: "⌘N New session")
+            view.setStatus(
+                word ?? verb.map { "\($0) · ↑↓ Choose" } ?? "↑↓ Choose", hints: "⌘N New session", lead: talk)
             textView.placeholder = placeholder
             return
         }
 
         let hints: String
+        var lead: String?
         if !candidates.isEmpty, conversationId == nil {
             hints = "⌘1 Choose · Esc Hide"
         } else if current.bindingError != nil, conversationId == nil {
@@ -2008,15 +2151,18 @@ final class ConversationController: NSObject, NSTextViewDelegate, NSWindowDelega
             hints = "Esc Hide"
         } else if loaded {
             hints = "⏎ Send · ⌘N New · Esc Hide"
+            lead = talk
         } else {
             hints = "⏎ Send · Esc Hide"
+            if conversationId == nil { lead = talk }
         }
-        view.setStatus(line, hints: hints)
+        view.setStatus(line, hints: hints, lead: lead)
         textView.placeholder = placeholder
     }
 
     /// Always names the session the text will go to.
     private var placeholder: String {
+        if case .listening(let words) = voicePhase, words.isEmpty { return "Speak now…" }
         if loaded || returning != nil { return isRunning ? "Reply when this turn ends…" : "Reply…" }
         if view.showsList {
             guard let session = selected else { return "Ask in a new session…" }

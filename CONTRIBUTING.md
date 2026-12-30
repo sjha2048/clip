@@ -6,6 +6,7 @@
 bun install
 bun run typecheck
 bun run test
+bun run test:mac               # Mac app tests, no microphone or permissions needed
 bun run dev                    # dev app + dev daemon, watching for rebuilds/restarts
 bash packages/macos/build.sh   # development app in packages/macos/.build/Clip.app
 bash packages/macos/build.sh --dev  # dev app in packages/macos/.build/dev/Clip.app

@@ -64,7 +64,7 @@ main() {
   local dir latest version dmg
   [ "$(uname -s)" = Darwin ] || fail "Clip runs only on macOS."
   [ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" = 1 ] || fail "Clip needs an Apple Silicon Mac."
-  [ "$(sw_vers -productVersion | cut -d. -f1)" -ge 14 ] || fail "Clip needs macOS 14 or later."
+  [ "$(sw_vers -productVersion | cut -d. -f1)" -ge 26 ] || fail "Clip needs macOS 26 or later."
 
   dir="${CLIP_INSTALL_DIR:-/Applications}"
   if [ -z "${CLIP_INSTALL_DIR:-}" ] && [ ! -w "$dir" ]; then dir="$HOME/Applications"; fi

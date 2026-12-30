@@ -24,7 +24,7 @@ Page text and your selection need the Chrome extension and permission for the si
 
 ## Mac app
 
-Requires an Apple Silicon Mac with macOS 14 or later, and `omp`, installed and logged in. Bun is not needed. `pi` and `opencode` work in the [Chrome side panel](#chrome-side-panel) only.
+Requires an Apple Silicon Mac with macOS 26 or later, and `omp`, installed and logged in. Bun is not needed. `pi` and `opencode` work in the [Chrome side panel](#chrome-side-panel) only.
 
 ```sh
 curl -fsSL https://useclip.straystream.com/install.sh | bash
@@ -40,12 +40,13 @@ You can also download `Clip-<version>-arm64.dmg` from [GitHub Releases](https://
    - **Suggested first questions** appear only when the page gives a reason, such as failed checks, open review comments or acceptance criteria. Choosing one fills in the prompt; you still press Return.
    - **Page with earlier sessions:** they are listed under the prompt, with what changed on the page since your last visit. Type to continue the selected one, or press **⌘N** for a new one.
    - **Hide it anytime:** press **⌥Space** or **Esc**, or click outside. The work goes on, and a notification brings you back when a session finishes or needs an answer. Within half an hour, or while it is still running, Clip reopens on that session.
+   - **Talk instead of typing:** hold **⌥Space**, wait for **Listening**, speak, and let go. Your words appear underlined in the prompt while you speak and become normal text when you let go. Check them, change what you like, and press Return. Clip never sends what you said by itself.
    - **Keep it in view:** pin the window with **⌘P**, and it stays open while you work in other apps.
 3. Optional: to include selections and page content, install the Chrome extension, set up Chrome in Clip's Settings, turn on **Share pages with the Clip app** in the extension's side panel, and click **Allow on this site** for each site you want.
 
 | Key / Control | Action |
 |---|---|
-| `⌥Space` | Show or hide Clip from anywhere (configurable in Settings) |
+| `⌥Space` | Tap: show or hide Clip from anywhere. Hold: talk (configurable in Settings) |
 | `Return` / `Shift+Return` | Send, or open the selected session / new line |
 | `↑` / `↓` | Choose a session in the list. In an empty prompt, `↑` takes back a message that waits for the turn to end |
 | `⌘1` / `⌘2` | Allow once or reject a risky command |
@@ -58,7 +59,7 @@ You can also download `Clip-<version>-arm64.dmg` from [GitHub Releases](https://
 | `⌘O` | Choose the repository for a new session |
 | `⌘+` / `⌘−` / `⌘0` | Larger, smaller or normal text |
 | `⌘T` | Open the session in your terminal app |
-| `Esc` / `⌘W` / click outside | Hide; the work goes on |
+| `Esc` / `⌘W` / click outside | Hide; the work goes on. While talking, Esc cancels the dictation first and keeps your draft |
 
 A message you send while the agent is working is held until its turn ends. Until then you can take it back. Unsent text stays, also after you quit Clip.
 
@@ -67,6 +68,14 @@ A message you send while the agent is working is held until its turn ends. Until
 **In Settings** you can also turn on opening Clip with a double tap of Shift, off by default because it takes about half a second, a sound when a session finishes, and light, dark or system appearance. Clip works with VoiceOver.
 
 A pull request opens in its own worktree, and an issue, Actions run or repository in the matching checkout under `repoRoots`. Every other page (Jira, Docs, Slack, web) gets a folder of its own in `~/.clip/workspaces/`.
+
+### Talking to Clip
+
+Hold **⌥Space** instead of tapping it, wait for **Listening** in the footer, speak, and let go. A tap (shorter than a quarter of a second) never opens the microphone. The first hold asks for the microphone and may download Apple's speech model once; if that takes longer than your hold, Clip says when to hold again. The footer says when Clip is **Getting ready**, **Listening** or **Adding your words**. Speak only once it says **Listening**. One hold records two minutes at most. Double Shift only shows or hides Clip.
+
+Your words go where the caret is or replace the selection, and **⌘Z** takes them out in one step.
+
+**Privacy.** Speech is turned into text on this Mac by Apple's speech model. Sound is kept in memory only and is never written to a file, a log or sent to the agent. The text goes nowhere until you press Return; after that it is a normal message and goes to the model provider set up in `omp`. Clip has no cloud fallback.
 
 ### Where page content goes
 
@@ -211,6 +220,12 @@ Clip's data is in `~/.clip`: `clip.db` holds tasks, the search index and which s
 
 - **The shortcut does nothing:** another app may already use it, often ChatGPT or Raycast, and macOS does not tell Clip. Click the Clip menu bar icon, choose **Set Up Clip…** and press the shortcut to see if it arrives. If not, pick a different one.
 - **"Allow Clip to control Chrome":** enable it under Privacy & Security → Automation.
+- **"Clip isn't allowed to use the microphone. Open Microphone settings":** click that line to open the setting, turn Clip on, then hold again.
+- **"Ready. Hold again to talk":** setup finished after you let go, so nothing was recorded. Hold **⌥Space** again to talk.
+- **"Didn't hear anything":** check the input device and level in System Settings → Sound, and wait for **Listening** before speaking.
+- **Clip can't listen on this Mac or in your language:** typing still works. Clip uses the first language in System Settings → Language & Region.
+- **A word is wrong:** product names such as pgvector are often misheard. Edit before Return, or press **⌘Z** and hold **⌥Space** again.
+- **The last words are missing:** Clip stopped waiting for the speech model after three seconds and kept what it had.
 - **"Clip can't find omp":** install it, or set its path under `agents` in `~/.clip/config.json`. Your message stays in the prompt. The side panel needs its harness on your `PATH`.
 - **Address and title only:** set up Chrome in Clip's Settings, turn on **Share pages with the Clip app** in the extension's side panel, and click **Allow on this site** for the site.
 - **"Clip restarted while this was running":** check what the agent finished before asking again; nothing is repeated automatically.
